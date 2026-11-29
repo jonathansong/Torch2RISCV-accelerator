@@ -1,6 +1,6 @@
 # Future work
 
-Status (2026-11-19): plan, nothing here is started unless noted.
+Status (2026-11-29): plan, nothing here is started unless noted.
 
 Where the project stands:
 - Release `v2.4-kv260` ([`results_v2.4.md`](results_v2.4.md)): four dense models and one
@@ -25,6 +25,7 @@ proposes an order.
 | **MoE: router + Top-k in one RISC-V program** | up to 8.8% of a Granite step (24 Top-8 calls, 0.38 ms each) | days | same, §25 |
 | **PicoRV32 instruction memory (32–64 KB)** | plan A (rv32 code) on par with descriptor lists | 1–2 weeks (RTL) | [`riscv_backend_design.md`](riscv_backend_design.md) §9.10–§9.11 |
 | H2 / LD command pipelining | ×1.04–1.05 alone, ×1.89 stacked with W4A8 | medium | `generality_implementation_plan.md` §17.6 |
+| Command scheduling and prefill tile choice in the compiler (§1.4) | not known; the H2 what-if suggests a few percent | what-if first (days) | [`k2b_gemv_design.md`](k2b_gemv_design.md) §8.1 |
 | Wider LD / GEMV | medium | large | LUT 87%, BRAM 138 / 144 on the current overlay |
 
 ### 1.1 W4A8
@@ -64,6 +65,30 @@ would let generated RISC-V code issue commands at list speed. That turns the
 RISC-V path into the default and opens device-side control flow: the decode loop,
 sampling, MoE routing.
 
+### 1.4 What-if before any scheduling work
+
+Two compiler ideas, both seen in torq-compiler (an off-by-default list scheduler for
+DMA and compute, matmul tile heuristics), are to be estimated before they are built:
+
+- **Command scheduling.** The nearest estimate is the hardware one: H2
+  (out-of-order issue with address-range checks), ×1.07 prefill and ×1.05 decode
+  (2026-10-12). It predates the fusions of `v2.3-kv260`, so rerun
+  `perf_model.py --whatif next` on traces of the current bundles. It guides but does
+  not bound a compile-time scheduler, whose window is not the model's 16 commands.
+- **Prefill tile choice.** A fixed trace cannot show a changed tiling. Enumerate the
+  legal chunks and K blocks of the prefill linear layers offline, where
+  `linearSchedule` now takes what the capacity allows, and compare modelled cycles.
+  Decode is not a candidate: its GEMV runs at 82–94% of the measured peak.
+
+Suggested threshold: go on only above 10% of prefill or 5% of decode in the model,
+because the fusions gave about half of the model's gain on the board
+([`fusion_design.md`](fusion_design.md) §7).
+
+If scheduling passes it, the place is after the kernels are expanded in `sahl` and
+before addresses are assigned: `sahl-to-sahw` allocates while it lowers, so reuse of
+words already orders `sahw` commands. That needs 3a (§3). Commands may be reordered
+only with byte-identical results; the order within a reduction stays fixed.
+
 ## 2. Functions
 
 | Item | What it adds | Effort |
@@ -91,6 +116,7 @@ Each expert's weights then stream once per chunk instead of once per row. Plan i
 | **Executable generalization upstream** (iree-org/iree #25059, design issue #25124) | removes patch 0003 from the local stack | depends on review |
 | Patch 0004 upstream (plugin hook after region formation) | removes patch 0004; a second out-of-tree plugin needs the same kind of hook (see **Upstream** below) | depends on review |
 | Rebase onto a current IREE | pinned at `e4a3b0405d` (3.11.0) plus five patches; the cost grows with time; drops patch 0005 (fixed upstream in #24266, #24276) | 1 week or more |
+| Codegen decision report | says which path, tiles and K blocks a dispatch got, and why a kernel did not match | days |
 | Lifetime-based local memory planning (3a / 3b) | prefill and long context; designed in [`local_memory_planning.md`](local_memory_planning.md) | 2–3 weeks |
 
 **CI.**
@@ -110,6 +136,16 @@ Each expert's weights then stream once per chunk instead of once per row. Plan i
     requests: the repository is public.
   - Each job under the memory cap.
 - **Board runs stay manual.**
+
+**Codegen decision report.** `--iree-sa-codegen-report` prints only ok, failed or on
+the host, with the reason for the last two. Extend it per dispatch with:
+- the path taken (GEMM, GEMV, VE, host) and the target configuration;
+- chunk tiles, K blocks and local memory use per bank;
+- the reason a specialized kernel did not match.
+
+`dispatch_stats.py --report` joins it with the profile. The report must not change
+the generated code (checked with the golden corpus), and an unknown value is printed
+as unknown, not as zero.
 
 **Upstream.** The generalization pass is to be presented at the IREE community
 meeting (2026-11-25); the level it belongs at (Flow before dedup, Stream, or region
@@ -172,14 +208,16 @@ pin grows with every month.
 ## 5. Proposed order
 
 1. **CI** (days). It protects everything after it.
-2. **The MoE small items**: router + Top-k in one program, then the k-expert
+2. **The codegen decision report, and the what-if of §1.4** (days each). They decide
+   whether any scheduling or tiling work follows.
+3. **The MoE small items**: router + Top-k in one program, then the k-expert
    kernel. About a quarter faster for Granite, with no hardware change.
-3. **One large item**, chosen by goal:
+4. **One large item**, chosen by goal:
    - **performance**: W4A8 (§1.1), starting with the host quality check;
    - **FP16 workloads**: the FP16 GEMV stages F1–F3, then F4–F5.
-4. **MoE prefill (M6).**
-5. **Instruction memory** for the control core, then device-side control flow.
-6. **Release v2.5** once 3 and 4 are on the board.
+5. **MoE prefill (M6).**
+6. **Instruction memory** for the control core, then device-side control flow.
+7. **Release v2.5** once 4 and 5 are on the board.
 
 Running alongside, as the opportunities come:
 - the IREE rebase and the upstreaming of 0003 / 0004;
