@@ -21,8 +21,8 @@ PicoRV32 control core). Start with `README.md`, then
   not pipe stdout (redirect to a log in the script); its environment is not the
   shell's (PATH, conda): pass what is needed with `-E NAME=value`. A unit name
   used before needs `systemctl --user reset-failed <name>`.
-- **The board**: `ubuntu@10.42.0.216` (KV260), reachable by ssh key
-  (`ssh -o BatchMode=yes ubuntu@10.42.0.216`): copy bundles with rsync, run the tests
+- **The board**: `ubuntu@10.42.0.2` (KV260), reachable by ssh key
+  (`ssh -o BatchMode=yes ubuntu@10.42.0.2`): copy bundles with rsync, run the tests
   and copy the results back yourself (into `build/deploy_*/results`). sudo asks for a
   password the user gives; never write it into files. Tests as root need
   `source /etc/profile.d/pynq_venv.sh` (and `xrt_setup.sh`) first, as
