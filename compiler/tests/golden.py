@@ -32,44 +32,34 @@ IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(REPO, "build", "iree", "b
 COMPILE = os.path.join(IREE_BUILD, "tools", "iree-compile")
 
 # (case, the model's sa_sources, extra iree-compile flags)
+# Every directory must exist: --record fails otherwise (it used to skip a missing
+# one and drop its case from the corpus). Cases whose sources are gone (deleted
+# before 2026-10-26) were removed: the hand-written frontend's stories / smollm2
+# (M = 8 / 16, ukernels none), qwen3 and k16k (c6), cfg_d16 / cfg_big,
+# smollm2_d16 (c55), the 4-port GEMV builds of c6p, and the 2-layer fusion builds
+# (ffn_*, attn_*). The release builds below cover the GEMV, the fusions and D = 16.
 CASES = [
-    ("stories_m8", "build/c6p/stories_m8/sa_sources", []),                  # decode + prefill (M = 8)
-    ("stories_m8_none", "build/c6p/stories_m8/sa_sources", ["--iree-sa-ukernels=none"]),
-    ("stories_m16", "build/c6p/stories_m16/sa_sources", []),
-    ("stories_m16_none", "build/c6p/stories_m16/sa_sources", ["--iree-sa-ukernels=none"]),
-    ("smollm2_m8", "build/c6p/smollm2_m8/sa_sources", []),                  # GQA, tied embedding
-    ("smollm2_m8_none", "build/c6p/smollm2_m8/sa_sources", ["--iree-sa-ukernels=none"]),
-    ("smollm2_m16", "build/c6p/smollm2_m16/sa_sources", []),
-    ("qwen3", "build/c6/qwen3/sa_sources", []),                             # QK-norm, 28 layers
-    ("k16k", "build/c6/k16k/sa_sources", []),                               # K blocks
     ("hf_smollm2_q", "build/hfgen/smollm2_q/sa_sources", []),               # generic frontend (unmodified HF, W8A8)
-    ("cfg_d16", "build/c6/cfg/d16/sa_sources", []),                         # other targets
-    ("cfg_big", "build/c6/cfg/big/sa_sources", []),
-    ("smollm2_d16", "build/c55/smollm2_d16/sa_sources", []),               # D = 16, GQA (K1c: per-row broadcasts of 9 rows)
-    # K2b: the streaming GEMV unit, 4 read ports (the board's d16_100mhz_w128_p6_gemv_np4 builds)
-    ("qwen3_gemv4", "build/c6p/qwen3_m16_d16_gemv4/sa_sources", []),
-    ("smollm2_gemv4", "build/c6p/smollm2_m16_d16_gemv4/sa_sources", []),
-    ("stories_gemv4", "build/c6p/stories_m16_d16_gemv4/sa_sources", []),
     # C6.5: decode attention over T in blocks (a KV cache longer than one SPAD_B bank)
     ("gemma_t512", "build/hfgen/gemma_l2_t512/sa_sources", ["--iree-sa-max-dynamic=512"]),
     ("qwen3_t1024", "build/hfgen/qwen3_l2_t1024/sa_sources", ["--iree-sa-max-dynamic=1024"]),
     # C6.5b: row-mode pieces over dynamic-length rows (the attention probabilities at T = 2048)
     ("qwen3_t2048", "build/hfgen/qwen3_l2_t2048lc/sa_sources", ["--iree-sa-max-dynamic=2048"]),
-    # decode's gated FFN in one dispatch (--iree-sa-fuse-ffn, docs/fusion_design.md): 2-layer models, D = 16, 4 ports
-    ("ffn_smollm2", "build/fuse/smol_l2_ffn/sa_sources", []),
-    ("ffn_gemma", "build/fuse/gemma_l2_ffn/sa_sources", []),               # GeGLU
-    ("ffn_qwen3", "build/fuse/qwen3_l2_ffn/sa_sources", []),
-    ("ffn_llama", "build/fuse/llama_l2_ffn/sa_sources", []),               # N = 8192: amax / int8 output in pieces
-    # decode's attention in one dispatch (--iree-sa-fuse-attn, fusion_design.md §6.4): decode layers and prefill rows
-    ("attn_gemma", "build/fuse/gemma_l2_attn/sa_sources", []),             # one KV head (rank-reducing slices)
-    ("attn_qwen3", "build/fuse/qwen3_l2_attn/sa_sources", []),             # QK-norm, halves in alternating banks
-    ("attn_llama", "build/fuse/llama_l2_attn/sa_sources", []),             # G = 4, head_dim 64
-    ("attn_qwen3_t2048", "build/fuse/q3lc_attn/sa_sources", ["--iree-sa-max-dynamic=2048"]),   # the tiled form
     # native MoE (docs/moe_native_lowering_design.md): tiny-mixtral, 2 layers, decode + prefill rows; expert
     # slices at device-computed offsets (S4), the Top-2 RISC-V only (S5)
     ("moe_mixtral", "build/moe/native/tm/sa_sources", ["--iree-sa-max-dynamic=64"]),
     # Top-8 of 32 experts, k > 2: the experts' down epilogues isolated (Granite-3.1-1B-A400M, 2 layers, §23)
     ("moe_granite", "build/moe/granite/l2/sa_sources", ["--iree-sa-max-dynamic=64"]),
+    # v2.3 release (docs/results_v2.3.md §7, build/chunk/bundles_chunk.sh): the four models whole as on the
+    # board, D = 16, 4 GEMV ports, every fusion on (SwiGLU, decode attention, prefill chunk), with plan A's
+    # rv32 code (--iree-sa-riscv)
+    ("rel_smollm2", "build/hfgen/smollm2_lc2048_pcpi_chunk/sa_sources", ["--iree-sa-max-dynamic=2048", "--iree-sa-riscv"]),
+    ("rel_gemma", "build/hfgen/gemma_lc512_pcpi_chunk/sa_sources", ["--iree-sa-max-dynamic=512", "--iree-sa-riscv"]),
+    ("rel_qwen3", "build/hfgen/qwen3_lc2048_pcpi_chunk/sa_sources", ["--iree-sa-max-dynamic=2048", "--iree-sa-riscv"]),
+    ("rel_llama", "build/hfgen/llama_lc2048_pcpi_chunk/sa_sources", ["--iree-sa-max-dynamic=2048", "--iree-sa-riscv"]),
+    # v2.4 release (docs/results_v2.4.md): Granite-3.1-1B-A400M, 24 layers, the speed and quality builds
+    ("rel_granite24", "build/moe/granite/granite24/sa_sources", ["--iree-sa-max-dynamic=64"]),
+    ("rel_granite24q", "build/moe/granite/granite24q/sa_sources", ["--iree-sa-max-dynamic=2048"]),
 ]
 
 
@@ -115,6 +105,13 @@ def canonical(data):
             t = re.sub(r"dyn\(f(\d+),p(\d+)", lambda m: f"dyn(f{m.group(1)},p" + pnames.get(int(m.group(2)), m.group(2)), t)
             t = re.sub(r"param=(\d+)", lambda m: "param=" + pnames.get(int(m.group(1)), m.group(1)), t)
             out.append(t)
+    # the embedded RISC-V code (--iree-sa-riscv, the MoE Top-k): compared by content, so that a change of the
+    # generated rv32 code is a difference (it was ignored before 2026-12-10)
+    import struct
+    rv = struct.unpack_from("<I", data, 48)[0] if len(data) >= 52 else 0
+    for i in range(len(exps) if rv else 0):
+        off, size = struct.unpack_from("<II", data, rv + 8 * i)
+        out.append(f"rv {exps[i][0]} {size} {hashlib.sha256(data[off:off + size]).hexdigest()[:16]}")
     return "\n".join(out)
 
 
@@ -147,11 +144,14 @@ def run_all(items, jobs, tmp):
 
 def record(args):
     manifest, items = {}, {}
+    missing = [(c, d) for c, d, _ in CASES if not os.path.isdir(os.path.join(REPO, d))]
+    if missing:                                   # (the corpus is kept: a case is never dropped silently)
+        for c, d in missing:
+            print(f"{c}: {d} missing", file=sys.stderr)
+        print("golden: not recorded; restore the sources or remove the cases from CASES", file=sys.stderr)
+        return 1
     for case, d, flags in CASES:
         d = os.path.join(REPO, d)
-        if not os.path.isdir(d):
-            print(f"{case}: {d} missing, skipped")
-            continue
         entries = []
         for name in sorted(os.listdir(d)):
             text = sa_only(open(os.path.join(d, name)).read())
