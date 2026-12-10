@@ -168,12 +168,17 @@ static iree_status_t sa_command_buffer_collective(iree_hal_command_buffer_t* bas
 // command buffer does. The buffers are the device window (sim: the shared
 // file; board: the CMA window), so both sides see the same memory.
 static iree_status_t sa_command_buffer_dispatch_host(sa_command_buffer_t* cb, iree_hal_executable_t* executable,
-                                                     iree_hal_executable_export_ordinal_t ordinal,
+                                                     iree_hal_executable_function_t function,
                                                      const iree_hal_dispatch_config_t config,
                                                      iree_const_byte_span_t constants,
                                                      iree_hal_buffer_ref_list_t bindings) {
   IREE_RETURN_IF_ERROR(sa_context_batch_flush(cb->context));
   iree_hal_local_executable_t* le = iree_hal_local_executable_cast(executable);
+  if (!iree_hal_executable_function_is_index_in_range(function, le->export_count)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "host dispatch: function %llu out of range",
+                            (unsigned long long)function.value);
+  }
+  uint32_t ordinal = iree_hal_executable_function_index(function);
   iree_hal_executable_dispatch_attrs_v0_t attrs = {0};
   if (le->dispatch_attrs) attrs = le->dispatch_attrs[ordinal];
   if (constants.data_length % 4 || constants.data_length != attrs.constant_count * 4u) {
@@ -226,9 +231,9 @@ static iree_status_t sa_command_buffer_dispatch_host(sa_command_buffer_t* cb, ir
   if (local_memory.data) iree_allocator_free(cb->host_allocator, local_memory.data);
   cb->context->host_dispatches++;
   if (iree_status_is_ok(status)) {     // the profile row: "host:<export>"
-    iree_hal_executable_export_info_t info;
+    iree_hal_executable_function_info_t info;
     memset(&info, 0, sizeof(info));
-    iree_status_ignore(iree_hal_executable_export_info(executable, ordinal, &info));
+    iree_status_ignore(iree_hal_executable_function_info(executable, function, &info));
     char name[96] = "host:";
     size_t n = info.name.size < sizeof(name) - 6 ? info.name.size : sizeof(name) - 6;
     memcpy(name + 5, info.name.data, n);
@@ -238,7 +243,7 @@ static iree_status_t sa_command_buffer_dispatch_host(sa_command_buffer_t* cb, ir
 }
 
 static iree_status_t sa_command_buffer_dispatch(iree_hal_command_buffer_t* base, iree_hal_executable_t* executable,
-                                                iree_hal_executable_export_ordinal_t export_ordinal,
+                                                iree_hal_executable_function_t function,
                                                 const iree_hal_dispatch_config_t config,
                                                 iree_const_byte_span_t constants, iree_hal_buffer_ref_list_t bindings,
                                                 iree_hal_dispatch_flags_t flags) {
@@ -246,7 +251,7 @@ static iree_status_t sa_command_buffer_dispatch(iree_hal_command_buffer_t* base,
     return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "sa: direct / indirect dispatch arguments");
   }
   if (!sa_executable_isa(executable)) {
-    return sa_command_buffer_dispatch_host(sa_command_buffer_cast(base), executable, export_ordinal, config, constants,
+    return sa_command_buffer_dispatch_host(sa_command_buffer_cast(base), executable, function, config, constants,
                                            bindings);
   }
   if (constants.data_length % 4) return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "constants not 4-byte");
@@ -264,7 +269,8 @@ static iree_status_t sa_command_buffer_dispatch(iree_hal_command_buffer_t* base,
     ptrs[i] = mapping.contents.data;
     lengths[i] = mapping.contents.data_length;
   }
-  return sa_executable_append(executable, export_ordinal, (uint32_t)bindings.count, ptrs, lengths,
+  if (function.value > UINT32_MAX) return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "sa: function out of range");
+  return sa_executable_append(executable, (uint32_t)function.value, (uint32_t)bindings.count, ptrs, lengths,
                               (uint32_t)(constants.data_length / 4), (const uint32_t*)constants.data);
 }
 

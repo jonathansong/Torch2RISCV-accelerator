@@ -279,54 +279,64 @@ iree_status_t sa_executable_append(iree_hal_executable_t* executable, uint32_t o
   return sa_context_batch_add(e->context, &dispatch);
 }
 
-static iree_host_size_t sa_executable_export_count(iree_hal_executable_t* base) {
+static iree_host_size_t sa_executable_function_count(iree_hal_executable_t* base) {
   return sa_executable_cast(base)->export_count;
 }
 
-static iree_status_t sa_executable_export_info(iree_hal_executable_t* base,
-                                               iree_hal_executable_export_ordinal_t ordinal,
-                                               iree_hal_executable_export_info_t* out_info) {
+// A function is the export's index.
+static iree_status_t sa_executable_function_info(iree_hal_executable_t* base, iree_hal_executable_function_t function,
+                                                 iree_hal_executable_function_info_t* out_info) {
   sa_executable_t* e = sa_executable_cast(base);
   memset(out_info, 0, sizeof(*out_info));
-  if (ordinal >= e->export_count) {
-    return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "sa: export ordinal %u out of range", ordinal);
+  if (!iree_hal_executable_function_is_index_in_range(function, e->export_count)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "sa: function %llu out of range",
+                            (unsigned long long)function.value);
   }
-  out_info->name = e->exports[ordinal].name;
-  out_info->constant_count = e->attrs[ordinal].constant_count;
-  out_info->binding_count = e->attrs[ordinal].binding_count;
+  uint32_t i = iree_hal_executable_function_index(function);
+  out_info->name = e->exports[i].name;
+  out_info->constant_count = e->attrs[i].constant_count;
+  out_info->binding_count = e->attrs[i].binding_count;
   out_info->parameter_count = 0;
   out_info->workgroup_size[0] = out_info->workgroup_size[1] = out_info->workgroup_size[2] = 1;
   return iree_ok_status();
 }
 
-static iree_status_t sa_executable_export_parameters(iree_hal_executable_t* base,
-                                                     iree_hal_executable_export_ordinal_t ordinal,
-                                                     iree_host_size_t capacity,
-                                                     iree_hal_executable_export_parameter_t* out_parameters) {
+static iree_status_t sa_executable_function_parameters(iree_hal_executable_t* base,
+                                                       iree_hal_executable_function_t function,
+                                                       iree_host_size_t capacity,
+                                                       iree_hal_executable_function_parameter_t* out_parameters) {
   // no parameter reflection (parameter_count 0)
   return iree_ok_status();
 }
 
-static iree_status_t sa_executable_lookup_export_by_name(iree_hal_executable_t* base, iree_string_view_t name,
-                                                         iree_hal_executable_export_ordinal_t* out_ordinal) {
+static iree_status_t sa_executable_lookup_function_by_name(iree_hal_executable_t* base, iree_string_view_t name,
+                                                           iree_hal_executable_function_t* out_function) {
   sa_executable_t* e = sa_executable_cast(base);
   for (iree_host_size_t i = 0; i < e->export_count; ++i) {
     if (iree_string_view_equal(e->exports[i].name, name)) {
-      *out_ordinal = (iree_hal_executable_export_ordinal_t)i;
+      *out_function = iree_hal_executable_function_from_index((uint32_t)i);
       return iree_ok_status();
     }
   }
   return iree_make_status(IREE_STATUS_NOT_FOUND, "sa: no export '%.*s'", (int)name.size, name.data);
 }
 
+static iree_status_t sa_executable_lookup_global_by_name(iree_hal_executable_t* base, iree_string_view_t name,
+                                                         iree_hal_queue_affinity_t queue_affinity,
+                                                         iree_hal_buffer_t** out_buffer) {
+  return iree_make_status(IREE_STATUS_NOT_FOUND, "sa: executables have no globals ('%.*s')", (int)name.size,
+                          name.data);
+}
+
 static const iree_hal_local_executable_vtable_t sa_executable_vtable = {
     .base =
         {
             .destroy = sa_executable_destroy,
-            .export_count = sa_executable_export_count,
-            .export_info = sa_executable_export_info,
-            .export_parameters = sa_executable_export_parameters,
-            .lookup_export_by_name = sa_executable_lookup_export_by_name,
+            .function_count = sa_executable_function_count,
+            .function_info = sa_executable_function_info,
+            .function_parameters = sa_executable_function_parameters,
+            .lookup_function_by_name = sa_executable_lookup_function_by_name,
+            .lookup_global_by_name = sa_executable_lookup_global_by_name,
         },
     .issue_call = sa_executable_issue_call,
 };
