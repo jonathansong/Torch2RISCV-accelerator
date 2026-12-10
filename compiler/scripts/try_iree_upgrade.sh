@@ -12,6 +12,10 @@
 # left in the tree (listed at the end), the script stops before the submodules.
 # Rerun after resolving and committing: done steps are skipped.
 #
+# Patches made against the new release (compiler/patches/iree-v3.14/, applied
+# with git am after the carried ones):
+#   0006  index_castui cloneable into dispatches (a host read of the position
+#         before each decode step otherwise)
 # Skipped patches (already upstream in v3.14.0):
 #   0001, 0002  iree-org/iree#25037, #25038
 #   0005        iree-org/iree#24266, #24276 (upstream does not fold the chain)
@@ -19,6 +23,7 @@ set -euo pipefail
 source "$(dirname "$0")/../env.sh"
 
 NEW_REV="${NEW_REV:-v3.14.0}"
+NEW_REV_SHORT=$(echo "$NEW_REV" | sed -E 's/^(v[0-9]+\.[0-9]+).*/\1/')   # v3.14.0 -> v3.14
 OLD_REV="$IREE_REV"                       # the pin the patches were made against
 NEW_ROOT="${NEW_ROOT:-$SA_REPO/build/iree-$NEW_REV}"
 NEW_SRC="${NEW_SRC:-$NEW_ROOT/src}"
@@ -95,6 +100,18 @@ for n in "${PATCHES[@]}"; do
     exit 2
   fi
   G commit -q -m "$name: $subj"
+done
+# patches made against the new release itself (compiler/patches/iree-<rev>/,
+# git format-patch output whose subject starts with the patch's name): git am
+for p in "$SA_COMPILER"/patches/iree-"$NEW_REV_SHORT"/*.patch; do
+  [ -e "$p" ] || continue
+  name=$(basename "$p" .patch)
+  if G log --format=%s | grep -q "^$name: "; then
+    echo "done  $name"
+    continue
+  fi
+  G am -q "$p" || { echo "error: $name does not apply (git -C $NEW_SRC am --abort)" >&2; exit 2; }
+  echo "am    $name"
 done
 echo "patches: $(G log --oneline "$NEW_REV"..HEAD | wc -l) commit(s) on $NEW_REV"
 G log --oneline "$NEW_REV"..HEAD
