@@ -369,6 +369,17 @@ class Interp:
             raise NotImplementedError("oracle: extract_slice rank reduction")
         self.set(op.results[0], T(arr.reshape(shape), t.et))
 
+    def op_tensor_insert_slice(self, op):
+        # the destination with a slice replaced by the source (IREE v3.14 assembles a
+        # dispatch's output from pieces this way, e.g. a prefill chunk's rows); the
+        # source may drop unit dimensions of the slice
+        src, dst = self.val(op.operands[0]), self.val(op.operands[1])
+        offs, sizes, strides = self._slice_args(op, 2)
+        arr = np.array(dst.arr, copy=True)
+        sl = tuple(slice(o, o + s * st, st) for o, s, st in zip(offs, sizes, strides))
+        arr[sl] = np.asarray(src.arr).reshape(arr[sl].shape)
+        self.set(op.results[0], T(arr, dst.et))
+
     def op_tensor_empty(self, op):
         rt = ir.RankedTensorType(op.results[0].type)
         dyn = [int(np.asarray(self.val(o).arr)) for o in op.operands]

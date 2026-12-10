@@ -6,7 +6,12 @@
 //     contiguous views; a max reduction of the whole vector into a scalar,
 //     combined over the pieces: the later pieces' reductions are marked
 //     sahl.accumulate, their result buffer allocated before the pieces with
-//     sahl.reserve and its fill done once);
+//     sahl.reserve and its fill done once); when operations read such a
+//     reduction's result (an int8 quantization by the vector's absolute
+//     maximum, which IREE v3.14 forms into the dispatch of the maximum), in
+//     two passes: the pieces without them first (the reductions complete),
+//     then the pieces again with them, the element-wise operations they read
+//     computed again (not their stores);
 //   row pieces: every operation row by row over [R, C] or [R, C1, C2, ...]
 //     (an even number of rows per piece; two rows whose generics are lowered
 //     one row at a time, sahl.row_by_row, when not even two fit); also over
@@ -29,6 +34,9 @@
 
 namespace mlir::iree_compiler::sa {
 namespace {
+
+bool isWork(Operation &op);
+std::optional<llvm::DenseSet<Operation *>> afterReductions(ArrayRef<Operation *> work);
 
 // the lowering's decisions (moved from sahl-to-sahw)
 struct Decider {
@@ -271,6 +279,10 @@ struct Decider {
       }
     }
     if (n <= 0) return std::nullopt;
+    SmallVector<Operation *> work;
+    for (Operation &op : f.getBody().front())
+      if (isWork(op)) work.push_back(&op);
+    if (!afterReductions(work)) return std::nullopt;
     return n;
   }
   // ACC words an element-wise dispatch of n elements may need at once (an upper
@@ -296,6 +308,51 @@ bool isWork(Operation &op) {
   return isa<sahl::LoadOp, sahl::StoreOp, linalg::FillOp, linalg::GenericOp>(op);
 }
 
+// The buffers an operation reads / writes (loads, stores, fills, generics).
+SmallVector<Value> workReads(Operation *op) {
+  if (auto l = dyn_cast<sahl::LoadOp>(op)) return {l.getSrc()};
+  if (auto st = dyn_cast<sahl::StoreOp>(op)) return {st.getSrc()};
+  if (auto g = dyn_cast<linalg::GenericOp>(op)) {
+    SmallVector<Value> r(g.getDpsInputs());
+    if (g.getNumReductionLoops()) r.push_back(g.getDpsInits()[0]);   // (accumulates into it)
+    return r;
+  }
+  return {};
+}
+SmallVector<Value> workWrites(Operation *op) {
+  if (auto l = dyn_cast<sahl::LoadOp>(op)) return {l.getDst()};
+  if (auto st = dyn_cast<sahl::StoreOp>(op)) return {st.getDst()};
+  if (auto g = dyn_cast<linalg::GenericOp>(op)) return SmallVector<Value>(g.getDpsInits());
+  if (auto fl = dyn_cast<linalg::FillOp>(op)) return {fl.getDpsInits()[0]};
+  return {};
+}
+
+// Flat pieces: the operations that read a reduction's result, directly or
+// through a buffer written from it (second pass); nullopt when a reduction
+// itself does (not pieceable).
+std::optional<llvm::DenseSet<Operation *>> afterReductions(ArrayRef<Operation *> work) {
+  llvm::DenseSet<Value> dep, results;
+  for (Operation *op : work)
+    if (auto g = dyn_cast<linalg::GenericOp>(op); g && g.getNumReductionLoops()) results.insert(g.getDpsInits()[0]);
+  dep = results;
+  llvm::DenseSet<Operation *> after;
+  for (Operation *op : work) {
+    auto g = dyn_cast<linalg::GenericOp>(op);
+    bool red = g && g.getNumReductionLoops();
+    if (isa<linalg::FillOp>(op)) continue;
+    // (the store of a reduction's result: in every piece, as before)
+    if (auto st = dyn_cast<sahl::StoreOp>(op); st && results.contains(st.getSrc())) continue;
+    bool reads = false;
+    for (Value v : workReads(op))
+      if (dep.contains(v) && !(red && v == g.getDpsInits()[0])) reads = true;
+    if (!reads) continue;
+    if (red) return std::nullopt;
+    after.insert(op);
+    for (Value v : workWrites(op)) dep.insert(v);
+  }
+  return after;
+}
+
 // flat pieces [off, off + len) of the N-element operands
 void flatPieces(func::FuncOp f, int64_t N, int64_t len) {
   Block &blk = f.getBody().front();
@@ -319,6 +376,9 @@ void flatPieces(func::FuncOp f, int64_t N, int64_t len) {
     auto mt = dyn_cast<MemRefType>(v.getType());
     return mt && mt.hasStaticShape() && mt.getNumElements() == N;
   };
+  // the operations reading a reduction's result: a second pass over the pieces
+  llvm::DenseSet<Operation *> after = *afterReductions(work);
+  for (int pass = 0; pass < (after.empty() ? 1 : 2); ++pass)
   for (int64_t off = 0; off < N; off += len) {
     int64_t n = std::min(len, N - off);
     auto sc = sahl::ScopeOp::create(b, f.getLoc(), /*keep=*/false, /*spad_from=*/IntegerAttr());
@@ -348,6 +408,12 @@ void flatPieces(func::FuncOp f, int64_t N, int64_t len) {
     };
     for (Operation *op : work) {
       if (auto fl = dyn_cast<linalg::FillOp>(op); fl && keep.contains(fl.getDpsInits()[0])) continue;
+      if (pass == 0 && after.contains(op)) continue;
+      if (pass == 1 && !after.contains(op)) {
+        // computed again for the second pass: element-wise work, not stores or reductions
+        auto g = dyn_cast<linalg::GenericOp>(op);
+        if (isa<sahl::StoreOp>(op) || (g && g.getNumReductionLoops())) continue;
+      }
       for (Value v : op->getOperands())
         if (isN(v)) pieceOf(v);
       Operation *c = ib.clone(*op, map);
