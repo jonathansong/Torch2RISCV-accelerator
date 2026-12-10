@@ -24,7 +24,9 @@
 util.global private @t = dense<1> : tensor<2x16x8xi8>
 util.global private @s = dense<1.0> : tensor<2x16xf32>
 func.func @expert(%x: tensor<1x8xi32>, %scores: tensor<1x4xf32>, %ids: tensor<1x4xi64>) -> (tensor<1x16xi64>, tensor<16xf32>) {
-  %sorted:2 = iree_linalg_ext.sort dimension(1) outs(%scores, %ids : tensor<1x4xf32>, tensor<1x4xi64>) {
+  %sort_init0 = tensor.empty() : tensor<1x4xf32>
+  %sort_init1 = tensor.empty() : tensor<1x4xi64>
+  %sorted:2 = iree_linalg_ext.sort dimension(1) ins(%scores, %ids : tensor<1x4xf32>, tensor<1x4xi64>) outs(%sort_init0, %sort_init1 : tensor<1x4xf32>, tensor<1x4xi64>) {
   ^bb0(%a: f32, %b: f32, %ia: i64, %ib: i64):
     %ge = arith.cmpf oge, %a, %b : f32
     iree_linalg_ext.yield %ge : i1

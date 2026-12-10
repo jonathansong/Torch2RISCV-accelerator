@@ -6,7 +6,7 @@ import os
 import lit.formats
 
 config.name = "sa-plugin"
-config.test_format = lit.formats.ShTest(execute_external=True)
+config.test_format = lit.formats.ShTest()  # lit's internal shell
 config.suffixes = [".mlir"]
 config.test_source_root = os.path.dirname(__file__)
 build = os.environ.get("IREE_BUILD", os.path.join(os.path.dirname(__file__), "../../../../build/iree/build-compiler"))

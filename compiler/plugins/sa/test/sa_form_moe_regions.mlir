@@ -168,7 +168,9 @@ func.func @torch_sort_prefix(%x: tensor<1x32xf32>, %w: tensor<32x4xf32>) -> (ten
     %cast = arith.index_cast %index : index to i64
     linalg.yield %cast : i64
   } -> tensor<1x4xi64>
-  %sorted:2 = iree_linalg_ext.sort dimension(1) outs(%scores, %ids : tensor<1x4xf32>, tensor<1x4xi64>) {
+  %sort_init0 = tensor.empty() : tensor<1x4xf32>
+  %sort_init1 = tensor.empty() : tensor<1x4xi64>
+  %sorted:2 = iree_linalg_ext.sort dimension(1) ins(%scores, %ids : tensor<1x4xf32>, tensor<1x4xi64>) outs(%sort_init0, %sort_init1 : tensor<1x4xf32>, tensor<1x4xi64>) {
   ^bb0(%a: f32, %b: f32, %ia: i64, %ib: i64):
     %ge = arith.cmpf oge, %a, %b : f32
     iree_linalg_ext.yield %ge : i1
@@ -201,7 +203,9 @@ func.func @torch_sort_prefix_top8(%x: tensor<1x64xf32>, %w: tensor<64x32xf32>) -
     %cast = arith.index_cast %index : index to i64
     linalg.yield %cast : i64
   } -> tensor<1x32xi64>
-  %sorted:2 = iree_linalg_ext.sort dimension(1) outs(%scores, %ids : tensor<1x32xf32>, tensor<1x32xi64>) {
+  %sort_init0 = tensor.empty() : tensor<1x32xf32>
+  %sort_init1 = tensor.empty() : tensor<1x32xi64>
+  %sorted:2 = iree_linalg_ext.sort dimension(1) ins(%scores, %ids : tensor<1x32xf32>, tensor<1x32xi64>) outs(%sort_init0, %sort_init1 : tensor<1x32xf32>, tensor<1x32xi64>) {
   ^bb0(%a: f32, %b: f32, %ia: i64, %ib: i64):
     %ge = arith.cmpf oge, %a, %b : f32
     iree_linalg_ext.yield %ge : i1
@@ -236,7 +240,9 @@ func.func @expert_id_as_index(%x: tensor<1x32xf32>, %w: tensor<32x4xf32>, %table
     %cast = arith.index_cast %i : index to i64
     linalg.yield %cast : i64
   } -> tensor<1x4xi64>
-  %sorted:2 = iree_linalg_ext.sort dimension(1) outs(%scores, %ids : tensor<1x4xf32>, tensor<1x4xi64>) {
+  %sort_init0 = tensor.empty() : tensor<1x4xf32>
+  %sort_init1 = tensor.empty() : tensor<1x4xi64>
+  %sorted:2 = iree_linalg_ext.sort dimension(1) ins(%scores, %ids : tensor<1x4xf32>, tensor<1x4xi64>) outs(%sort_init0, %sort_init1 : tensor<1x4xf32>, tensor<1x4xi64>) {
   ^bb0(%a: f32, %b: f32, %ia: i64, %ib: i64):
     %ge = arith.cmpf oge, %a, %b : f32
     iree_linalg_ext.yield %ge : i1

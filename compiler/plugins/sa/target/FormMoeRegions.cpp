@@ -169,17 +169,21 @@ unsigned readIdsAsI32(IRRewriter &rewriter, arith::ExtSIOp ext) {
 
 bool rewriteTorchTopkSort(IREE::LinalgExt::SortOp sort, IRRewriter &rewriter) {
   if (sort.getNumResults() != 2 || sort.getDimension() != 1) return false;
-  auto scoresType = dyn_cast<RankedTensorType>(sort.getOutputs()[0].getType());
-  auto idsType = dyn_cast<RankedTensorType>(sort.getOutputs()[1].getType());
+  // The data to sort are the ins (since iree-org/iree#24658); the outs are
+  // inits the sort overwrites whole.
+  if (sort.getInputs().size() != 2 || sort.getOutputs().size() != 2) return false;
+  Value scores = sort.getInputs()[0], ids = sort.getInputs()[1];
+  auto scoresType = dyn_cast<RankedTensorType>(scores.getType());
+  auto idsType = dyn_cast<RankedTensorType>(ids.getType());
   if (!scoresType || !idsType || !scoresType.hasStaticShape() || !idsType.hasStaticShape() ||
       scoresType.getRank() != 2 || idsType.getRank() != 2 ||
       scoresType.getDimSize(0) != 1 || idsType.getShape() != scoresType.getShape() ||
       !scoresType.getElementType().isF32() || !idsType.getElementType().isInteger(64))
     return false;
   int64_t experts = scoresType.getDimSize(1);
-  if (experts < kMinExperts || experts > kMaxExperts || !isIotaIndices(sort.getOutputs()[1])) return false;
+  if (experts < kMinExperts || experts > kMaxExperts || !isIotaIndices(ids)) return false;
   llvm::DenseSet<Operation *> seen;
-  if (!comesFromProjection(sort.getOutputs()[0], seen)) return false;
+  if (!comesFromProjection(scores, seen)) return false;
   int64_t k = 0, kIds = 0;
   auto valueSlice = topkPrefixSlice(sort.getResult(0), k);
   auto indexSlice = topkPrefixSlice(sort.getResult(1), kIds);
@@ -205,7 +209,7 @@ bool rewriteTorchTopkSort(IREE::LinalgExt::SortOp sort, IRRewriter &rewriter) {
   Value initValues = linalg::FillOp::create(rewriter, loc, negInf, emptyValues).getResult(0);
   Value initIndices = linalg::FillOp::create(rewriter, loc, maxIndex, emptyIndices).getResult(0);
   auto topk = IREE::LinalgExt::TopkOp::create(rewriter, loc, TypeRange{valuesType, indicesType},
-      sort.getOutputs()[0], Value(), initValues, initIndices, 1);
+      scores, Value(), initValues, initIndices, 1);
   Block *body = rewriter.createBlock(&topk.getRegion(), {}, {f32, f32}, {loc, loc});
   rewriter.setInsertionPointToEnd(body);
   Value greater = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OGT,
