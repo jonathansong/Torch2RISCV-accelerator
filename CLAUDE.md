@@ -12,14 +12,15 @@ PicoRV32 control core). Start with `README.md`, then
 - **Never launch Vivado** (synthesis, implementation, OOC runs). Give the user the
   command; they run it. xsim / iverilog are fine.
 - **Long builds** (a full IREE / LLVM build): give the command; the user runs it.
-  Incremental builds you may run yourself, under the memory cap below.
-- **Memory**: the machine has 15 GB of RAM. Run any big job (iree-compile of a full
-  model, the sim, golden, incremental builds) as
-  `systemd-run --user --unit=<name> -p MemoryMax=10G -p MemorySwapMax=0 --working-directory=$PWD ...`,
-  one big job at a time. systemd-run expands `$VAR` itself (put loops in a script
-  file); `--wait` does not pipe stdout (redirect to a log in the script); pass
-  environment with `-E NAME=value`. A unit name used before needs
-  `systemctl --user reset-failed <name>`.
+  Incremental builds you may run yourself.
+- **Memory**: the machine has 32 GB of RAM; big jobs (iree-compile of a full model,
+  the sim, golden, incremental builds) need no memory cap and may run directly.
+  To run one detached, use
+  `systemd-run --user --unit=<name> --working-directory=$PWD ...`:
+  systemd-run expands `$VAR` itself (put loops in a script file); `--wait` does
+  not pipe stdout (redirect to a log in the script); its environment is not the
+  shell's (PATH, conda): pass what is needed with `-E NAME=value`. A unit name
+  used before needs `systemctl --user reset-failed <name>`.
 - **The board**: `ubuntu@10.42.0.216` (KV260), reachable by ssh key
   (`ssh -o BatchMode=yes ubuntu@10.42.0.216`): copy bundles with rsync, run the tests
   and copy the results back yourself (into `build/deploy_*/results`). sudo asks for a
@@ -53,7 +54,7 @@ PicoRV32 control core). Start with `README.md`, then
   `compiler/patches/iree/0001`–`0005`, applied by
   `compiler/scripts/fetch_iree_sources.sh`), build `build/iree/build-compiler`.
   Incremental build of the compiler after a plugin change:
-  `cmake --build $IREE_BUILD -j 4 --target iree-compile iree-opt` (under systemd-run).
+  `cmake --build $IREE_BUILD -j 4 --target iree-compile iree-opt`.
 - Compile a model: `compiler/scripts/compile_sa.sh <dir>` (defaults: executable
   generalization, SwiGLU, decode-attention and prefill-chunk fusion on;
   `SA_FUSE_FFN=0`, `SA_FUSE_ATTN=0`, `SA_FUSE_ATTN_CHUNK=0`, `SA_GENERALIZE=0` turn
