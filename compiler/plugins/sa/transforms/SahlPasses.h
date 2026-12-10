@@ -38,6 +38,8 @@ void registerSahlToSahwPass();
 // Merges single-stage VEs into multi-stage ones (FUNC(OP(s1', s2) * A + B)).
 std::unique_ptr<Pass> createSahwFuseVePass();
 void registerSahwFuseVePass();
+void registerSaCollapseIndexedNestsPass();
+void registerSaSplitInsertSliceStoresPass();
 
 // The whole C5 pipeline for one dispatch function (in a module of its own):
 // bufferize, sa-to-sahl, sahl-to-sahw, sahw-fuse-ve.
