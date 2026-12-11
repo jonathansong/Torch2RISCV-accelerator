@@ -1,15 +1,21 @@
-// IREE patch 0005 (compiler/patches/iree/README.md): a chain of insert_slices stored
-// whole folds into one store per slice. Without the patch IREE's
-// FoldInsertSliceWithTensorStoreOp kept only the last insert (it dropped the
-// destination), and the earlier slices' values were lost (fixed upstream by
-// iree-org/iree#24266 and #24276, after the pinned revision).
+// A chain of insert_slices stored whole must keep every slice. IREE's
+// FoldInsertSliceWithTensorStoreOp used to keep only the last insert (it
+// dropped the destination), and the earlier slices' values were lost; local
+// patch 0005 split the chain into one store per slice. Upstream
+// (iree-org/iree#24266, #24276, in IREE v3.14) folds only into an undefined or
+// identical destination, so the chain is stored whole, unfolded: patch 0005 is
+// dropped and this guard checks upstream's form.
 // RUN: iree-opt --split-input-file --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-convert-tensor-to-flow))" %s | FileCheck %s
 
 // CHECK-LABEL: util.func public @insert_chain
 //       CHECK:   flow.dispatch.workgroups
-//   CHECK-DAG:     iree_tensor_ext.dispatch.tensor.store %{{.+}}, %{{.+}}, offsets = [0, 0], sizes = [1, 4]
-//   CHECK-DAG:     iree_tensor_ext.dispatch.tensor.store %{{.+}}, %{{.+}}, offsets = [1, 0], sizes = [1, 4]
-//   CHECK-NOT:     tensor.insert_slice
+//       CHECK:     %[[VA:.+]] = iree_tensor_ext.dispatch.tensor.load %{{.+}}, offsets = [0]
+//       CHECK:     %[[VB:.+]] = iree_tensor_ext.dispatch.tensor.load %{{.+}}, offsets = [0]
+//       CHECK:     %[[E:.+]] = tensor.empty() : tensor<2x4xf32>
+//       CHECK:     %[[R0:.+]] = tensor.insert_slice %[[VA]] into %[[E]][0, 0] [1, 4]
+//       CHECK:     %[[R1:.+]] = tensor.insert_slice %[[VB]] into %[[R0]][1, 0] [1, 4]
+//       CHECK:     iree_tensor_ext.dispatch.tensor.store %[[R1]], %{{.+}}, offsets = [0, 0], sizes = [2, 4]
+//   CHECK-NOT:     iree_tensor_ext.dispatch.tensor.store
 util.func public @insert_chain(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<2x4xf32> {
   %0 = flow.dispatch.workgroups(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<2x4xf32> =
       (%ia: !iree_tensor_ext.dispatch.tensor<readonly:tensor<4xf32>>, %ib: !iree_tensor_ext.dispatch.tensor<readonly:tensor<4xf32>>,

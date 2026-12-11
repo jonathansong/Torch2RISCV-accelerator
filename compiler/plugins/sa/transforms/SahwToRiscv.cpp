@@ -625,7 +625,7 @@ LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const Seriali
     llvm::FunctionAnalysisManager fam;
     llvm::CGSCCAnalysisManager cgam;
     llvm::ModuleAnalysisManager mam;
-    llvm::PassBuilder pb(tm.get());
+    llvm::PassBuilder pb(mod.getContext(), tm.get());
     pb.registerModuleAnalyses(mam);
     pb.registerCGSCCAnalyses(cgam);
     pb.registerFunctionAnalyses(fam);

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Adds the compiler's submodules (llvm-project, torch-mlir) to the IREE source
-# tree of level L0 (which has the runtime submodules only). Shallow, at the
-# revisions IREE pins. stablehlo is not compiled (IREE_INPUT_STABLEHLO=OFF),
-# but IREE's configure step requires every submodule to be initialized.
+# The IREE source tree of the pin ($IREE_SRC): IREE at $IREE_TAG (cloned if
+# absent; its commit must be $IREE_REV), the local patches
+# (compiler/patches/iree/*.patch), and the compiler's submodules (llvm-project,
+# torch-mlir), shallow, at the revisions IREE pins. stablehlo is not compiled
+# (IREE_INPUT_STABLEHLO=OFF), but IREE's configure step requires every
+# submodule to be initialized.
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
 
@@ -11,13 +13,14 @@ if [ ! -d "$IREE_SRC/.git" ]; then
   mkdir -p "$IREE_SRC"
   git -C "$IREE_SRC" init -q
   git -C "$IREE_SRC" remote add origin https://github.com/iree-org/iree.git
-  git -C "$IREE_SRC" fetch -q --depth 1 origin "$IREE_REV"
-  git -C "$IREE_SRC" checkout -q FETCH_HEAD
+  git -C "$IREE_SRC" fetch -q --depth 1 origin "refs/tags/$IREE_TAG:refs/tags/$IREE_TAG"
+  git -C "$IREE_SRC" checkout -q "$IREE_TAG"
   (cd "$IREE_SRC" && bash build_tools/scripts/git/update_runtime_submodules.sh)
 fi
+# the pin, or a branch on it (try_iree_upgrade.sh commits the patches: sa-patches)
 have=$(git -C "$IREE_SRC" rev-parse --short=10 HEAD)
-if [ "$have" != "${IREE_REV:0:10}" ]; then
-  echo "error: $IREE_SRC is at $have, expected $IREE_REV" >&2
+if ! git -C "$IREE_SRC" merge-base --is-ancestor "$IREE_REV" HEAD 2>/dev/null; then
+  echo "error: $IREE_SRC is at $have, not $IREE_REV ($IREE_TAG) or a commit on it" >&2
   exit 1
 fi
 

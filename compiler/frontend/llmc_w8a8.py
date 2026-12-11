@@ -6,7 +6,7 @@ int8 activations per token, dynamic, symmetric), lm_head left in floating
 point. The format ct_import.py reads (and vLLM serves).
 
 Runs in its own environment (llm-compressor pins torch / transformers; the
-export environment, build/iree/venv, stays as it is):
+export environment, $SA_VENV, stays as it is):
     ~/miniconda3/envs/py311/bin/python -m venv build/llmc_venv
     build/llmc_venv/bin/pip install --no-cache-dir torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
     build/llmc_venv/bin/pip install --no-cache-dir llmcompressor==0.14.0

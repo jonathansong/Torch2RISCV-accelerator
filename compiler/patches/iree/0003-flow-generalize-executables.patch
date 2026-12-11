@@ -1,13 +1,24 @@
-From: jonathansong <7958352+jonathansong@users.noreply.github.com>
-Subject: [PATCH] [Flow] Add a pass that generalizes executables differing only in constants
+From 39d517f5ff0d0115f3ccb9a6a3dcd0cd5db506e5 Mon Sep 17 00:00:00 2001
+From: sa-upgrade <sa-upgrade@localhost>
+Date: Thu, 10 Dec 2026 00:30:50 +0800
+Subject: [PATCH] 0003-flow-generalize-executables: [Flow] Add a pass that
+ generalizes executables differing only in constants
 
-The local-tree version (IREE e4a3b04) of compiler/patches/iree-pr3 (the
-upstream PR against main): pass iree-flow-generalize-executables, pipeline
-flag --iree-flow-enable-executable-generalization (off by default), lit test
-test/generalize_executables.mlir.
+---
+ .../Dialect/Flow/Transforms/BUILD.bazel       |   1 +
+ .../Dialect/Flow/Transforms/CMakeLists.txt    |   1 +
+ .../Flow/Transforms/GeneralizeExecutables.cpp | 369 ++++++++++++++++++
+ .../Dialect/Flow/Transforms/Passes.cpp        |  11 +
+ .../Dialect/Flow/Transforms/Passes.td         |  14 +
+ .../Dialect/Flow/Transforms/test/BUILD.bazel  |   1 +
+ .../Flow/Transforms/test/CMakeLists.txt       |   1 +
+ .../test/generalize_executables.mlir          | 225 +++++++++++
+ 8 files changed, 623 insertions(+)
+ create mode 100644 compiler/src/iree/compiler/Dialect/Flow/Transforms/GeneralizeExecutables.cpp
+ create mode 100644 compiler/src/iree/compiler/Dialect/Flow/Transforms/test/generalize_executables.mlir
 
 diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/BUILD.bazel b/compiler/src/iree/compiler/Dialect/Flow/Transforms/BUILD.bazel
-index 3b36757..71edf8a 100644
+index 7d715b0..772119d 100644
 --- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/BUILD.bazel
 +++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/BUILD.bazel
 @@ -43,6 +43,7 @@ iree_compiler_cc_library(
@@ -19,7 +30,7 @@ index 3b36757..71edf8a 100644
          "ExportBenchmarkFuncs.cpp",
          "FormDispatchRegions.cpp",
 diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/CMakeLists.txt b/compiler/src/iree/compiler/Dialect/Flow/Transforms/CMakeLists.txt
-index 136de13..45febb3 100644
+index dd7c616..31594a4 100644
 --- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/CMakeLists.txt
 +++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/CMakeLists.txt
 @@ -36,6 +36,7 @@ iree_cc_library(
@@ -30,84 +41,6 @@ index 136de13..45febb3 100644
      "DumpDispatchGraph.cpp"
      "ExportBenchmarkFuncs.cpp"
      "FormDispatchRegions.cpp"
-diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp
-index 412f8c8..8af362e 100644
---- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp
-+++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp
-@@ -32,6 +32,14 @@ static llvm::cl::opt<bool> clExportBenchmarkFuncs(
-         "unique flow.executable that dispatches with dummy arguments."),
-     llvm::cl::init(false));
- 
-+static llvm::cl::opt<bool> clGeneralizeExecutables(
-+    "iree-flow-enable-executable-generalization",
-+    llvm::cl::desc(
-+        "Turns the constants in which otherwise equal executables differ "
-+        "(index and f32 values, static load / store offsets into globals) "
-+        "into dispatch operands before deduplication."),
-+    llvm::cl::init(false));
-+
- // TODO(ravishankarm): Change to a pipeline option.
- static llvm::cl::opt<bool> clTraceDispatchTensors(
-     "iree-flow-trace-dispatch-tensors",
-@@ -181,6 +189,9 @@ void buildFlowTransformPassPipeline(OpPassManager &passManager,
-   // Note: this only deduplicates equivalent executables. We could in addition
-   // generalize executables to prune further (e.g. by promoting a dimension to
-   // an argument if two executables differ only in that one dimension).
-+  if (clGeneralizeExecutables) {
-+    passManager.addPass(IREE::Flow::createGeneralizeExecutablesPass());
-+  }
-   passManager.addPass(IREE::Flow::createDeduplicateExecutablesPass());
- 
-   // Create one function per exported program entry point that can be used with
-diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td
-index e19f52c..4f3cbe3 100644
---- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td
-+++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td
-@@ -63,6 +63,20 @@ def ConvertToFlowPass :
-   ];
- }
- 
-+def GeneralizeExecutablesPass :
-+    Pass<"iree-flow-generalize-executables", "mlir::ModuleOp"> {
-+  let summary = "Turns the constants in which otherwise equal executables differ into dispatch operands.";
-+  let description = [{
-+    Within a group of executables whose dispatch functions are structurally
-+    equal up to the values of scalar integer / index constants and of the static
-+    offsets of their tensor loads and stores, each such value that differs
-+    across the group becomes a new operand of the dispatch, passed by every call
-+    site, so that deduplication can merge the group (e.g. one executable per
-+    layer reading a KV cache at the layer's constant offset).
-+  }];
-+  let dependentDialects = ["mlir::arith::ArithDialect"];
-+}
-+
- def DeduplicateExecutablesPass :
-     Pass<"iree-flow-deduplicate-executables", "mlir::ModuleOp"> {
-   let summary = "Deduplicates executables that are identical.";
-diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel
-index cfa0a91..3b2bf40 100644
---- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel
-+++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel
-@@ -24,6 +24,7 @@ iree_lit_test_suite(
-             "cleanup_tensor_shapes.mlir",
-             "deduplicate_executables.mlir",
-             "export_benchmark_funcs.mlir",
-+            "generalize_executables.mlir",
-             "initialize_empty_tensors.mlir",
-             "inject_dispatch_tracing.mlir",
-             "inject_tensor_tracing.mlir",
-diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt
-index b882965..ae2438f 100644
---- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt
-+++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt
-@@ -21,6 +21,7 @@ iree_lit_test_suite(
-     "cleanup_tensor_shapes.mlir"
-     "deduplicate_executables.mlir"
-     "export_benchmark_funcs.mlir"
-+    "generalize_executables.mlir"
-     "initialize_empty_tensors.mlir"
-     "inject_dispatch_tracing.mlir"
-     "inject_tensor_tracing.mlir"
 diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/GeneralizeExecutables.cpp b/compiler/src/iree/compiler/Dialect/Flow/Transforms/GeneralizeExecutables.cpp
 new file mode 100644
 index 0000000..79de1e5
@@ -483,6 +416,84 @@ index 0000000..79de1e5
 +};
 +
 +} // namespace mlir::iree_compiler::IREE::Flow
+diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp
+index 6cd9c6f..c6cc371 100644
+--- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp
++++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.cpp
+@@ -32,6 +32,14 @@ static llvm::cl::opt<bool> clExportBenchmarkFuncs(
+         "unique flow.executable that dispatches with dummy arguments."),
+     llvm::cl::init(false));
+ 
++static llvm::cl::opt<bool> clGeneralizeExecutables(
++    "iree-flow-enable-executable-generalization",
++    llvm::cl::desc(
++        "Turns the constants in which otherwise equal executables differ "
++        "(index and f32 values, static load / store offsets into globals) "
++        "into dispatch operands before deduplication."),
++    llvm::cl::init(false));
++
+ // TODO(ravishankarm): Change to a pipeline option.
+ static llvm::cl::opt<bool> clTraceDispatchTensors(
+     "iree-flow-trace-dispatch-tensors",
+@@ -181,6 +189,9 @@ void buildFlowTransformPassPipeline(OpPassManager &passManager,
+   // Note: this only deduplicates equivalent executables. We could in addition
+   // generalize executables to prune further (e.g. by promoting a dimension to
+   // an argument if two executables differ only in that one dimension).
++  if (clGeneralizeExecutables) {
++    passManager.addPass(IREE::Flow::createGeneralizeExecutablesPass());
++  }
+   passManager.addPass(IREE::Flow::createDeduplicateExecutablesPass());
+ 
+   // Create one function per exported program entry point that can be used with
+diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td
+index e19f52c..4f3cbe3 100644
+--- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td
++++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/Passes.td
+@@ -63,6 +63,20 @@ def ConvertToFlowPass :
+   ];
+ }
+ 
++def GeneralizeExecutablesPass :
++    Pass<"iree-flow-generalize-executables", "mlir::ModuleOp"> {
++  let summary = "Turns the constants in which otherwise equal executables differ into dispatch operands.";
++  let description = [{
++    Within a group of executables whose dispatch functions are structurally
++    equal up to the values of scalar integer / index constants and of the static
++    offsets of their tensor loads and stores, each such value that differs
++    across the group becomes a new operand of the dispatch, passed by every call
++    site, so that deduplication can merge the group (e.g. one executable per
++    layer reading a KV cache at the layer's constant offset).
++  }];
++  let dependentDialects = ["mlir::arith::ArithDialect"];
++}
++
+ def DeduplicateExecutablesPass :
+     Pass<"iree-flow-deduplicate-executables", "mlir::ModuleOp"> {
+   let summary = "Deduplicates executables that are identical.";
+diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel
+index cfa0a91..3b2bf40 100644
+--- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel
++++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/BUILD.bazel
+@@ -24,6 +24,7 @@ iree_lit_test_suite(
+             "cleanup_tensor_shapes.mlir",
+             "deduplicate_executables.mlir",
+             "export_benchmark_funcs.mlir",
++            "generalize_executables.mlir",
+             "initialize_empty_tensors.mlir",
+             "inject_dispatch_tracing.mlir",
+             "inject_tensor_tracing.mlir",
+diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt
+index b882965..ae2438f 100644
+--- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt
++++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/CMakeLists.txt
+@@ -21,6 +21,7 @@ iree_lit_test_suite(
+     "cleanup_tensor_shapes.mlir"
+     "deduplicate_executables.mlir"
+     "export_benchmark_funcs.mlir"
++    "generalize_executables.mlir"
+     "initialize_empty_tensors.mlir"
+     "inject_dispatch_tracing.mlir"
+     "inject_tensor_tracing.mlir"
 diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/generalize_executables.mlir b/compiler/src/iree/compiler/Dialect/Flow/Transforms/test/generalize_executables.mlir
 new file mode 100644
 index 0000000..e1aa842
@@ -714,3 +725,6 @@ index 0000000..e1aa842
 +
 +// DEDUP-LABEL: flow.executable private @int_ex_0
 +//       DEDUP: flow.executable private @int_ex_1
+-- 
+2.43.0
+

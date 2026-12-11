@@ -16,6 +16,9 @@ def Sahw_Dialect : Dialect {
   let name = "sahw";
   let summary = "Commands of the PYNQ-Z1 systolic accelerator (sa backend, command level)";
   let cppNamespace = "::mlir::iree_compiler::sa::sahw";
+  // Legacy attr-dict printing of inherent attributes (IREE v3.14 / MLIR
+  // default is strict properties): keeps the textual IR of the lit tests.
+  let useStrictPropertiesInAssemblyFormat = 0;
   let useDefaultTypePrinterParser = 1;
 }
 

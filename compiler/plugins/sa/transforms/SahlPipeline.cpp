@@ -12,6 +12,13 @@
 #include "SahwPasses.h"
 #include "iree/compiler/Codegen/Common/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Tensor/Transforms/Transforms.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
+#include "mlir/Dialect/Affine/ViewLikeInterfaceUtils.h"
 
 namespace mlir::iree_compiler::sa {
 namespace {
@@ -207,12 +214,172 @@ struct SahwFuseVePass : public PassWrapper<SahwFuseVePass, OperationPass<>> {
   }
 };
 
+// sa-collapse-indexed-nests: an element-wise nest of more than two loops whose
+// body reads its indices (linalg.index of a loop other than the last) or
+// gathers (tensor.extract) -> one flat loop, the indices recovered by remsi /
+// divsi from the innermost loop out (a unit loop's index is 0), the operands
+// collapsed and the result expanded back. IREE v3.14's reshape propagation
+// expands e.g. RoPE's rotate_half gather over tensor<1024xf32> into a
+// 1x16x1x32x2x1 nest; sahl-lower-generic merges a nest into two loops only
+// without such indices or gathers. The flat form is the one IREE gave before.
+// A dispatch without such a nest is left untouched.
+struct SaCollapseIndexedNestsPass : public PassWrapper<SaCollapseIndexedNestsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SaCollapseIndexedNestsPass)
+  StringRef getArgument() const override { return "sa-collapse-indexed-nests"; }
+  StringRef getDescription() const override {
+    return "Flattens an element-wise nest of more than two loops that reads its indices or gathers";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, linalg::LinalgDialect, tensor::TensorDialect>();
+  }
+
+  static bool candidate(linalg::GenericOp g) {
+    int64_t n = g.getNumLoops();
+    if (n <= 2 || g.getNumDpsInits() != 1 || g.getNumResults() != 1) return false;
+    if (llvm::any_of(g.getIteratorTypesArray(), [](utils::IteratorType t) { return t != utils::IteratorType::parallel; }))
+      return false;
+    if (llvm::any_of(g.getIndexingMapsArray(), [](AffineMap m) { return !m.isIdentity(); })) return false;
+    for (Value v : g->getOperands()) {
+      auto t = dyn_cast<RankedTensorType>(v.getType());
+      if (!t || !t.hasStaticShape()) return false;
+    }
+    Block &body = g.getRegion().front();
+    bool gathers = !body.getOps<tensor::ExtractOp>().empty();
+    bool innerIndex = llvm::any_of(body.getOps<linalg::IndexOp>(),
+                                   [&](linalg::IndexOp ix) { return int64_t(ix.getDim()) != n - 1; });
+    return gathers || innerIndex;
+  }
+
+  void runOnOperation() override {
+    SmallVector<linalg::GenericOp> todo;
+    getOperation().walk([&](linalg::GenericOp g) {
+      if (candidate(g)) todo.push_back(g);
+    });
+    if (todo.empty()) return;
+    for (linalg::GenericOp g : todo) {
+      OpBuilder b(g);
+      Location loc = g.getLoc();
+      int64_t n = g.getNumLoops();
+      auto outT = cast<RankedTensorType>(g.getResult(0).getType());
+      ArrayRef<int64_t> shape = outT.getShape();
+      SmallVector<ReassociationIndices> all{llvm::to_vector(llvm::seq<int64_t>(0, n))};
+      auto flat = [&](Value v) -> Value {
+        auto t = cast<RankedTensorType>(v.getType());
+        auto ft = RankedTensorType::get({t.getNumElements()}, t.getElementType());
+        return tensor::CollapseShapeOp::create(b, loc, ft, v, all);
+      };
+      SmallVector<Value> ins, outs;
+      for (Value v : g.getDpsInputs()) ins.push_back(flat(v));
+      outs.push_back(flat(g.getDpsInits()[0]));
+      // the indices the body reads, from the innermost loop out
+      Block &old = g.getRegion().front();
+      int64_t outer = n;                                 // the outermost loop read
+      for (linalg::IndexOp ix : old.getOps<linalg::IndexOp>()) outer = std::min<int64_t>(outer, ix.getDim());
+      SmallVector<Value> consts(n);
+      auto cst = [&](int64_t c) { return arith::ConstantIndexOp::create(b, loc, c).getResult(); };
+      Value c0 = cst(0);
+      for (int64_t d = n - 1; d >= outer; --d)
+        if (shape[d] != 1) consts[d] = cst(shape[d]);
+      AffineMap id1 = b.getMultiDimIdentityMap(1);
+      SmallVector<AffineMap> maps(ins.size() + 1, id1);
+      auto ng = linalg::GenericOp::create(
+          b, loc, TypeRange{outs[0].getType()}, ins, outs, maps, SmallVector<utils::IteratorType>{utils::IteratorType::parallel},
+          [&](OpBuilder &bb, Location l, ValueRange args) {
+            IRMapping map;
+            for (auto [a, na] : llvm::zip(old.getArguments(), args)) map.map(a, na);
+            SmallVector<Value> idx(n, c0);
+            if (outer < n) {
+              Value cur = linalg::IndexOp::create(bb, l, 0);
+              for (int64_t d = n - 1; d >= outer; --d) {
+                if (shape[d] == 1) continue;
+                idx[d] = arith::RemSIOp::create(bb, l, cur, consts[d]);
+                bool more = false;
+                for (int64_t e = d - 1; e >= outer; --e) more |= shape[e] != 1;
+                if (more) cur = arith::DivSIOp::create(bb, l, cur, consts[d]);
+              }
+            }
+            for (Operation &op : old.without_terminator()) {
+              if (auto ix = dyn_cast<linalg::IndexOp>(op)) {
+                map.map(ix.getResult(), idx[ix.getDim()]);
+                continue;
+              }
+              bb.clone(op, map);
+            }
+            auto y = cast<linalg::YieldOp>(old.getTerminator());
+            SmallVector<Value> ys;
+            for (Value v : y.getValues()) ys.push_back(map.lookupOrDefault(v));
+            linalg::YieldOp::create(bb, l, ys);
+          });
+      Value back = tensor::ExpandShapeOp::create(b, loc, outT, ng.getResult(0), all);
+      g.getResult(0).replaceAllUsesWith(back);
+      g.erase();
+    }
+    // the reshapes around the flat loop folded into their neighbours (an empty
+    // init collapsed, a collapse of the expansion): the forms IREE gave before
+    RewritePatternSet patterns(&getContext());
+    tensor::populateReassociativeReshapeFoldingPatterns(patterns);
+    tensor::populateFoldTensorEmptyPatterns(patterns);
+    tensor::CollapseShapeOp::getCanonicalizationPatterns(patterns, &getContext());
+    tensor::ExpandShapeOp::getCanonicalizationPatterns(patterns, &getContext());
+    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) signalPassFailure();
+  }
+};
+
+// sa-split-insert-slice-stores: a store of a chain of insert_slices -> one
+// store per slice, each slice's destination stored first unless it is undefined
+// (tensor.empty), in program order. A dispatch that assembles its output from
+// pieces (a prefill chunk's rows, fusion_design.md §6.7) then gives the kernel
+// one store per piece. IREE folds an insert_slice into its store only into an
+// undefined destination (iree-org/iree#24266, #24276) and leaves such a chain
+// whole; before v3.14 the local IREE patch 0005 split it the same way.
+struct SplitInsertSliceStore : OpRewritePattern<IREE::TensorExt::DispatchTensorStoreOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(IREE::TensorExt::DispatchTensorStoreOp store, PatternRewriter &rewriter) const override {
+    auto ins = store.getValue().getDefiningOp<tensor::InsertSliceOp>();
+    if (!ins) return failure();
+    SmallVector<OpFoldResult> offsets, sizes, strides;
+    if (failed(affine::mergeOffsetsSizesAndStrides(rewriter, store.getLoc(), store, ins, store.getDroppedDims(),
+                                                   offsets, sizes, strides)))
+      return failure();
+    if (!ins.getDest().getDefiningOp<tensor::EmptyOp>())
+      IREE::TensorExt::DispatchTensorStoreOp::create(rewriter, store.getLoc(), ins.getDest(), store.getTarget(),
+                                                     store.getTargetDims(), store.getMixedOffsets(),
+                                                     store.getMixedSizes(), store.getMixedStrides());
+    rewriter.replaceOpWithNewOp<IREE::TensorExt::DispatchTensorStoreOp>(store, ins.getSource(), store.getTarget(),
+                                                                        store.getTargetDims(), offsets, sizes, strides);
+    return success();
+  }
+};
+
+struct SaSplitInsertSliceStoresPass : public PassWrapper<SaSplitInsertSliceStoresPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SaSplitInsertSliceStoresPass)
+  StringRef getArgument() const override { return "sa-split-insert-slice-stores"; }
+  StringRef getDescription() const override { return "Splits a store of an insert_slice chain into one store per slice"; }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect, arith::ArithDialect, tensor::TensorDialect>();
+  }
+  void runOnOperation() override {
+    bool any = false;
+    getOperation().walk([&](IREE::TensorExt::DispatchTensorStoreOp st) {
+      any |= bool(st.getValue().getDefiningOp<tensor::InsertSliceOp>());
+    });
+    if (!any) return;                                   // (a dispatch without such a store is left untouched)
+    RewritePatternSet patterns(&getContext());
+    patterns.add<SplitInsertSliceStore>(&getContext());
+    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) signalPassFailure();
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<Pass> createSahwFuseVePass() { return std::make_unique<SahwFuseVePass>(); }
 void registerSahwFuseVePass() { PassRegistration<SahwFuseVePass>(); }
+void registerSaCollapseIndexedNestsPass() { PassRegistration<SaCollapseIndexedNestsPass>(); }
+void registerSaSplitInsertSliceStoresPass() { PassRegistration<SaSplitInsertSliceStoresPass>(); }
 
 void buildSahlPipeline(OpPassManager &pm, const TargetConfig &config) {
+  pm.nest<func::FuncOp>().addPass(std::make_unique<SaSplitInsertSliceStoresPass>());
+  pm.nest<func::FuncOp>().addPass(std::make_unique<SaCollapseIndexedNestsPass>());
   pm.nest<func::FuncOp>().addPass(createIREEComprehensiveBufferizePass(std::nullopt, std::nullopt));
   pm.nest<func::FuncOp>().addPass(createSaToSahlPass(config));
   pm.nest<func::FuncOp>().addPass(createSahlTilePass(config));

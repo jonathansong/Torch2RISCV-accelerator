@@ -167,29 +167,56 @@ unsigned readIdsAsI32(IRRewriter &rewriter, arith::ExtSIOp ext) {
   return n;
 }
 
+// A descending sort's comparator over (score, id) pairs, in one of two forms:
+//   cmpf oge %s0, %s1                                       (ties unordered)
+//   %a = cmpf oge %s0, %s1; %b = cmpf oge %s1, %s0; %n = xori %a, %b;
+//   %i = cmpi slt %id0, %id1; select %n, %a, %i              (stable: ties by id)
+// The Top-k that replaces the sort keeps the earlier candidate on a tie (OGT),
+// the stable order, which is also one of the unordered form's orders.
+static bool isDescendingComparator(Block &cmp) {
+  if (cmp.getNumArguments() != 4) return false;
+  Value s0 = cmp.getArgument(0), s1 = cmp.getArgument(1), id0 = cmp.getArgument(2), id1 = cmp.getArgument(3);
+  auto yield = dyn_cast<IREE::LinalgExt::YieldOp>(cmp.getTerminator());
+  if (!yield || yield.getNumOperands() != 1) return false;
+  auto isOge = [](Value v, Value l, Value r) {
+    auto c = v.getDefiningOp<arith::CmpFOp>();
+    return c && c.getPredicate() == arith::CmpFPredicate::OGE && c.getLhs() == l && c.getRhs() == r;
+  };
+  Value res = yield.getOperand(0);
+  if (cmp.getOperations().size() == 2) return isOge(res, s0, s1);
+  if (cmp.getOperations().size() != 6) return false;
+  auto sel = res.getDefiningOp<arith::SelectOp>();
+  if (!sel || !isOge(sel.getTrueValue(), s0, s1)) return false;
+  auto x = sel.getCondition().getDefiningOp<arith::XOrIOp>();
+  if (!x) return false;
+  Value a = sel.getTrueValue();
+  bool ordered = (x.getLhs() == a && isOge(x.getRhs(), s1, s0)) || (x.getRhs() == a && isOge(x.getLhs(), s1, s0));
+  auto ic = sel.getFalseValue().getDefiningOp<arith::CmpIOp>();
+  return ordered && ic && ic.getPredicate() == arith::CmpIPredicate::slt && ic.getLhs() == id0 && ic.getRhs() == id1;
+}
+
 bool rewriteTorchTopkSort(IREE::LinalgExt::SortOp sort, IRRewriter &rewriter) {
   if (sort.getNumResults() != 2 || sort.getDimension() != 1) return false;
-  auto scoresType = dyn_cast<RankedTensorType>(sort.getOutputs()[0].getType());
-  auto idsType = dyn_cast<RankedTensorType>(sort.getOutputs()[1].getType());
+  // The data to sort are the ins (since iree-org/iree#24658); the outs are
+  // inits the sort overwrites whole.
+  if (sort.getInputs().size() != 2 || sort.getOutputs().size() != 2) return false;
+  Value scores = sort.getInputs()[0], ids = sort.getInputs()[1];
+  auto scoresType = dyn_cast<RankedTensorType>(scores.getType());
+  auto idsType = dyn_cast<RankedTensorType>(ids.getType());
   if (!scoresType || !idsType || !scoresType.hasStaticShape() || !idsType.hasStaticShape() ||
       scoresType.getRank() != 2 || idsType.getRank() != 2 ||
       scoresType.getDimSize(0) != 1 || idsType.getShape() != scoresType.getShape() ||
       !scoresType.getElementType().isF32() || !idsType.getElementType().isInteger(64))
     return false;
   int64_t experts = scoresType.getDimSize(1);
-  if (experts < kMinExperts || experts > kMaxExperts || !isIotaIndices(sort.getOutputs()[1])) return false;
+  if (experts < kMinExperts || experts > kMaxExperts || !isIotaIndices(ids)) return false;
   llvm::DenseSet<Operation *> seen;
-  if (!comesFromProjection(sort.getOutputs()[0], seen)) return false;
+  if (!comesFromProjection(scores, seen)) return false;
   int64_t k = 0, kIds = 0;
   auto valueSlice = topkPrefixSlice(sort.getResult(0), k);
   auto indexSlice = topkPrefixSlice(sort.getResult(1), kIds);
   if (!valueSlice || !indexSlice || k != kIds || k < 1 || k >= experts || k > kMaxK) return false;
-  Block &comparator = sort.getRegion().front();
-  if (comparator.getOperations().size() != 2 || comparator.getNumArguments() != 4) return false;
-  auto cmp = dyn_cast<arith::CmpFOp>(comparator.front());
-  if (!cmp || cmp.getPredicate() != arith::CmpFPredicate::OGE ||
-      cmp.getLhs() != comparator.getArgument(0) || cmp.getRhs() != comparator.getArgument(1))
-    return false;
+  if (!isDescendingComparator(sort.getRegion().front())) return false;
 
   rewriter.setInsertionPoint(sort);
   auto loc = sort.getLoc();
@@ -205,7 +232,7 @@ bool rewriteTorchTopkSort(IREE::LinalgExt::SortOp sort, IRRewriter &rewriter) {
   Value initValues = linalg::FillOp::create(rewriter, loc, negInf, emptyValues).getResult(0);
   Value initIndices = linalg::FillOp::create(rewriter, loc, maxIndex, emptyIndices).getResult(0);
   auto topk = IREE::LinalgExt::TopkOp::create(rewriter, loc, TypeRange{valuesType, indicesType},
-      sort.getOutputs()[0], Value(), initValues, initIndices, 1);
+      scores, Value(), initValues, initIndices, 1);
   Block *body = rewriter.createBlock(&topk.getRegion(), {}, {f32, f32}, {loc, loc});
   rewriter.setInsertionPointToEnd(body);
   Value greater = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OGT,

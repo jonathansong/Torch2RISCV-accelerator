@@ -4,9 +4,11 @@
 # (IREE_CMAKE_PLUGIN_PATHS -> compiler/runtime/iree_runtime_plugin.cmake) and
 # -DIREE_EXTERNAL_HAL_DRIVERS=sa, so iree-run-module & co. know the "sa" driver.
 #
-#   compiler/scripts/build_sa_runtime.sh host     -> build/iree/build-sa-host
-#   compiler/scripts/build_sa_runtime.sh aarch64  -> build/iree/build-sa-aarch64 (KV260 A53, static)
+#   compiler/scripts/build_sa_runtime.sh host     -> $IREE_ROOT/build-sa-host (build/iree-v3.14.0)
+#   compiler/scripts/build_sa_runtime.sh aarch64  -> $IREE_ROOT/build-sa-aarch64 (KV260 A53, static)
 #   (the PYNQ-Z1's armv7 build: pynq-z1 branch)
+# SA_RT_BUILD=<dir> builds elsewhere (e.g. against another IREE_SRC; the
+# aarch64 build takes its host tools from $IREE_BUILD/tools).
 #
 # Targets: sa_hal_test (the C1 test), iree-run-module.
 set -euo pipefail
@@ -18,12 +20,12 @@ common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DIREE_BUILD_COMPILER=OFF -DIREE_BUI
         -DIREE_CMAKE_PLUGIN_PATHS="$SA_COMPILER/runtime" -DIREE_EXTERNAL_HAL_DRIVERS=sa)
 case "$which" in
   host)
-    B=$SA_REPO/build/iree/build-sa-host
+    B=${SA_RT_BUILD:-$IREE_ROOT/build-sa-host}
     cmake -S "$IREE_SRC" -B "$B" "${common[@]}" -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 >/dev/null
     ;;
   aarch64)
-    B=$SA_REPO/build/iree/build-sa-aarch64
-    HOST_TOOLS=$SA_REPO/build/iree/build-compiler/tools
+    B=${SA_RT_BUILD:-$IREE_ROOT/build-sa-aarch64}
+    HOST_TOOLS=$IREE_BUILD/tools
     [ -x "$HOST_TOOLS/iree-flatcc-cli" ] || {
       echo "missing host tool $HOST_TOOLS/iree-flatcc-cli; build the compiler tools first" >&2
       exit 1

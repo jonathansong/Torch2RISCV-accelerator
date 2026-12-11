@@ -17,6 +17,8 @@
 // submission must fail with the device status) followed by "qlinear" again
 // on a fresh device-side result (the device keeps working after an error).
 // Transport: SA_TRANSPORT.
+#include "iree/async/util/proactor_pool.h"
+#include "iree/base/internal/cpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,7 +96,7 @@ static void submit_and_wait(iree_hal_device_t* device, iree_hal_command_buffer_t
   CHECK(iree_hal_device_queue_execute(device, IREE_HAL_QUEUE_AFFINITY_ANY, iree_hal_semaphore_list_empty(),
                                       signal_list, cb, iree_hal_buffer_binding_table_empty(),
                                       IREE_HAL_EXECUTE_FLAG_NONE));
-  CHECK(iree_hal_semaphore_wait(sem, signal, iree_infinite_timeout(), IREE_HAL_WAIT_FLAG_DEFAULT));
+  CHECK(iree_hal_semaphore_wait(sem, signal, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE));
 }
 
 static int compare(const char* what, iree_hal_buffer_t* b, size_t offset, const void* want, size_t size) {
@@ -134,8 +136,14 @@ int main(int argc, char** argv) {
   CHECK(iree_hal_sa_driver_module_register(registry));
   iree_hal_driver_t* driver = NULL;
   CHECK(iree_hal_driver_registry_try_create(registry, IREE_SV("sa"), host, &driver));
+  iree_async_proactor_pool_t* proactor_pool = NULL;
+  CHECK(iree_async_proactor_pool_create(iree_numa_node_count(), /*node_ids=*/NULL,
+                                        iree_async_proactor_pool_options_default(), host, &proactor_pool));
+  iree_hal_device_create_params_t create_params = iree_hal_device_create_params_default();
+  create_params.proactor_pool = proactor_pool;
   iree_hal_device_t* device = NULL;
-  CHECK(iree_hal_driver_create_default_device(driver, host, &device));
+  CHECK(iree_hal_driver_create_default_device(driver, &create_params, host, &device));
+  iree_async_proactor_pool_release(proactor_pool);  // (the device retains it)
   sa_context_t* ctx = NULL;
   CHECK(sa_context_get(&ctx));
   printf("sa device: transport %s, D = %u, window %u MB at %#x\n", ctx->transport->name, ctx->transport->d,
@@ -143,8 +151,7 @@ int main(int argc, char** argv) {
 
   // executable
   iree_hal_executable_cache_t* cache = NULL;
-  iree_status_t loop_status = iree_ok_status();
-  CHECK(iree_hal_executable_cache_create(device, IREE_SV("default"), iree_loop_inline(&loop_status), &cache));
+  CHECK(iree_hal_executable_cache_create(device, IREE_SV("default"), &cache));
   iree_hal_executable_params_t params;
   iree_hal_executable_params_initialize(&params);
   params.caching_mode = IREE_HAL_EXECUTABLE_CACHING_MODE_ALIAS_PROVIDED_DATA;
@@ -152,11 +159,11 @@ int main(int argc, char** argv) {
   params.executable_data = iree_make_const_byte_span(exe_data, exe_size);
   iree_hal_executable_t* exe = NULL;
   CHECK(iree_hal_executable_cache_prepare_executable(cache, &params, &exe));
-  iree_hal_executable_export_ordinal_t qlinear = 0, axpb = 0;
-  CHECK(iree_hal_executable_lookup_export_by_name(exe, IREE_SV("qlinear"), &qlinear));
-  CHECK(iree_hal_executable_lookup_export_by_name(exe, IREE_SV("axpb"), &axpb));
-  printf("executable: %zu exports (qlinear = %u, axpb = %u)\n", iree_hal_executable_export_count(exe), qlinear,
-         axpb);
+  iree_hal_executable_function_t qlinear, axpb;
+  CHECK(iree_hal_executable_lookup_function_by_name(exe, IREE_SV("qlinear"), &qlinear));
+  CHECK(iree_hal_executable_lookup_function_by_name(exe, IREE_SV("axpb"), &axpb));
+  printf("executable: %zu exports (qlinear = %u, axpb = %u)\n", iree_hal_executable_function_count(exe),
+         (unsigned)qlinear.value, (unsigned)axpb.value);
 
   // buffers
   iree_hal_buffer_t* bx0 = make_buffer(device, x0s, x0);
@@ -213,8 +220,8 @@ int main(int argc, char** argv) {
   // axpb_off (sa-desc version 2): x and y in one buffer at byte offsets given
   // as push constants, A / B through the register setup table
   {
-    iree_hal_executable_export_ordinal_t off_ord = 0;
-    CHECK(iree_hal_executable_lookup_export_by_name(exe, IREE_SV("axpb_off"), &off_ord));
+    iree_hal_executable_function_t off_ord;
+    CHECK(iree_hal_executable_lookup_function_by_name(exe, IREE_SV("axpb_off"), &off_ord));
     uint32_t offx = read_param(dir, "offx"), offy = read_param(dir, "offy");
     iree_hal_buffer_t* one = make_buffer(device, offy + y1s, NULL);
     CHECK(iree_hal_buffer_map_write(one, offx, x1, x1s));
@@ -234,8 +241,8 @@ int main(int argc, char** argv) {
   }
 
   // submission 3: the device reports an error -> the submission fails
-  iree_hal_executable_export_ordinal_t fault = 0;
-  CHECK(iree_hal_executable_lookup_export_by_name(exe, IREE_SV("fault"), &fault));
+  iree_hal_executable_function_t fault;
+  CHECK(iree_hal_executable_lookup_function_by_name(exe, IREE_SV("fault"), &fault));
   CHECK(iree_hal_command_buffer_create(device, IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
                                        IREE_HAL_COMMAND_CATEGORY_DISPATCH, IREE_HAL_QUEUE_AFFINITY_ANY, 0, &cb));
   CHECK(iree_hal_command_buffer_begin(cb));
@@ -250,7 +257,7 @@ int main(int argc, char** argv) {
   iree_status_t st = iree_hal_device_queue_execute(device, IREE_HAL_QUEUE_AFFINITY_ANY,
                                                    iree_hal_semaphore_list_empty(), sig2, cb,
                                                    iree_hal_buffer_binding_table_empty(), IREE_HAL_EXECUTE_FLAG_NONE);
-  if (iree_status_is_ok(st)) st = iree_hal_semaphore_wait(sem2, 1, iree_infinite_timeout(), IREE_HAL_WAIT_FLAG_DEFAULT);
+  if (iree_status_is_ok(st)) st = iree_hal_semaphore_wait(sem2, 1, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE);
   iree_hal_command_buffer_release(cb);
   iree_hal_semaphore_release(sem2);
   if (iree_status_is_ok(st)) {

@@ -5,7 +5,7 @@
 # writes build/moe/granite_proxy/{ckpt,gp} and build/perfmodel/moe_gp.trace.
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd); cd $R
-P=build/iree/venv/bin/python
+P=${IREE_ROOT:-build/iree-v3.14.0}/venv/bin/python
 G=build/moe/granite_proxy; C=$G/ckpt; T=$G/gp
 $P - <<PY
 import torch

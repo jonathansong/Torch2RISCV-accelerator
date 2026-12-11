@@ -473,8 +473,9 @@ void replaceDynStores(func::FuncOp f) {
         ld = l;
         continue;
       }
+      // (MLIR's arith canonicalization folds a clamp's cmpi + select into maxsi / minsi)
       if (!isa<arith::ConstantOp, arith::SelectOp, arith::CmpIOp, arith::AddIOp, arith::IndexCastOp,
-               arith::IndexCastUIOp>(op)) {
+               arith::IndexCastUIOp, arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp>(op)) {
         ok = false;
         break;
       }
@@ -508,6 +509,15 @@ void replaceDynStores(func::FuncOp f) {
               case P::sgt: case P::ugt: r = *x > *y; break;
               case P::sge: case P::uge: r = *x >= *y; break;
             }
+          }
+        } else if (isa<arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp>(op)) {
+          auto x = ev(op->getOperand(0)), y = ev(op->getOperand(1));
+          if (x && y) {
+            bool isMax = isa<arith::MaxSIOp, arith::MaxUIOp>(op);
+            if (isa<arith::MaxSIOp, arith::MinSIOp>(op))
+              r = isMax ? std::max(*x, *y) : std::min(*x, *y);
+            else
+              r = int64_t(isMax ? std::max(uint64_t(*x), uint64_t(*y)) : std::min(uint64_t(*x), uint64_t(*y)));
           }
         } else if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op)) {
           r = ev(op->getOperand(0));

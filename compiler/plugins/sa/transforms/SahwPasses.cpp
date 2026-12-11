@@ -237,6 +237,8 @@ void registerSahwPasses() {
   registerSahlExpandKernelsPass();
   registerSahlToSahwPass();
   registerSahwFuseVePass();
+  registerSaCollapseIndexedNestsPass();
+  registerSaSplitInsertSliceStoresPass();
   PassRegistration<SahwSplitHeadPass>();
   PassRegistration<SahwAssignRegistersPass>();
 }

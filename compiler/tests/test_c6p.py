@@ -27,7 +27,7 @@ D = int(os.environ.get("SA_D", "8"))   # the array size (the overlay's; compile_
 COMPILER = os.path.abspath(os.path.join(HERE, ".."))
 REPO = os.path.abspath(os.path.join(COMPILER, ".."))
 PY = sys.executable
-RUN = os.path.join(REPO, "build", "iree", "build-sa-host", "runtime", "plugins", "hal", "drivers", "sa", "sa-llm-run")
+RUN = os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-sa-host", "runtime", "plugins", "hal", "drivers", "sa", "sa-llm-run")
 # stories15M's prompt (llama2.c tokenizer): "Once upon a time, there was a little girl named Lily. She"
 STORIES_PROMPT = [1, 9038, 2501, 263, 931, 29892, 727, 471, 263, 2217, 7826, 4257, 365, 2354, 29889, 2296]
 

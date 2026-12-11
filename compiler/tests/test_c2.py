@@ -45,7 +45,7 @@ import sadesc  # noqa: E402
 from export_w8a8 import pack_b  # noqa: E402
 from ref_model import DeviceModel, SfuExact, quantize_rows  # noqa: E402
 
-BUILD = os.path.join(REPO, "build", "iree")
+BUILD = os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0"))
 IREE_COMPILE = os.path.join(BUILD, "build-compiler", "tools", "iree-compile")
 IREE_RUN = os.path.join(BUILD, "build-sa-host", "tools", "iree-run-module")
 CASES = [  # name, k, n, x i32

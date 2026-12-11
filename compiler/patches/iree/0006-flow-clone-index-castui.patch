@@ -1,0 +1,96 @@
+From ec3eb3af8e795a9ac002275b142852622a3fa0da Mon Sep 17 00:00:00 2001
+From: sa-upgrade <sa-upgrade@localhost>
+Date: Fri, 11 Dec 2026 06:46:52 +0800
+Subject: [PATCH] 0006-flow-clone-index-castui: [Flow] Clone arith.index_castui
+ into dispatch regions like arith.index_cast
+
+isCloneableIntoDispatchOp lists arith.index_cast but not its unsigned
+form. Since the integer range optimizations rewrite a non-negative
+index_cast to index_castui, a scalar chain that IREE used to clone into
+a dispatch now stops at the cast: e.g. the clamped offset of a KV cache
+write read from a position tensor,
+
+  %e = tensor.extract %pos[] : tensor<i64>
+  ...                                  // clamp to [0, T_max]
+  %i = arith.index_castui %c : i64 to index
+  %r = tensor.insert_slice %row into %kc[%i, 0] ...
+
+The offset becomes a workload operand of the dispatch, the extract stays
+outside it, and is lowered to flow.tensor.load: the element is read back
+to the host, a device-to-host transfer and a wait, before each decode
+step's dispatch (and once per row in a prefill chunk).
+
+Treat arith.index_castui as cloneable, as arith.index_cast is. A cast
+used as a dynamic size of the dispatch region stays outside, as for the
+signed cast (hasUnfusableUseInDispatch).
+---
+ .../Dialect/Flow/Transforms/RegionOpUtils.cpp |  7 ++--
+ ...clone_producers_into_dispatch_regions.mlir | 37 +++++++++++++++++++
+ 2 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/compiler/src/iree/compiler/Dialect/Flow/Transforms/RegionOpUtils.cpp b/compiler/src/iree/compiler/Dialect/Flow/Transforms/RegionOpUtils.cpp
+index 2dcd0b0..d209240 100644
+--- a/compiler/src/iree/compiler/Dialect/Flow/Transforms/RegionOpUtils.cpp
++++ b/compiler/src/iree/compiler/Dialect/Flow/Transforms/RegionOpUtils.cpp
+@@ -872,9 +872,10 @@ bool isCloneableIntoDispatchOp(Operation *op,
+   // TODO(#8637): `tensor.collapse_shape` and `tensor.expand_shape` are
+   // trivially cloneable too, but they cause problems
+   // with bufferization. Make them cloneable when fixed.
+-  if (isa<affine::AffineApplyOp, arith::IndexCastOp, linalg::FillOp,
+-          tensor::EmptyOp, tensor::ExtractOp, tensor::ExtractSliceOp,
+-          complex::CreateOp, IREE::Encoding::UnsetEncodingOp>(op)) {
++  if (isa<affine::AffineApplyOp, arith::IndexCastOp, arith::IndexCastUIOp,
++          linalg::FillOp, tensor::EmptyOp, tensor::ExtractOp,
++          tensor::ExtractSliceOp, complex::CreateOp,
++          IREE::Encoding::UnsetEncodingOp>(op)) {
+     return true;
+   }
+   if (clBlockMatmulProducerFusion && shouldBlockMatmulProducerFusion(op)) {
+diff --git a/compiler/src/iree/compiler/DispatchCreation/test/clone_producers_into_dispatch_regions.mlir b/compiler/src/iree/compiler/DispatchCreation/test/clone_producers_into_dispatch_regions.mlir
+index b4bd7b8..a1b8fbb 100644
+--- a/compiler/src/iree/compiler/DispatchCreation/test/clone_producers_into_dispatch_regions.mlir
++++ b/compiler/src/iree/compiler/DispatchCreation/test/clone_producers_into_dispatch_regions.mlir
+@@ -966,3 +966,40 @@ util.func public @dont_clone_gather_like(%arg0: tensor<4x1x4xi64>, %arg1: tensor
+ //       CHECK:      %[[ATTENTION:.+]] = iree_linalg_ext.attention
+ //       CHECK:        ins({{.*}}, %[[DISPATCHK]], %[[DISPATCHV]]
+ //       CHECK:      flow.return %[[ATTENTION]]
++
++// -----
++
++// An unsigned index cast is cloned like a signed one: here the offset of a
++// KV cache write read from a position tensor. Left outside, the cast's operand
++// (the extracted element) would be read on the host before the dispatch.
++util.func public @clone_index_castui_of_extract(%pos: tensor<i64>, %row: tensor<256xi8>, %kc: tensor<9216x256xi8>) -> tensor<9216x256xi8> {
++  %e = tensor.extract %pos[] : tensor<i64>
++  %i = arith.index_castui %e : i64 to index
++  %0 = flow.dispatch.region -> (tensor<9216x256xi8>) {
++    %1 = tensor.insert_slice %row into %kc[%i, 0] [1, 256] [1, 1] : tensor<256xi8> into tensor<9216x256xi8>
++    flow.return %1 : tensor<9216x256xi8>
++  }
++  util.return %0 : tensor<9216x256xi8>
++}
++// CHECK-LABEL: func public @clone_index_castui_of_extract
++//  CHECK-SAME:   %[[POS:[A-Za-z0-9]+]]: tensor<i64>
++//       CHECK:   flow.dispatch.region
++//       CHECK:     %[[E:.+]] = tensor.extract %[[POS]][]
++//       CHECK:     %[[I:.+]] = arith.index_castui %[[E]] : i64 to index
++//       CHECK:     tensor.insert_slice %{{.+}} into %{{.+}}[%[[I]], 0]
++
++// -----
++
++// Do no clone unsigned index casts when they are operands to the dispatch
++util.func public @dont_clone_index_castui_type_op(%arg0 : i64) -> tensor<?xf32> {
++  %0 = arith.index_castui %arg0 : i64 to index
++  %1 = flow.dispatch.region[] -> (tensor<?xf32>{%0}) {
++    %2 = tensor.empty(%0) : tensor<?xf32>
++    flow.return %2 : tensor<?xf32>
++  }
++  util.return %1 : tensor<?xf32>
++}
++// CHECK-LABEL: func public @dont_clone_index_castui_type_op
++//       CHECK:   arith.index_castui
++//       CHECK:   flow.dispatch.region
++//   CHECK-NOT:   arith.index_castui
+-- 
+2.43.0
+

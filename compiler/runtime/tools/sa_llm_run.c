@@ -215,7 +215,8 @@ static iree_status_t run(iree_allocator_t host) {
   iree_tooling_module_list_initialize(&modules);
   iree_status_t status = iree_tooling_load_modules_from_flags(instance, host, &modules);
   iree_vm_context_t* context = NULL;
-  iree_hal_device_t* device = NULL;
+  iree_hal_device_list_t* device_list = NULL;
+  iree_hal_device_t* device = NULL;  // (the first of the list, borrowed)
   iree_hal_allocator_t* allocator = NULL;
   iree_vm_module_t* main_module = NULL;
   if (iree_status_is_ok(status)) {
@@ -224,7 +225,11 @@ static iree_status_t run(iree_allocator_t host) {
   }
   if (iree_status_is_ok(status)) {
     status = iree_tooling_create_context_from_flags(instance, modules.count, modules.values, IREE_SV("sa"), host,
-                                                    &context, &device, &allocator);
+                                                    &context, &device_list, &allocator, /*out_replay_recorder=*/NULL);
+  }
+  if (iree_status_is_ok(status)) {
+    device = iree_hal_device_list_at(device_list, 0);
+    if (!device) status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION, "no device created");
   }
   iree_vm_function_t function;
   if (iree_status_is_ok(status)) {
@@ -508,7 +513,7 @@ static iree_status_t run(iree_allocator_t host) {
   free(logits);
   iree_vm_context_release(context);
   iree_hal_allocator_release(allocator);
-  iree_hal_device_release(device);
+  iree_hal_device_list_free(device_list);
   iree_tooling_module_list_reset(&modules);
   iree_vm_instance_release(instance);
   return status;

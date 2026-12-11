@@ -264,6 +264,37 @@ struct FormAttnRegionsPass : public PassWrapper<FormAttnRegionsPass, OperationPa
     SmallVector<Value> rets;
     for (Value v : escaping) rets.push_back(m.lookup(v));
     IREE::Flow::ReturnOp::create(b, last->getLoc(), rets);
+    // a cache slice from outside through reshapes (IREE v3.14: a slice of the
+    // [T_max, hd] cache of one KV head, expanded to [T, 1, hd]) goes inside: left
+    // outside, the reshape keeps IREE from cloning the slice into the dispatch,
+    // and the slice becomes a copy of the cache's first T rows before each
+    // attention (a stream copy, ending the descriptor list)
+    SmallVector<SmallVector<Operation *>> outsideViews;   // (erased with the regions, unused then)
+    {
+      llvm::SetVector<Value> views;
+      mlir::visitUsedValuesDefinedAbove(region.getBody(), region.getBody(), [&](OpOperand *use) {
+        Value v = use->get();
+        if (!isReshape(v.getDefiningOp())) return;
+        Value s = v;
+        while (isReshape(s.getDefiningOp())) s = s.getDefiningOp()->getOperand(0);
+        if (s.getDefiningOp<tensor::ExtractSliceOp>()) views.insert(v);
+      });
+      b.setInsertionPointToStart(&body);
+      for (Value v : views) {
+        SmallVector<Operation *> chain;
+        for (Value s = v; s.getDefiningOp(); s = s.getDefiningOp()->getOperand(0)) {
+          chain.push_back(s.getDefiningOp());
+          if (isa<tensor::ExtractSliceOp>(chain.back())) break;
+        }
+        IRMapping cm;
+        for (Operation *o : llvm::reverse(chain)) b.clone(*o, cm);
+        Value nv = cm.lookup(v);
+        v.replaceUsesWithIf(nv, [&](OpOperand &use) {
+          return region.getBody().isAncestor(use.getOwner()->getParentRegion());
+        });
+        outsideViews.push_back(chain);
+      }
+    }
     // the dynamic sizes from outside, bounded
     if (maxDynamic > 0) {
       llvm::SetVector<Value> sizes;
@@ -289,6 +320,10 @@ struct FormAttnRegionsPass : public PassWrapper<FormAttnRegionsPass, OperationPa
         return a && !in.contains(a);
       });
     for (Operation *o : llvm::reverse(ops)) o->erase();
+    for (auto &chain : outsideViews)
+      for (Operation *o : chain)
+        if (o->use_empty()) o->erase();
+        else break;
   }
 
   void runOnOperation() override {

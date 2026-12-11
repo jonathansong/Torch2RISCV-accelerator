@@ -12,7 +12,7 @@ links under `build/` hold absolute paths.
 |---|---|---|
 | apt: `clang lld llvm cmake ninja-build ccache gcc-aarch64-linux-gnu g++ git git-lfs gh rsync` | clang 18.1.3, cmake 3.28.3, gcc-aarch64 13.3.0 | IREE, firmware (rv32imc), the aarch64 runtime |
 | Miniconda in `~/miniconda3` | base Python 3.13.12; env `py311` with Python 3.11.15 | the interpreters of the two venvs |
-| `build/iree/venv` | `compiler/requirements-main.txt` | frontend, oracle, quality evaluation |
+| `build/iree-v3.14.0/venv` (`$SA_VENV`; `build/iree/venv` for the 3.11 pin) | `compiler/requirements-main.txt` (iree-base-compiler / runtime 3.14.0 since 2026-12) | frontend, oracle, quality evaluation |
 | `build/llmc_venv` | `compiler/requirements-llmc.txt` | llm-compressor |
 | Vivado 2024.1 (reinstalled) | `~/Projects/Vivado/Vivado/2024.1` | xsim, bitstreams |
 | NVIDIA driver | recent enough for CUDA 12.8 builds of PyTorch | GPU quantization |

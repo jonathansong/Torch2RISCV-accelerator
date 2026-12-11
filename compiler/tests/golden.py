@@ -28,7 +28,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 GOLDEN = os.path.join(REPO, "build", "golden")
-IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(REPO, "build", "iree", "build-compiler"))
+IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-compiler"))
 COMPILE = os.path.join(IREE_BUILD, "tools", "iree-compile")
 
 # (case, the model's sa_sources, extra iree-compile flags)

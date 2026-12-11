@@ -15,6 +15,9 @@ def Sahl_Dialect : Dialect {
   let name = "sahl";
   let summary = "Tile level of the sa backend: explicit DDR <-> local traffic around linalg on local buffers";
   let cppNamespace = "::mlir::iree_compiler::sa::sahl";
+  // Legacy attr-dict printing of inherent attributes (IREE v3.14 / MLIR
+  // default is strict properties): keeps the textual IR of the lit tests.
+  let useStrictPropertiesInAssemblyFormat = 0;
 }
 
 class Sahl_Op<string mnemonic, list<Trait> traits = []> : Op<Sahl_Dialect, mnemonic, traits>;

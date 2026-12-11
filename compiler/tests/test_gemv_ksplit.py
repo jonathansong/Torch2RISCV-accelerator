@@ -30,9 +30,9 @@ sys.path.insert(0, HERE)
 import perf_model as PM  # noqa: E402
 import test_c6p as T  # noqa: E402
 
-IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(REPO, "build", "iree", "build-compiler"))
+IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-compiler"))
 COMPILE = os.path.join(IREE_BUILD, "tools", "iree-compile")
-RUN_MODULE = os.path.join(REPO, "build", "iree", "build-sa-host", "tools", "iree-run-module")
+RUN_MODULE = os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-sa-host", "tools", "iree-run-module")
 OUT = os.path.join(REPO, "build", "gemv_ksplit")
 D, NT = 16, 8                                     # the array size; output tiles (N = 128)
 BLOCK = 4080

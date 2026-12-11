@@ -35,6 +35,23 @@ std::optional<Lin> dynLin(Value size) {
   return linOf(size);
 }
 
+// A KV cache view's dynamic length (its one dynamic size): a slice of the
+// cache (a subview with one dynamic size), or the binding itself when IREE
+// folded the slice's offset into the binding (v3.14, a cache of one KV head),
+// possibly through a reshape of unit dimensions (v3.14: the slice of a
+// [T, hd] cache expanded to [T, 1, hd]); null otherwise.
+static Value cacheLength(Value view) {
+  while (true) {
+    if (auto e = view.getDefiningOp<memref::ExpandShapeOp>()) view = e.getSrc();
+    else if (auto c = view.getDefiningOp<memref::CollapseShapeOp>()) view = c.getSrc();
+    else break;
+  }
+  if (auto sv = view.getDefiningOp<memref::SubViewOp>()) return sv.getSizes().size() == 1 ? sv.getSizes()[0] : Value();
+  if (auto sub = view.getDefiningOp<IREE::HAL::InterfaceBindingSubspanOp>())
+    return sub.getDynamicDims().size() == 1 ? sub.getDynamicDims()[0] : Value();
+  return {};
+}
+
 void KernelMatcher::matchAll(func::FuncOp f) {
   // the micro-kernels (§8.8), as --iree-sa-ukernels allows; a gated FFN before
   // the linear layers (its contractions are not linear layers on their own)
@@ -641,13 +658,13 @@ bool KernelMatcher::matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *pla
   auto k = operandOf(bmm, 1);
   if (!k || !ddrRoot(k->view)) return no("K");
   auto kt = cast<MemRefType>(k->view.getType());
-  auto ksv = k->view.getDefiningOp<memref::SubViewOp>();
+  Value kLen = cacheLength(k->view);
   // [T, H, hd], or [T, hd] for one KV head
   if (!(kt.getRank() == 3 || (kt.getRank() == 2 && p.H == 1)) || !kt.isDynamicDim(0) ||
       (kt.getRank() == 3 && kt.getDimSize(1) != p.H) || kt.getDimSize(kt.getRank() - 1) != p.hd ||
-      !kt.getElementType().isInteger(8) || !ksv || ksv.getSizes().size() != 1)
+      !kt.getElementType().isInteger(8) || !kLen)
     return no("K view");
-  p.kCache = k->view, p.tK = ksv.getSizes()[0];
+  p.kCache = k->view, p.tK = kLen;
   cover.append(k->cover.begin(), k->cover.end());
   // the accumulator: filled, the scores' epilogue
   Value acc = bmm.getDpsInits()[0];
@@ -711,14 +728,13 @@ bool KernelMatcher::matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *pla
   auto v = operandOf(p.pv, 1);
   if (!v || !ddrRoot(v->view)) return no("V");
   auto vt = cast<MemRefType>(v->view.getType());
-  auto vsv = v->view.getDefiningOp<memref::SubViewOp>();
+  Value vLen = cacheLength(v->view);
   // [H, hd / D, T, D], or [hd / D, T, D] for one KV head
   const int64_t vr = vt.getRank();
   if (!(vr == 4 || (vr == 3 && p.H == 1)) || (vr == 4 && vt.getDimSize(0) != p.H) || !vt.isDynamicDim(vr - 2) ||
-      vt.getDimSize(vr - 1) != d || vt.getDimSize(vr - 3) * d != p.hd || !vt.getElementType().isInteger(8) || !vsv ||
-      vsv.getSizes().size() != 1)
+      vt.getDimSize(vr - 1) != d || vt.getDimSize(vr - 3) * d != p.hd || !vt.getElementType().isInteger(8) || !vLen)
     return no("V view");
-  p.vCache = v->view, p.tV = vsv.getSizes()[0];
+  p.vCache = v->view, p.tV = vLen;
   cover.append(v->cover.begin(), v->cover.end());
   cover.push_back(p.pv);
   Value acc2 = p.pv.getDpsInits()[0];
