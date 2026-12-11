@@ -1,29 +1,32 @@
-From: jonathansong <7958352+jonathansong@users.noreply.github.com>
-Subject: [PATCH] [PluginAPI] Add a plugin hook after dispatch region formation
+From d156ec036f3879eac225bbf0e7a8a7974d79032b Mon Sep 17 00:00:00 2001
+From: sa-upgrade <sa-upgrade@localhost>
+Date: Thu, 10 Dec 2026 00:34:29 +0800
+Subject: [PATCH] 0004-pluginapi-dispatch-region-formation-hook: [PluginAPI]
+ Add a plugin hook after dispatch region formation
 
-PipelineExtensions::extendDispatchRegionFormationPassPipeline: passes run in
-the dispatch creation pipeline once the flow.dispatch.region ops are formed
-(producers cloned in), before ConvertDispatchRegionsToWorkgroups. The sa
-plugin merges decode's attention regions there (FormAttnRegions.cpp,
-docs/fusion_design.md §6.4.1); the default is a no-op, so the compiler is
-unchanged without such a plugin. DispatchCreation takes the hook as an
-optional callback and does not depend on the plugin API.
+---
+ compiler/src/iree/compiler/DispatchCreation/Passes.cpp | 6 +++++-
+ compiler/src/iree/compiler/DispatchCreation/Passes.h   | 5 ++++-
+ compiler/src/iree/compiler/Pipelines/Pipelines.cpp     | 9 ++++++++-
+ compiler/src/iree/compiler/PluginAPI/Client.h          | 6 ++++++
+ compiler/src/iree/compiler/PluginAPI/PluginManager.h   | 7 +++++++
+ 5 files changed, 30 insertions(+), 3 deletions(-)
 
 diff --git a/compiler/src/iree/compiler/DispatchCreation/Passes.cpp b/compiler/src/iree/compiler/DispatchCreation/Passes.cpp
-index d5c8395..a4d7d8c 100644
+index 477051b..2e3735d 100644
 --- a/compiler/src/iree/compiler/DispatchCreation/Passes.cpp
 +++ b/compiler/src/iree/compiler/DispatchCreation/Passes.cpp
-@@ -304,7 +304,8 @@ static void addDispatchRegionCreationPasses(OpPassManager &passManager,
+@@ -368,7 +368,8 @@ static void addDispatchRegionCreationPasses(OpPassManager &passManager,
  
  // Apply preprocessing and form dispatch regions
  void buildDispatchCreationPassPipeline(
 -    OpPassManager &passManager, const TransformOptions &transformOptions) {
 +    OpPassManager &passManager, const TransformOptions &transformOptions,
 +    std::function<void(OpPassManager &)> extendRegionFormation) {
- 
-   // Inject tensor tracing early as we need to have the tracers in the IR
-   // prior to dispatch region formation where we may lose access to them.
-@@ -346,6 +347,9 @@ void buildDispatchCreationPassPipeline(
+   // Layouts materialized before dispatch creation are specific to the target
+   // that they were materialized for, independent of the data-tiling options.
+   passManager.addPass(createVerifyMaterializedLayoutTargetPass());
+@@ -413,6 +414,9 @@ void buildDispatchCreationPassPipeline(
  
    addDispatchRegionCreationPreprocessingPasses(passManager, transformOptions);
    addDispatchRegionCreationPasses(passManager, transformOptions);
@@ -34,10 +37,10 @@ index d5c8395..a4d7d8c 100644
    FunctionLikeNest(passManager)
        .addPass(DispatchCreation::createConvertDispatchRegionsToWorkgroupsPass)
 diff --git a/compiler/src/iree/compiler/DispatchCreation/Passes.h b/compiler/src/iree/compiler/DispatchCreation/Passes.h
-index cc1f2b3..3ddd7b9 100644
+index f215356..42c2a93 100644
 --- a/compiler/src/iree/compiler/DispatchCreation/Passes.h
 +++ b/compiler/src/iree/compiler/DispatchCreation/Passes.h
-@@ -83,8 +83,11 @@ struct TransformOptions : PassPipelineOptions<TransformOptions> {
+@@ -127,8 +127,11 @@ struct TransformOptions : PassPipelineOptions<TransformOptions> {
    };
  };
  
@@ -48,13 +51,13 @@ index cc1f2b3..3ddd7b9 100644
 +    OpPassManager &passManager, const TransformOptions &transformOptions,
 +    std::function<void(OpPassManager &)> extendRegionFormation = nullptr);
  
- //===----------------------------------------------------------------------===//
- // Register all Passes
+ /// Configuration of `buildDataTilingEncodingPassPipeline`.
+ struct DataTilingEncodingOptions {
 diff --git a/compiler/src/iree/compiler/Pipelines/Pipelines.cpp b/compiler/src/iree/compiler/Pipelines/Pipelines.cpp
-index 8278678..46c0292 100644
+index 653d099..cc8bb7a 100644
 --- a/compiler/src/iree/compiler/Pipelines/Pipelines.cpp
 +++ b/compiler/src/iree/compiler/Pipelines/Pipelines.cpp
-@@ -374,8 +374,15 @@ void buildIREEVMTransformPassPipeline(
+@@ -382,8 +382,15 @@ void buildIREEVMTransformPassPipeline(
        if (hooks.beforePhase) {
          hooks.beforePhase(IREEVMPipelinePhase::DispatchCreation, passManager);
        }
@@ -89,10 +92,10 @@ index 3c7ade9..0df9abb 100644
  
  // Policy for how to activate the plugin.
 diff --git a/compiler/src/iree/compiler/PluginAPI/PluginManager.h b/compiler/src/iree/compiler/PluginAPI/PluginManager.h
-index ef19499..2661c02 100644
+index c249b3d..f570836 100644
 --- a/compiler/src/iree/compiler/PluginAPI/PluginManager.h
 +++ b/compiler/src/iree/compiler/PluginAPI/PluginManager.h
-@@ -134,6 +134,13 @@ public:
+@@ -190,6 +190,13 @@ public:
      }
    }
  
@@ -106,3 +109,6 @@ index ef19499..2661c02 100644
    // Populates the given list of HAL target devices for all initialized
    // plugins.
    void populateHALTargetDevices(IREE::HAL::TargetDeviceList &list);
+-- 
+2.43.0
+

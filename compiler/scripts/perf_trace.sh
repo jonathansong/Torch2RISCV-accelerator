@@ -6,11 +6,12 @@
 R=$(cd "$(dirname "$0")/../.." && pwd)
 D=${DEPLOY:-$R/build/deploy_kv260_d16_100mhz_w128_p6_red}/${MODEL:-c6p_qwen3}
 O=${OUTDIR:-$R/build/perfmodel}; mkdir -p $O
-P=$R/build/iree/venv/bin/python
+IR=${IREE_ROOT:-$R/build/iree-v3.14.0}
+P=$IR/venv/bin/python
 S=/tmp/sa_perf_$$.sock
 $P $R/compiler/sim/sa_sim_server.py --d 16 --mb ${MB:-640} --socket $S --once --trace $O/${OUT:-qwen3}.trace > $O/${OUT:-qwen3}.server.log 2>&1 &
 sleep 5
 T=$($P -c "import numpy as np; print(','.join(map(str, np.resize(np.load('$D/prompt.npy'), 32).tolist())))")
-time SA_PROFILE=1 SA_SIM_SOCKET=$S $R/build/iree/build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run --device=sa \
+time SA_PROFILE=1 SA_SIM_SOCKET=$S $IR/build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run --device=sa \
   --module=$D/sa.vmfb --parameters=model=$D/sa_packed.irpa --tokens=$T --generate=2 $(cat $D/sa_args.txt 2>/dev/null || echo --pad=16 --prefill=16)
 wait

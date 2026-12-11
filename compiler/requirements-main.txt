@@ -1,4 +1,4 @@
-# build/iree/venv (Python 3.13.12): frontend, oracle, quality_eval. pip freeze, 2026-11-29.
+# build/iree-v3.14.0/venv (Python 3.13.12): frontend, oracle, quality_eval. pip freeze, 2026-11-29; iree 3.14.0 since 2026-12.
 --extra-index-url https://download.pytorch.org/whl/cpu
 annotated-doc==0.0.5
 anyio==4.15.1
@@ -13,8 +13,8 @@ httpcore==1.0.9
 httpx==0.28.1
 huggingface_hub==1.33.0
 idna==3.20
-iree-base-compiler==3.11.0
-iree-base-runtime==3.11.0
+iree-base-compiler==3.14.0
+iree-base-runtime==3.14.0
 iree-turbine==3.9.0
 Jinja2==3.1.6
 markdown-it-py==4.2.0

@@ -29,8 +29,8 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "compiler", "frontend"))
 import argmax_module  # noqa: E402
 
-IREE_SRC = os.path.join(REPO, "build", "iree", "src")
-IREE_COMPILE = os.path.join(REPO, "build", "iree", "build-compiler", "tools", "iree-compile")
+IREE_SRC = os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "src")
+IREE_COMPILE = os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-compiler", "tools", "iree-compile")
 BUILTINS = os.path.join(IREE_SRC, "third_party", "llvm-project", "compiler-rt", "lib", "builtins")
 CLANG = os.environ.get("CLANG", "clang-18")
 LLD = os.environ.get("LLD", "ld.lld-18")

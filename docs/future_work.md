@@ -115,7 +115,7 @@ Each expert's weights then stream once per chunk instead of once per row. Plan i
 | **CI** | every compiler change is checked by hand today | 2–3 days |
 | **Executable generalization upstream** (iree-org/iree #25059, design issue #25124) | removes patch 0003 from the local stack | depends on review |
 | Patch 0004 upstream (plugin hook after region formation) | removes patch 0004; a second out-of-tree plugin needs the same kind of hook (see **Upstream** below) | depends on review |
-| Rebase onto a current IREE | pinned at `e4a3b0405d` (3.11.0) plus five patches; the cost grows with time; drops patch 0005 (fixed upstream in #24266, #24276) | 1 week or more |
+| ~~Rebase onto a current IREE~~ | **done 2026-12**: v3.14.0 plus patches 0003, 0004, 0006 (0001, 0002, 0005 upstream); see **Rebase** below. Next: once per release | 1 week (this time) |
 | Codegen decision report | says which path, tiles and K blocks a dispatch got, and why a kernel did not match | days |
 | Lifetime-based local memory planning (3a / 3b) | prefill and long context; designed in [`local_memory_planning.md`](local_memory_planning.md) | 2–3 weeks |
 
@@ -196,6 +196,29 @@ We adopt it:
 
 Rebasing once per IREE release keeps each step small; the cost of the current
 pin grows with every month.
+
+**Done: 3.11 (`e4a3b0405d`) to v3.14.0, 2026-12** (branch `iree-v3.14`,
+`compiler/scripts/try_iree_upgrade.sh`). Patches: 0001, 0002, 0005 dropped
+(upstream), 0003 applied cleanly, 0004 resolved by hand. What changed for the
+plugin, each found by the steps above:
+- whole-model compiles: reshape propagation gives gathers N-D nests
+  (`sa-collapse-indexed-nests`); insert_slice chains are no longer folded into
+  their store (`sa-split-insert-slice-stores` replaces 0005); a stable sort's
+  comparator (`FormMoeRegions`);
+- the runtime: HAL module version 7 (proactor semaphores, device lists,
+  executable function ids): `sa_device.c` rewritten after the new local_sync
+  device;
+- end to end: the int8 quantization of prefill's last row fused into the
+  dispatch of its maximum (`sahl-tile`'s two-pass flat pieces, llama); a single
+  KV head's cache slice folded into the binding or reshaped before the attention
+  (the kernel matcher, `sa-form-attn-regions`; gemma, which also copied its K
+  cache before each attention: 310 descriptor lists for 22);
+- the board: a host read of the position before each decode step
+  (`index_castui` not cloned into dispatches; patch 0006).
+Result: every release model bit-exact against its v2.x reference on the sim and
+the board; decode within 0.3–0.6 ms per step of the 3.11 build (Granite 24:
+105.6 vs 104.4 ms; dense: [`iree_compiler_plan.md`](iree_compiler_plan.md)
+§8.24).
 
 ## 4. Measurements and releases
 

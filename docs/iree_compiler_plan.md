@@ -1719,6 +1719,51 @@ With k = 1.11 the part outside attention at T = 2048 comes to 626.1 − 1.11 · 
 
 **Decode attention and the prefill chunk kernel (2026-10-18..20, [`fusion_design.md`](fusion_design.md) §6).** Decode's attention chain (q path, scores, probabilities, p · V, int8 output) is one dispatch per layer: a region pass after IREE's region formation (`FormAttnRegions.cpp`, IREE patch 0004's hook) and a kernel `attn_layer`; decode device time −1.1% to −4.8% on the board. A prefill chunk's 16 attention rows are one dispatch per layer too (`hf_generic` writes the rows' K / V first; kernel `attn_chunk`: per KV head two passes over the cache in blocks of 64 keys, every VE operation over the 16 rows, an arithmetic causal mask; IREE patch 0005 fixes an `insert_slice` fold that dropped all rows but the last): prefill −9% to −25% at 40 tokens, −20% to −45% at 2032 tokens, bit-exact (§6.7.1). All three fusions are on by default in `compile_sa.sh`; the remaining chains are deferred (fusion_design.md §7).
 
+### 8.24 IREE v3.14 (2026-12)
+
+The pin moved from 3.11 (`e4a3b0405d`) to the release v3.14.0 (`5332c68297`),
+following the process of [`future_work.md`](future_work.md) §3 "Rebase" (branch
+`iree-v3.14`): local patches 0003, 0004 and the new 0006
+(`compiler/patches/iree/README.md`); 0001, 0002, 0005 upstream. The trees live
+under `IREE_ROOT` (`build/iree-v3.14.0`, `compiler/env.sh`); `build/iree` keeps
+the 3.11 trees, where the v2.x release bundles were built.
+
+Changes for the plugin and the runtime (each found by one step of the
+verification ladder):
+
+| Found by | Upstream change | Plugin / runtime change |
+|---|---|---|
+| whole-model compile | reshape propagation: gathers as N-D nests | `sa-collapse-indexed-nests` |
+| whole-model compile | insert_slice chains no longer folded into their store (0005 dropped) | `sa-split-insert-slice-stores` |
+| whole-model compile | a stable sort's comparator | `FormMoeRegions` (`isDescendingComparator`) |
+| runtime build | HAL module version 7: proactor semaphores, device lists, executable function ids, device create params | `sa_device.c` after the new local_sync device; loader, command buffer, `sa-llm-run`, `sa_hal_test` |
+| sim, llama row 0 | prefill's last-row int8 quantization fused into the dispatch of its maximum ("fuse producers with multiple users") | `sahl-tile`: flat pieces in two passes when an op reads a reduction's result (`sahl_tile_two_pass.mlir`) |
+| sim, gemma | one KV head: the cache slice folded into the binding, or expanded `[T, hd]` to `[T, 1, hd]` | the attention matchers take the binding and look through reshapes (`cacheLength`); `oracle.py`: `tensor.insert_slice` |
+| board, gemma (310 descriptor lists for 22) | that reshape kept the K slice out of the attention dispatch: a copy of the K cache's first T rows per layer and step | `sa-form-attn-regions` clones a slice reaching the region through reshapes (`attn_view` case) |
+| board, stream IR | `index_cast` became `index_castui`, not cloneable into dispatches: a host read of the position before each decode step | IREE patch 0006 |
+
+The golden corpus (the 3.11 dispatch sources) compiles to identical descriptor
+lists but for the rv32 code of 3388 dispatches (LLVM's RISC-V code generation
+changed); it was recorded again with v3.14.
+
+**Verification.** lit; the golden corpus; `dispatch_check` of every dispatch that
+changed (block boundaries, `pos 0`); end to end on the sim byte-equal to the
+release references (smollm2, gemma, qwen3, llama prefill 40 + 16 steps; Granite
+24 decode and plan A); on the board (KV260, 2026-12-10):
+
+| Model | decode at 40 (3.11 / 3.14) | decode only, long context | prefill, long prompt | bit-exact |
+|---|---|---|---|---|
+| smollm2 | 37.3 / 37.8 ms | 64.3 / 64.9 ms (2048) | 62.90 / 63.24 s (2032) | llm 17/17, longctx 17/17 |
+| gemma | 57.0 / 57.3 ms | 60.3 / 60.6 ms (512) | 7.19 / 7.17 s (496) | 17/17, 17/17 |
+| qwen3 | 126.1 / 126.9 ms | 209.3 / 210.6 ms (2048) | 151.2 / 151.5 s (2032) | 17/17, 17/17 |
+| llama | 215.7 / 216.0 ms | 259.4 / 259.7 ms (2048) | 182.9 / 183.1 s (2032) | 17/17, 17/17 |
+| Granite 24 (MoE) | 104.4 / 105.6 ms | | | `--decode-only` 28/28 |
+
+Decode is 0.3–0.6 ms per step slower with v3.14, about the same for every model
+and context length: likely the runtime's per-submission cost (the rewritten
+device: proactor semaphores, frontier tracking), not measured yet. Bundles:
+`build/deploy_hfgen_*c_v314`, `build/deploy_moe_granite24_v314`.
+
 ## 9. Verification system
 
 | Level | Content | Tools |
@@ -1780,14 +1825,15 @@ compiler/
   tests/                  test_c2 / test_c3 (host), board_c2 / board_llm (board); oracle.py (dispatch reference interpreter),
                           dispatch_check.py (per-dispatch differential tests), summarize.py
 iree-sa/l0/               existing: armv7 toolchain verification (L0)
-build/iree/               not in git: IREE sources, Python environment, compiler build directory
+build/iree-v3.14.0/       not in git ($IREE_ROOT): IREE sources (src), compiler build, sa runtime builds, Python environment
+build/iree/               not in git: the same for the earlier pin (3.11, e4a3b0405d; release bundles up to v2.4)
 ```
 
 ## 12. Risks and mitigations
 
 | Risk | Mitigation |
 |---|---|
-| **Building iree-compile from source**: long, memory hungry, interfaces change between versions | Pin L0's version (3.11.0, e4a3b0405d); script the build; follow that version's built-in backends as examples for the plugin interfaces; migrate only on major upgrades |
+| **Building iree-compile from source**: long, memory hungry, interfaces change between versions | Pin a release (L0's 3.11.0, e4a3b0405d, until 2026-12; v3.14.0 since, §8.24); script the build; follow that version's built-in backends as examples for the plugin interfaces; migrate only on major upgrades |
 | **Dispatches cut differently than expected** (too much or too little fusion) | C0 obtains the dispatch inventory before designing templates; preprocessing controls the cuts; the VE expression compiler catches arbitrary elementwise chains |
 | **Numeric mismatches** (reassociation, FMA, split reductions, library functions) | The conventions of §3.2 are checked in the plugin, with violations raising errors; end-to-end tests compare bit for bit with `DeviceModel`, so any deviation shows immediately |
 | **The KV cache copied whole every token** | C0 checks the generated IR and the runtime's copy operations; if necessary the KV update becomes a custom operator, or the driver manages the KV buffers directly |

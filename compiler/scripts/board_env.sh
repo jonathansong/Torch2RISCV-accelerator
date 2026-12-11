@@ -25,7 +25,7 @@ case "$SA_BOARD" in
            SA_BIT_DIR=${SA_BIT_DIR:-$SA_REPO/boards/kv260/build/output/$SA_KV260_CONFIG} ;;
   *) echo "SA_BOARD must be kv260 (got $SA_BOARD; the PYNQ-Z1: pynq-z1 branch)" >&2; exit 2 ;;
 esac
-SA_RT_BUILD=${SA_RT_BUILD:-$SA_REPO/build/iree/build-sa-$SA_RT_ARCH}
+SA_RT_BUILD=${SA_RT_BUILD:-$IREE_ROOT/build-sa-$SA_RT_ARCH}
 if [ -z "${SA_D:-}" ]; then
   case "${SA_KV260_CONFIG:-}" in d[0-9]*_*) SA_D=${SA_KV260_CONFIG%%_*}; SA_D=${SA_D#d} ;; *) SA_D=8 ;; esac
 fi

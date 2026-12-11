@@ -31,7 +31,7 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
-RUN = os.path.join(REPO, "build", "iree", "build-sa-host", "runtime", "plugins", "hal", "drivers", "sa", "sa-llm-run")
+RUN = os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-sa-host", "runtime", "plugins", "hal", "drivers", "sa", "sa-llm-run")
 
 
 def cache_len(bundle):

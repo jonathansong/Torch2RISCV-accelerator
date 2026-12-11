@@ -12,7 +12,7 @@
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
 N=${1:-8}
-A=$SA_REPO/build/iree/build-sa-aarch64/runtime/plugins/hal/drivers/sa
+A=$IREE_ROOT/build-sa-aarch64/runtime/plugins/hal/drivers/sa
 Z=$SA_REPO/build/deploy_z1
 W=$SA_REPO/build/aarch64_test
 mkdir -p "$W"

@@ -54,7 +54,7 @@ def device_runner(args, b):
     mb = int(open(os.path.join(b, "board.txt")).read().split()[-1])
     if args.sim:
         repo = os.path.abspath(os.path.join(HERE, "..", ".."))
-        exe = os.path.join(repo, "build/iree/build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run")
+        exe = os.path.join(os.environ.get("IREE_ROOT", os.path.join(repo, "build", "iree-v3.14.0")), "build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run")
 
         def run(cmd, extra_env):
             sock = f"/tmp/sa_lc_{os.getpid()}.sock"
@@ -140,7 +140,7 @@ def main():
     mb = int(open(os.path.join(b, "board.txt")).read().split()[-1])
     if args.sim:
         repo = os.path.abspath(os.path.join(HERE, "..", ".."))
-        exe = os.path.join(repo, "build/iree/build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run")
+        exe = os.path.join(os.environ.get("IREE_ROOT", os.path.join(repo, "build", "iree-v3.14.0")), "build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run")
     else:
         import board_launcher as BL
         exe = os.path.join(b, "sa-llm-run")

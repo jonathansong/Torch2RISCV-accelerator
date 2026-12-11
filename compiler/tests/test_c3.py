@@ -31,7 +31,7 @@ COMPILER = os.path.abspath(os.path.join(HERE, ".."))
 REPO = os.path.abspath(os.path.join(COMPILER, ".."))
 sys.path.insert(0, os.path.join(REPO, "llm"))
 PY = sys.executable
-RUN = os.path.join(REPO, "build", "iree", "build-sa-host", "runtime", "plugins", "hal", "drivers", "sa", "sa-llm-run")
+RUN = os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-sa-host", "runtime", "plugins", "hal", "drivers", "sa", "sa-llm-run")
 PROMPT = "Once upon a time, there was a little girl named Lily. She"
 
 

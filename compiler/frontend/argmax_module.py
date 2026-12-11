@@ -18,7 +18,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-COMPILE = os.path.join(os.environ.get("IREE_BUILD", os.path.join(REPO, "build", "iree", "build-compiler")),
+COMPILE = os.path.join(os.environ.get("IREE_BUILD", os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-compiler")),
                        "tools", "iree-compile")
 
 

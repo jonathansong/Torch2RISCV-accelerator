@@ -23,7 +23,7 @@ PY
 PASSES=(iree-sa-to-sahl iree-sahl-tile iree-sahl-schedule iree-sahl-expand-kernels iree-sahl-to-sahw iree-sahw-fuse-ve)
 FLAGS=(--iree-hal-target-device=sa "--iree-sa-d=$SA_D" "--iree-sa-gemv-ports=$SA_GEMV_PORTS")
 [ -f "$E/compile_flags.txt" ] && read -r -a CF < "$E/compile_flags.txt" && FLAGS+=("${CF[@]}")
-"$SA_REPO/build/iree/build-compiler/tools/iree-compile" --compile-mode=hal-executable "$O/d${N}_exe_sa.mlir" \
+"$IREE_BUILD/tools/iree-compile" --compile-mode=hal-executable "$O/d${N}_exe_sa.mlir" \
   "${FLAGS[@]}" -o "$O/d${N}_alone.sadesc" --mlir-disable-threading \
   $(printf -- '--mlir-print-ir-after=%s ' "${PASSES[@]}") 2> "$O/d${N}_passes.txt"
 "$SA_PY" - "$O" "$N" "$E/sa.vmfb" <<'PY'

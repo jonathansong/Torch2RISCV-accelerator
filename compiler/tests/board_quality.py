@@ -79,7 +79,7 @@ def sim(args):
     from board_teacher import run_args, run_streamed, score_rows
     d = os.environ.get("SA_D", "16")
     repo = os.path.abspath(os.path.join(HERE, "..", ".."))
-    run = os.path.join(repo, "build/iree/build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run")
+    run = os.path.join(os.environ.get("IREE_ROOT", os.path.join(repo, "build", "iree-v3.14.0")), "build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run")
     V = np.load(os.path.join(b, "expected_logits.npy"), mmap_mode="r").shape[1]
     argmax = np.zeros((W, L), np.int32)
     nll = np.zeros((W, L - 1), np.float32)

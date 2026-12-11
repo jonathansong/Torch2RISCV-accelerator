@@ -10,7 +10,7 @@
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
 B=$1; N=${2:-2}; D=${3:-${SA_D:-8}}
-A=$SA_REPO/build/iree/build-sa-aarch64/runtime/plugins/hal/drivers/sa/sa-llm-run
+A=$IREE_ROOT/build-sa-aarch64/runtime/plugins/hal/drivers/sa/sa-llm-run
 Q=$(command -v qemu-aarch64-static || echo "$SA_REPO/build/qemu/usr/bin/qemu-aarch64-static")
 [ -x "$Q" ] || { echo "no qemu-aarch64-static (compiler/scripts/test_aarch64_runtime.sh fetches it)"; exit 2; }
 [ -x "$A" ] || "$SA_COMPILER/scripts/build_sa_runtime.sh" aarch64 | tail -1

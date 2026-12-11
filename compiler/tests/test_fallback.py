@@ -27,9 +27,9 @@ REPO = os.path.abspath(os.path.join(COMPILER, ".."))
 sys.path.insert(0, HERE)
 import test_c6p as T  # noqa: E402
 
-IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(REPO, "build", "iree", "build-compiler"))
+IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-compiler"))
 COMPILE = os.path.join(IREE_BUILD, "tools", "iree-compile")
-RUN_MODULE = os.path.join(REPO, "build", "iree", "build-sa-host", "tools", "iree-run-module")
+RUN_MODULE = os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-sa-host", "tools", "iree-run-module")
 OUT = os.path.join(REPO, "build", "fallback")
 FALLBACK = ["--iree-sa-host-fallback", "--iree-hal-link-executables=false"]
 

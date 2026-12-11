@@ -64,7 +64,7 @@ def main():
     ap.add_argument("--only", choices=["all", "none"])
     ap.add_argument("--configs", action="store_true", help="also the target configuration cross-check")
     args = ap.parse_args()
-    build = os.environ.get("IREE_BUILD", os.path.join(REPO, "build", "iree", "build-compiler"))
+    build = os.environ.get("IREE_BUILD", os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-compiler"))
     ok = True
     r = subprocess.run([os.path.join(build, "llvm-project", "bin", "llvm-lit"), "-q",
                         os.path.join(COMPILER, "plugins", "sa", "test")], capture_output=True, text=True,

@@ -47,14 +47,17 @@ PicoRV32 control core). Start with `README.md`, then
 
 ## Environment
 
-- `source compiler/env.sh`; Python is `build/iree/venv/bin/python` (`$SA_PY`).
+- `source compiler/env.sh`; Python is `build/iree-v3.14.0/venv/bin/python` (`$SA_PY`).
 - The board's configuration: `SA_D=16 SA_GEMV_PORTS=4` (test scripts default to
   D = 8 otherwise).
-- IREE sources `build/iree/src` (pinned `e4a3b0405d` plus
-  `compiler/patches/iree/0001`–`0005`, applied by
-  `compiler/scripts/fetch_iree_sources.sh`), build `build/iree/build-compiler`.
-  Incremental build of the compiler after a plugin change:
-  `cmake --build $IREE_BUILD -j 4 --target iree-compile iree-opt`.
+- IREE v3.14.0 (`5332c68297`, since 2026-12) under `IREE_ROOT=build/iree-v3.14.0`:
+  sources `src` (plus `compiler/patches/iree/0003`, `0004`, `0006`, applied by
+  `compiler/scripts/fetch_iree_sources.sh`; there as commits on branch
+  `sa-patches`), build `build-compiler`, runtimes `build-sa-host` /
+  `build-sa-aarch64`, venv `venv`. Incremental build of the compiler after a
+  plugin change: `cmake --build $IREE_BUILD -j 4 --target iree-compile iree-opt`.
+  `build/iree` is the earlier pin
+  (3.11, `e4a3b0405d`): the release bundles up to v2.4 were built there.
 - Compile a model: `compiler/scripts/compile_sa.sh <dir>` (defaults: executable
   generalization, SwiGLU, decode-attention and prefill-chunk fusion on;
   `SA_FUSE_FFN=0`, `SA_FUSE_ATTN=0`, `SA_FUSE_ATTN_CHUNK=0`, `SA_GENERALIZE=0` turn

@@ -9,7 +9,7 @@
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
 CHK=${1:-$SA_REPO/build/hfgen/smollm2_l2_e2e_vfix}
-RUN=$SA_REPO/build/iree/build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run
+RUN=$IREE_ROOT/build-sa-host/runtime/plugins/hal/drivers/sa/sa-llm-run
 T=$(mktemp -d /tmp/r5_XXXX)
 trap 'rm -rf "$T"' EXIT
 V=$("$SA_PY" - "$CHK" <<'PY'

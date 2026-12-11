@@ -26,15 +26,19 @@ an `sa` HAL driver through the command ring.
 
 ## Environment
 
-The IREE revision is fixed: **e4a3b0405d (IREE 3.11.0)**, the same as the pip
-compiler and the board runtime of level L0 (`iree-sa/l0`, `pynq-z1` branch). By default,
-everything reuses what L0 set up under `build/iree/` (git-ignored):
+The IREE revision is fixed: **v3.14.0 (`5332c68297`)** since 2026-12, plus the
+local patches `compiler/patches/iree` (0003, 0004, 0006). Everything lives under
+`$IREE_ROOT`, default `build/iree-v3.14.0/` (git-ignored; `compiler/env.sh`).
+`build/iree/` holds the trees of the earlier pin, e4a3b0405d (IREE 3.11.0, the
+version of level L0, `iree-sa/l0`), where the release bundles up to v2.4 were
+built; `IREE_ROOT=$PWD/build/iree` selects it.
 
 | What | Where (default) | Used for |
 |---|---|---|
-| IREE source | `build/iree/src` | the compiler build (L0 has the runtime submodules; `fetch_iree_sources.sh` adds llvm-project and torch-mlir) |
-| Python venv | `build/iree/venv`: torch 2.14 (CPU), iree-turbine 3.9, iree-base-compiler / runtime 3.11 | the frontend (C0); CPU-only compiles, including armv7 for the board |
-| Compiler build | `build/iree/build-compiler` | `iree-compile` with the `sa` plugin |
+| IREE source | `$IREE_ROOT/src` | the compiler and runtime builds (`fetch_iree_sources.sh`: IREE at the tag, the patches, llvm-project and torch-mlir) |
+| Python venv | `$IREE_ROOT/venv`: torch 2.14 (CPU), iree-turbine 3.9, iree-base-compiler / runtime 3.14 | the frontend (C0), oracle, tests |
+| Compiler build | `$IREE_ROOT/build-compiler` | `iree-compile` with the `sa` plugin |
+| Runtime builds | `$IREE_ROOT/build-sa-host`, `$IREE_ROOT/build-sa-aarch64` | `sa-llm-run`, `sa_hal_test` (host sim, KV260) |
 
 Host tools: cmake ≥ 3.28, ninja, clang / clang++ / lld 18, ccache, git.
 
@@ -130,8 +134,8 @@ directory about 10–15 GB. ccache is capped at 8 GB.
   compiler/scripts/build_sa_runtime.sh host
   python3 compiler/runtime/tools/make_test_exec.py --d 8 --out build/c1/d8
   python3 compiler/sim/sa_sim_server.py --d 8 --once &            # sim transport
-  build/iree/build-sa-host/runtime/plugins/hal/drivers/sa/sa_hal_test build/c1/d8
-  python3 compiler/sim/sa_board_emu.py --d 8 -- build/iree/build-sa-host/runtime/plugins/hal/drivers/sa/sa_hal_test build/c1/d8
+  $IREE_ROOT/build-sa-host/runtime/plugins/hal/drivers/sa/sa_hal_test build/c1/d8
+  python3 compiler/sim/sa_board_emu.py --d 8 -- $IREE_ROOT/build-sa-host/runtime/plugins/hal/drivers/sa/sa_hal_test build/c1/d8
   compiler/scripts/deploy_c1.sh     # board: python3 board_launcher.py -- ./sa_hal_test test_d8 1000
   ```
 - **C2 done** (docs/iree_compiler_plan.md §6.7): torch int8 linear layers

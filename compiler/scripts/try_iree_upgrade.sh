@@ -1,34 +1,31 @@
 #!/usr/bin/env bash
 # Trial IREE upgrade: a fresh source tree at a newer IREE release, with the
-# local patches that are still needed cherry-picked onto it
-# (docs/future_work.md section 3, "Rebase"). Leaves build/iree/src alone.
+# local patches (compiler/patches/iree) that are still needed applied onto it
+# (docs/future_work.md section 3, "Rebase"). Leaves $IREE_SRC alone.
 #
-#   bash compiler/scripts/try_iree_upgrade.sh            # v3.14.0
 #   NEW_REV=v3.15.0 bash compiler/scripts/try_iree_upgrade.sh
+#   NEW_REV=v3.15.0 SKIP="0006" bash compiler/scripts/try_iree_upgrade.sh   # 0006 upstream there
 #
 # Output: $NEW_SRC (default build/iree-<rev>/src), a branch "sa-patches" with one
-# commit per applied patch, and a log in build/iree-<rev>/upgrade.log.
-# A patch that does not apply cleanly is applied with --3way: the conflicts are
-# left in the tree (listed at the end), the script stops before the submodules.
-# Rerun after resolving and committing: done steps are skipped.
-#
-# Patches made against the new release (compiler/patches/iree-v3.14/, applied
-# with git am after the carried ones):
-#   0006  index_castui cloneable into dispatches (a host read of the position
-#         before each decode step otherwise)
-# Skipped patches (already upstream in v3.14.0):
-#   0001, 0002  iree-org/iree#25037, #25038
-#   0005        iree-org/iree#24266, #24276 (upstream does not fold the chain)
+# commit per applied patch (git am -3; the patches are git format-patch files),
+# and a log in build/iree-<rev>/upgrade.log. A patch that does not apply leaves
+# git am stopped with the conflicts in the tree (listed): resolve them, then
+# `git -C $NEW_SRC am --continue`, and rerun: done steps are skipped.
+# The last upgrade (2026-12, 3.11 e4a3b0405d -> v3.14.0) dropped 0001, 0002 and
+# 0005 (upstream) and rebased 0003, 0004 (compiler/patches/iree/README.md).
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
 
-NEW_REV="${NEW_REV:-v3.14.0}"
-NEW_REV_SHORT=$(echo "$NEW_REV" | sed -E 's/^(v[0-9]+\.[0-9]+).*/\1/')   # v3.14.0 -> v3.14
+NEW_REV="${NEW_REV:?set NEW_REV to the release tag, e.g. NEW_REV=v3.15.0}"
 OLD_REV="$IREE_REV"                       # the pin the patches were made against
 NEW_ROOT="${NEW_ROOT:-$SA_REPO/build/iree-$NEW_REV}"
 NEW_SRC="${NEW_SRC:-$NEW_ROOT/src}"
-PATCHES=(0003 0004)                       # still carried
-SKIP=(0001 0002 0005)                     # upstream in the new release
+read -r -a SKIP <<< "${SKIP:-}"           # patch numbers upstream in the new release
+PATCHES=()
+for p in "$SA_COMPILER"/patches/iree/*.patch; do
+  n=$(basename "$p" | cut -d- -f1)
+  [[ " ${SKIP[*]:-} " == *" $n "* ]] || PATCHES+=("$n")
+done
 LOG="$NEW_ROOT/upgrade.log"
 
 mkdir -p "$NEW_ROOT"
@@ -70,48 +67,31 @@ if ! G diff --quiet --ignore-submodules || ! G diff --cached --quiet --ignore-su
   exit 1
 fi
 
-# 2. the patches, one commit each
+# 2. the patches, one commit each (git am -3)
 export GIT_AUTHOR_NAME="sa-upgrade" GIT_AUTHOR_EMAIL="sa-upgrade@localhost"
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-for s in "${SKIP[@]}"; do
-  echo "skip $(basename "$SA_COMPILER"/patches/iree/$s-*.patch) (upstream)"
+for s in "${SKIP[@]:-}"; do
+  [ -n "$s" ] && echo "skip $(basename "$SA_COMPILER"/patches/iree/$s-*.patch) (upstream)"
 done
 for n in "${PATCHES[@]}"; do
   p=$(ls "$SA_COMPILER"/patches/iree/$n-*.patch)
   name=$(basename "$p" .patch)
-  subj=$(sed -n 's/^Subject: \[PATCH\] //p' "$p" | head -1)
-  if G log --format=%s | grep -qxF "$name: $subj"; then
+  if G log --format=%s "$NEW_REV"..HEAD | grep -q "^$name: "; then
     echo "done  $name"
     continue
   fi
-  if G apply --check "$p" 2>/dev/null; then
-    G apply --index "$p"
-    echo "clean $name"
-  elif G apply --3way --index "$p"; then
-    echo "3way  $name (merged without conflicts; review it)"
+  if G am -q -3 "$p"; then
+    echo "am    $name"
   else
     echo
     echo "CONFLICT $name. Files with conflicts:"
     G diff --name-only --diff-filter=U
     echo
     echo "Resolve so the behaviour stays that of the patch, then:"
-    echo "  git -C $NEW_SRC add -A && git -C $NEW_SRC commit -m '$name: $subj'"
+    echo "  git -C $NEW_SRC add -A && git -C $NEW_SRC am --continue"
     echo "and rerun this script."
     exit 2
   fi
-  G commit -q -m "$name: $subj"
-done
-# patches made against the new release itself (compiler/patches/iree-<rev>/,
-# git format-patch output whose subject starts with the patch's name): git am
-for p in "$SA_COMPILER"/patches/iree-"$NEW_REV_SHORT"/*.patch; do
-  [ -e "$p" ] || continue
-  name=$(basename "$p" .patch)
-  if G log --format=%s | grep -q "^$name: "; then
-    echo "done  $name"
-    continue
-  fi
-  G am -q "$p" || { echo "error: $name does not apply (git -C $NEW_SRC am --abort)" >&2; exit 2; }
-  echo "am    $name"
 done
 echo "patches: $(G log --oneline "$NEW_REV"..HEAD | wc -l) commit(s) on $NEW_REV"
 G log --oneline "$NEW_REV"..HEAD
@@ -161,6 +141,5 @@ for n in "${PATCHES[@]}"; do
 done
 echo
 echo "Next (configure / build, a long job: run it yourself):"
-echo "  IREE_SRC=$NEW_SRC IREE_BUILD=$NEW_ROOT/build-compiler \\"
-echo "  IREE_INSTALL=$NEW_ROOT/install-compiler IREE_REV=$NEW_REV \\"
+echo "  IREE_ROOT=$NEW_ROOT IREE_TAG=$NEW_REV IREE_REV=$(G rev-parse --short=10 "$NEW_REV") \\"
 echo "    SA_WITH_RISCV=1 bash compiler/scripts/build_iree_compiler.sh"

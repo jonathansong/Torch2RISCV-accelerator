@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import ctypes
+import os
 import platform
 import re
 import shutil
@@ -33,7 +34,7 @@ def topk_reference(scores):
 
 
 REPO = Path(__file__).resolve().parents[2]
-COMPILE = REPO / "build/iree/build-compiler/tools/iree-compile"
+COMPILE = Path(os.environ.get("IREE_BUILD", Path(os.environ.get("IREE_ROOT", REPO / "build/iree-v3.14.0")) / "build-compiler")) / "tools/iree-compile"
 SOURCE = Path(__file__).with_name("moe_router_w8_top2.mlir")
 BOARD_SOURCE = Path(__file__).with_name("moe_router_w8_top2_d16.mlir")
 
