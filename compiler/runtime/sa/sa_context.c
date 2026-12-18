@@ -1,9 +1,11 @@
 // sa HAL driver: the context, its arena allocator and the dispatch list (sa_context.h).
 #include "sa_context.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------- descriptors
 // Opcodes and encodings of docs/llm_inference_plan.md §5.3 (driver/pynq_matmul.py DescList).
@@ -455,9 +457,23 @@ static uint32_t sa_batch_build(sa_context_t* c) {
 // makes the next list's first descriptor an invalid header (opcode 0: the
 // fetch unit's shape error, after which rt_fw resets the unit),
 // SA_FAULT=hang a JUMP to itself (the list never ends: the transport times
-// out). Once: the variable is cleared when it fires.
+// out). Once: the variable is cleared when it fires. SA_FAULT_FILE=<path>
+// arms it from outside a running process (a server): when the file exists,
+// its first word is the fault, and the file is removed as it fires.
 static void sa_fault_inject(sa_context_t* c) {
+  char word[16] = {0};
   const char* f = getenv("SA_FAULT");
+  const char* path = getenv("SA_FAULT_FILE");
+  bool from_file = false;
+  if ((!f || !*f) && path && *path) {
+    FILE* fp = fopen(path, "r");
+    if (!fp) return;
+    if (fscanf(fp, "%15s", word) != 1) word[0] = 0;
+    fclose(fp);
+    unlink(path);
+    f = word;
+    from_file = true;
+  }
   if (!f || !*f) return;
   uint64_t* d = c->batch;
   if (strcmp(f, "error") == 0) {
@@ -470,8 +486,8 @@ static void sa_fault_inject(sa_context_t* c) {
   } else {
     return;
   }
-  fprintf(stderr, "sa: SA_FAULT=%s injected into the next list\n", f);
-  unsetenv("SA_FAULT");
+  fprintf(stderr, "sa: %s=%s injected into the next list\n", from_file ? "SA_FAULT_FILE" : "SA_FAULT", f);
+  if (!from_file) unsetenv("SA_FAULT");
   __sync_synchronize();
 }
 

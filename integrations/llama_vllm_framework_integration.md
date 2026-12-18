@@ -2,13 +2,14 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 设计草案 v1.5。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E 组除 E4 外均已逐项测试，E4 由其他测试间接覆盖）；S2 起尚未实现 |
-| 日期 | 2026-12-18 |
+| 状态 | 设计草案 v1.6。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E 组除 E4 外均已逐项测试，E4 由其他测试间接覆盖）；**S2 已实现，L 组在模拟器和板上（4 个模型）通过**（2026-12-19，7.6、11 节；浏览器多轮对话待人工确认）；S3 起尚未实现 |
+| 日期 | 2026-12-19 |
 | 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
 | 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
 | 本项目基线 | `81ba666`（2026-12-11，IREE v3.14.0） |
 | llama.cpp 基线 | `87a9305f0`（2026-12-18，master，`b13465` 之后 3 个提交）；源码在 `integrations/llama.cpp` |
 | vLLM 基线 | `9d96fcd576`（2026-12-18，main，`v0.36.0rc0` 之后 379 个提交）；源码在 `integrations/vllm` |
+| v1.6 变更 | S2：llama.cpp 补丁的实现（7.6）、驱动的 `SA_FAULT_FILE`（4.9）、L 组结果（11 节） |
 | v1.5 变更 | S1：Engine（`compiler/runtime/llm/`）与 `sa-llm-run` 的改造（4.1、4.8）；模拟器上的 E 组结果（11 节） |
 | v1.4 变更 | S0 完成：`manifest.json` 的实际格式与检查（5 节，E9 通过）；词表 GGUF 实验（13.1）和共享库实验（13.6）的结果，以及由此对 llama.cpp 补丁（7.1）和构建（4.8、4.9）的修改 |
 | v1.3 变更 | 基线改为 `integrations/` 下已下载的源码，并按其核对全文：llama.cpp 的入口改为 `llama_process` / `llama_batch_ext`（7.1、7.2），`llama_memory_i` 的完整接口（7.3）；vLLM Worker 实际被调用的函数（6.4）；补充 IREE v3.14 上的板上实测（2.1、4.6、4.9）及板子的系统、Python、内存与 CPU（8.3）；目录改为 `integrations/` |
@@ -316,6 +317,7 @@ Engine 基于 IREE v3.14 上的 runtime（2026-12 移植：HAL module v7、proac
 | 项目 | 现状 | 修改 |
 |---|---|---|
 | 构建 | aarch64 版本是静态构建的可执行文件 | 增加库目标：llama.cpp 可静态或动态链接，vLLM 需要动态库。aarch64 的动态库需要 glibc 兼容垫片（4.8） |
+| 故障注入（测试用） | `SA_FAULT=error` 或 `hang`（S1）；`SA_FAULT_FILE=<path>`（S2）：提交列表前检查该文件，存在则读出故障类型、删除文件并注入，供运行中的 server 使用 | 只在设置了环境变量时生效 |
 | 错误分类 | 超时返回 `DEADLINE_EXCEEDED`，序号不匹配返回 `DATA_LOSS`，命令出错返回带状态的错误 | Engine 映射为 `DEVICE_LOST` 或 `DEVICE_ERROR`；driver 只需保证状态码可以区分 |
 | 容量检查 | 加载时检查 D 和 CAPS，未见检查 SPAD / ACC 容量；CAPS 寄存器中没有容量信息 | Engine 根据 `manifest.json` 和 overlay 的 `.hwh` 检查（5 节） |
 | 关闭和重开 | 设备上下文不释放 | 首版以“一个进程只打开一次”规避；需要在线换模型时再实现释放 |
@@ -599,6 +601,29 @@ llama-server -m vocab.gguf --sa-endpoint tcp://127.0.0.1:7070 \
 | embedding、LoRA、多模态 | 不支持 |
 | 任意 GGUF 模型 | **不支持**，只能运行预编译的模型包 |
 
+### 7.6 实现（S2）
+
+补丁在 `integrations/llama.cpp-sa/llama.cpp-sa.patch`（相对 `BASE_COMMIT`，即基线 `87a9305f0`），`build_llama_sa.sh apply` 把它打到克隆的 `sa-engine` 分支上。新文件 `src/llama-sa.{h,cpp}` 约 480 行，对原有代码的改动约 100 行：
+
+| 位置 | 改动 |
+|---|---|
+| `include/llama.h` | `llama_model_params` 增加 `const char * sa_bundle`（在布尔字段之前；默认 `nullptr`）。该字段总是存在，未启用 `LLAMA_SA_ENGINE` 时设置它会使加载失败 |
+| `src/llama.cpp` | 设置 `sa_bundle` 时强制 `vocab_only`；加载成功后打开 Engine（`llama_sa_open`），核对词表大小等于 logits 宽度，并把 `n_ctx_train` 设为编译上下文 |
+| `src/llama-model.h` | `llama_model` 增加 `std::shared_ptr<llama_sa_engine> sa`：Engine 属于模型，会话属于 context 的 memory |
+| `src/llama-context.cpp` | 构造函数：检查 `n_ctx` 不超过编译上下文、`n_seq_max == 1`、不要求 embedding；在 `vocab_only` 时补上 abort 回调、`output_reserve` 和 `llama_sa_memory`。`decode` 入口转到 `decode_sa` |
+| `common/` | `--sa-bundle DIR`（环境变量 `LLAMA_ARG_SA_BUNDLE`），写入 `llama_model_params` |
+| CMake | `LLAMA_SA_ENGINE`、`LLAMA_SA_INCLUDE_DIR`、`LLAMA_SA_LIBRARY`；`llama` 链接 `libsa_llm.so` |
+
+实现中确认的几点：
+
+- **`n_ctx_train`**：`--vocab-only` 转换出的 GGUF 没有训练上下文（为 0），`llama_init_from_model` 会拒绝 `-c 0`，`llama-server` 还会把 slot 上下文截成 0。因此打开 bundle 后用编译上下文代替它，`-c` 可以省略。
+- **`decode_sa`**：用 `llama_batch_allocr` 检查 batch 并推断位置（位置来自 `llama_sa_memory::seq_pos_max`），再检查只有 token 输入、只有序列 0、位置从 `n_past` 连续递增。按输出位置分段调用 `sa_llm_eval`，logits 直接写入 llama.cpp 的输出缓冲，按 batch 下标重建 `output_ids`。没有调度器时 `synchronize()` 不记录耗时，`decode_sa` 自己累计 `t_p_eval_us` / `t_eval_us`，`llama-server` 的计时输出因此有效。
+- **`llama_sa_memory`**：记录与 Engine 一致的 token 历史。`seq_rm` 删除尾部总是成功（必要时重置会话，避免 `common_context_seq_rm` 的 `GGML_ABORT`），删除中间一段返回 false。`state_write` 写 token 历史，`state_read` 保留公共前缀后重新 eval 其余部分。
+- **出错时的 server**：decode 返回小于 -1 时，`llama-server` 回复 “Compute error”，并清空该 slot 的缓存（`slot.prompt_clear()`），与 Engine 在 `DEVICE_ERROR` 后重置会话一致。
+- **板上构建**：HOST 的 clang 18 + lld 交叉编译，sysroot 取自板子本身（`/usr/include`、gcc 11 的库、glibc 2.35 的 crt / libc / libm / libstdc++ 等，约 390 MB，`build/kv260-sysroot`；工具链 `kv260-toolchain.cmake`）。`llama-server` 最高需要 GLIBC_2.34，RUNPATH 为 `$ORIGIN`，`libsa_llm.so` 放在同一目录。板上没有 cmake，磁盘也不足以在板上编译。
+- **web UI**：构建时从 Hugging Face 下载与 build number 对应的预编译前端，基线（b13468）没有发布。`build_llama_sa.sh` 默认用 `HF_UI_VERSION=b13435`，即基线之前最近一个已发布的版本。
+- **故障注入**：`SA_FAULT` 在进程启动时就生效，会打在 server 的启动探测上。为测试运行中的 server，驱动增加 `SA_FAULT_FILE=<path>`：每次提交列表前检查该文件，存在则读出故障类型、删除文件并注入。
+
 ## 8. 部署
 
 | 方式 | 框架 | Engine | 设备 | 用途 |
@@ -777,6 +802,27 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 | E8（4 个模型，板上；SmolLM2 也在模拟器上） | 返回 `DEVICE_ERROR`，错误信息保留驱动的 `INTERNAL` 状态码和 “FETCH shape error”；之后会话拒绝 `eval` 和 `truncate`；`reset` 后重新 prefill 和 decode 的结果与参考逐字节一致。**IREE v3.14 原样传回了驱动的错误码，出错后 HAL 设备仍可继续使用**（4.9 中的待确认项），固件复位加速单元后命令照常执行 |
 | E11（SmolLM2，板上） | 10.0 s 后返回 `DEVICE_LOST`（驱动的 `DEADLINE_EXCEEDED`，“entry 8 not completed”），之后的 `eval`、`reset`、`truncate` 在 0.1 ms 内都返回 `DEVICE_LOST`；进程不等待设备直接退出（`sa_llm_close` 在 `DEVICE_LOST` 后不释放 IREE 设备，否则会无限等待）。重新启动 launcher（重新加载 overlay、重启固件）后 CLI 对比逐字节通过：板子恢复，无需重启系统 |
 
+**S2 结果**（2026-12-19）：`test_llama_sa.py`（L 组）以 `llama-server` 的 HTTP 接口运行，参考为 `sa-llm-run` 的 prefill + 贪心生成（E 组已证明它与 Engine 逐字节一致），比较生成的 token。prompt 为伪随机 token id（以 token 数组发送，不加 BOS）。server 遇到结束 token 可以提前停止，此时只要求是参考的前缀。
+
+| 编号 | 内容 | 模拟器（SmolLM2） | 板上（4 个模型） |
+|---|---|---|---|
+| L1 | 20 个 token 的 prompt + 贪心生成 4 个 | 通过 | 通过 |
+| L2 | `-b 16 -ub 16`，40 个 token 的 prompt 分 3 次 decode | 通过 | 通过 |
+| L3 | 两个请求同时发出（`-np 1`，排队） | 通过 | 通过 |
+| L4 | 下一轮对话：30 个 token 中只计算新增的 7 个，结果与整段重算一致 | 通过 | 通过 |
+| L5 | 重新生成（只计算 1 个 token）；第 10 个 token 被改动后从改动处截断，计算 10 个 | 通过 | 通过 |
+| L6 | grammar、JSON schema | 通过 | 通过 |
+| L7 | prompt 超出上下文：HTTP 400，server 继续服务，下一个请求结果正确 | 通过 | 通过 |
+| L8 | 启动探测判定支持部分删除；`--no-warmup` 下第一个请求正确 | 通过 | 通过 |
+| L9 | 请求中设备出错（`SA_FAULT_FILE=error`）：HTTP 500 “Compute error”，server 继续服务，下一个请求结果正确 | 通过 | 通过 |
+| — | `/v1/chat/completions` 流式输出 | 通过 | 通过 |
+
+- 板上每个模型 44–252 s（含 6 次参考生成）；server 启动 2–5 s（打开 Engine 含加载权重）。
+- `llama-server` 报告的每 token decode 时间：SmolLM2 42.0、Qwen3 135.1、Llama 222.7、Gemma 70.1 ms；`sa-llm-run` 只计模型调用，分别为 37.7、126.8、216.0、57.3 ms。差值 4–13 ms 是 logits 读回与 llama.cpp 在 A53 上的采样，随词表增大（Gemma 262144）。
+- **prompt 缓存**：`llama-server` 默认开启内存中的 prompt 缓存，换用缓存中的会话时调用 `state_read`，本实现会重新 eval 其中的 token，这部分时间不计入请求的计时。恢复过程中设备出错时，server 记录 “failed to load prompt from cache” 后从头处理 prompt，请求仍然成功（模拟器上观察到）。
+- **交互使用**：`serve_llama_sa.sh <model>`（板上，root）在 launcher 下启动 `llama-server`。Llama 上实测：启动 51 s（含加载 overlay 和分配 1259 MB 窗口），web UI 返回 200，`/v1/chat/completions` 回答 “The capital of France is Paris.”，每 token 223 ms。浏览器中的多轮对话尚待人工确认（`ssh -L 8080:127.0.0.1:8080`）。
+- 测试中遇到的问题都在测试一侧：`sa-llm-run` 的 `tokens:` 行包含 `generate + 1` 个生成 token；`ignore_eos` 会屏蔽结束 token 而改变贪心结果，并且与 grammar 冲突，不能用于比较。
+
 实现中遇到的两点：`iree_flags_parse` 会就地修改参数字符串，合成的参数必须放在可写缓冲区中；`sa_llm_close` 不释放设备上下文（进程级单例），与模拟器的连接要到进程退出才断开。
 
 **为什么这样排序**：
@@ -802,7 +848,8 @@ compiler/tests/test_llm_engine.py # E1–E7、E10（S1）
 compiler/scripts/board_llm_engine.sh # S1 上板
 integrations/python/sa_llm.py    # ctypes 封装
 integrations/vllm_sa/            # vLLM 插件
-integrations/llama.cpp-sa/       # llama.cpp 补丁与 BASE_COMMIT；S0 的 vocab_probe.cpp、check_vocab.py
+integrations/llama.cpp-sa/       # S2：llama.cpp-sa.patch、BASE_COMMIT、build_llama_sa.sh、kv260-toolchain.cmake、
+                                 #     test_llama_sa.py（L 组）、board_llama_sa.sh；S0 的 vocab_probe.cpp、check_vocab.py
 integrations/llama.cpp/          # llama.cpp 源码（基线克隆，不提交）
 integrations/vllm/               # vLLM 源码（基线克隆，不提交）
 ```

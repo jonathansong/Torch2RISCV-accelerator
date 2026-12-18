@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""The llama.cpp tests L1-L8 and L9 (a device error in a request: SA_FAULT_FILE) (integrations/llama_vllm_framework_integration.md
+§10.2): llama-server built with LLAMA_SA_ENGINE=ON on a bundle, against the
+greedy generation of sa-llm-run (prefill + decode, which the E group shows equal
+to the engine's). Prompts are pseudo-random token ids (no tokenizer needed);
+the server gets them as token arrays, so no BOS is added.
+    test_llama_sa.py --bundle build/deploy_hfgen_smollm2c_v314 --gguf build/gguf_vocab/SmolLM2-135M-W8A8.gguf
+        (the simulator, one per server or reference run, started here)
+    board: under board_launcher.py, with --board --server .../llama-server --run <bundle>/sa-llm-run
+The references run first: on the board the server holds the device.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+for d in (os.path.join(ROOT, "compiler", "tests"), HERE):   # test_llm_engine.py (next to it on the board)
+    if os.path.exists(os.path.join(d, "test_llm_engine.py")):
+        sys.path.insert(0, d)
+        break
+import test_llm_engine as T  # noqa: E402
+
+HOST_SERVER = os.path.join(ROOT, "build/llama.cpp-sa-host/bin/llama-server")
+
+fails = []
+EOS = set()   # the bundle's end tokens (manifest.json)
+
+
+def same(got, ref):
+    """The server's tokens are the reference's; it may stop early at an end token
+    (the reference generates on past it)."""
+    return got == ref[:len(got)] and (len(got) == len(ref) or (len(got) > 0 and got[-1] in EOS))
+
+
+def check(name, ok, detail=""):
+    print(f"{'PASS' if ok else 'FAIL'} {name}{'  ' + detail if detail else ''}", flush=True)
+    if not ok:
+        fails.append(name)
+
+
+class Server:
+    """llama-server on the bundle (and its simulator unless on the board)."""
+
+    def __init__(self, args, extra, log):
+        self.args, self.log_path = args, log
+        env = dict(os.environ)
+        self.fault = os.path.join(os.path.dirname(log), "sa_fault")    # SA_FAULT_FILE: armed by fault()
+        env["SA_FAULT_FILE"] = self.fault
+        self.sim = None
+        if not args.board:
+            self.sim = T.Sim(args.d, args.mb)
+            env["SA_SIM_SOCKET"] = self.sim.sock
+        cmd = [args.server, "-m", args.gguf, "--sa-bundle", args.bundle, "-np", "1", "--no-context-shift",
+               "--fit", "off", "--port", str(args.port), "--host", "127.0.0.1", *extra]
+        self.log = open(log, "w")
+        t0 = time.time()
+        self.p = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=env)
+        while True:
+            try:
+                if json.loads(urllib.request.urlopen(self.url("/health"), timeout=5).read()).get("status") == "ok":
+                    break
+            except (urllib.error.URLError, ConnectionError, OSError, ValueError):
+                pass
+            if self.p.poll() is not None:
+                raise RuntimeError(f"llama-server exited ({self.p.returncode}); see {log}")
+            if time.time() - t0 > args.start_timeout:
+                raise RuntimeError(f"llama-server not ready after {args.start_timeout} s; see {log}")
+            time.sleep(1)
+        self.start_s = time.time() - t0
+
+    def url(self, path):
+        return f"http://127.0.0.1:{self.args.port}{path}"
+
+    def post(self, path, body, timeout=3600):
+        req = urllib.request.Request(self.url(path), json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def complete(self, prompt, n, **kw):
+        body = {"prompt": prompt, "n_predict": n, "temperature": 0, "return_tokens": True, "cache_prompt": True}
+        body.update(kw)
+        code, text = self.post("/completion", body)
+        if code != 200:
+            raise RuntimeError(f"/completion: HTTP {code}: {text[:500]}")
+        return json.loads(text)
+
+    def arm_fault(self, kind):
+        with open(self.fault, "w") as f:
+            f.write(kind + "\n")
+
+    def alive(self):
+        try:
+            return json.loads(urllib.request.urlopen(self.url("/health"), timeout=10).read()).get("status") == "ok"
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+
+    def stop(self):
+        self.p.terminate()
+        try:
+            self.p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        self.log.close()
+        if self.sim:
+            self.sim.done(ok=False)
+        return open(self.log_path).read()
+
+
+def ref_tokens(args, prompt, n):
+    """sa-llm-run: the bundle's prefill, then n greedy tokens (its tokens line: the
+    prompt, then generate + 1 tokens)."""
+    _, toks = T.reference(args, prompt, generate=n, prefill=True)
+    return toks[len(prompt):len(prompt) + n]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--bundle", required=True)
+    ap.add_argument("--gguf", required=True, help="the vocab-only GGUF of the model")
+    ap.add_argument("--server", default=HOST_SERVER)
+    ap.add_argument("--run", default=T.BASE_RUN, help="sa-llm-run for the references")
+    ap.add_argument("--board", action="store_true")
+    ap.add_argument("--d", type=int, default=int(os.environ.get("SA_D", 16)))
+    ap.add_argument("--mb", type=int, default=400)
+    ap.add_argument("--port", type=int, default=18090)
+    ap.add_argument("--gen", type=int, default=4, help="tokens generated per request")
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--start-timeout", type=int, default=900)
+    ap.add_argument("--logs", default=None, help="directory for the server logs (default: next to the bundle's results)")
+    args = ap.parse_args()
+    args.bundle = os.path.abspath(args.bundle)
+    logs = args.logs or os.path.join(os.environ.get("TMPDIR", "/tmp"), f"llama_sa_{os.getpid()}")
+    os.makedirs(logs, exist_ok=True)
+    t_start = time.time()
+
+    man = json.load(open(os.path.join(args.bundle, "manifest.json")))
+    V, n_ctx, M = man["n_vocab"], man["n_ctx"], man["prefill_chunk"]
+    EOS.update(man.get("eos_token_ids") or [])
+    G = args.gen
+    rng = np.random.default_rng(args.seed)
+    X = [int(t) for t in rng.integers(1000, min(V, 20000), size=64)]
+    print(f"bundle {args.bundle}: n_vocab {V}, n_ctx {n_ctx}, M {M}; logs in {logs}", flush=True)
+
+    # the requests and their references
+    P1 = X[:20]                                  # L1
+    P4 = X[40:46]                                # L3 (two at once)
+    P5 = X[46:55]
+    P6 = X[:40]                                  # L2 (n_batch 16) and L8 (--no-warmup)
+    refs = {}
+    t0 = time.time()
+    refs["P1"] = ref_tokens(args, P1, G)
+    P2 = P1 + refs["P1"] + X[20:26]              # L4: the next turn
+    refs["P2"] = ref_tokens(args, P2, G)
+    P3 = P1[:10] + [X[60]] + P1[11:]             # L5: history edited at 10
+    refs["P3"] = ref_tokens(args, P3, G)
+    refs["P4"] = ref_tokens(args, P4, 3)
+    refs["P5"] = ref_tokens(args, P5, 3)
+    refs["P6"] = ref_tokens(args, P6, 3)
+    print(f"references: {len(refs)} sa-llm-run generations ({time.time() - t0:.0f} s)", flush=True)
+
+    # server A: the defaults (-b 2048, warmup and the startup probe)
+    srv = Server(args, ["-c", str(n_ctx), "-b", "2048"], os.path.join(logs, "server_a.log"))
+    print(f"server A ready in {srv.start_s:.0f} s", flush=True)
+    try:
+        r = srv.complete(P1, G)
+        check("L1 greedy as sa-llm-run", same(r["tokens"], refs["P1"]),
+              f"{r['tokens']} vs {refs['P1']}, prompt {r['timings']['prompt_n']}")
+
+        r = srv.complete(P1, G)
+        check("L5 regenerate: same tokens, the prompt from the cache", same(r["tokens"], refs["P1"])
+              and r["timings"]["prompt_n"] <= 1, f"{r['tokens']}, prompt evaluated {r['timings']['prompt_n']}")
+
+        r = srv.complete(P2, G)
+        new = len(P2) - len(P1) - G
+        check("L4 next turn reuses the KV, as the whole history recomputed", same(r["tokens"], refs["P2"])
+              and r["timings"]["prompt_n"] <= new + 1,
+              f"{r['tokens']} vs {refs['P2']}, prompt evaluated {r['timings']['prompt_n']} of {len(P2)}")
+
+        r = srv.complete(P3, G)
+        check("L5 edited history: truncated at the edit", same(r["tokens"], refs["P3"])
+              and r["timings"]["prompt_n"] == len(P3) - 10,
+              f"{r['tokens']} vs {refs['P3']}, prompt evaluated {r['timings']['prompt_n']} of {len(P3)}")
+
+        out = {}
+
+        def one(name, prompt):
+            out[name] = srv.complete(prompt, 3, cache_prompt=False)
+
+        th = [threading.Thread(target=one, args=(n, p)) for n, p in (("P4", P4), ("P5", P5))]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        check("L3 two requests at once, queued", same(out["P4"]["tokens"], refs["P4"]) and same(out["P5"]["tokens"], refs["P5"]),
+              f"{out['P4']['tokens']} vs {refs['P4']}, {out['P5']['tokens']} vs {refs['P5']}")
+
+        r = srv.complete(P1[:8], 4, grammar='root ::= ("yes" | "no") "."')
+        check("L6 grammar", r["content"] in ("yes.", "no."), repr(r["content"]))
+
+        r = srv.complete(P1[:8], 24, json_schema={"type": "object", "properties": {"a": {"type": "integer"}},
+                                                  "required": ["a"]})
+        try:
+            ok = isinstance(json.loads(r["content"]).get("a"), int)
+        except ValueError:
+            ok = r["stop_type"] == "limit" and r["content"].startswith("{")   # (cut by n_predict: valid so far)
+        check("L6 JSON schema", ok, repr(r["content"][:80]))
+
+        code, text = srv.post("/completion", {"prompt": X * (n_ctx // len(X) + 1), "n_predict": 2})
+        later = srv.complete(P1, G)
+        check("L7 beyond the context: an error, the server goes on", code >= 400 and srv.alive()
+              and same(later["tokens"], refs["P1"]), f"HTTP {code}: {text[:120]}")
+
+        # (a prompt not seen before: no cached prompt to restore first, the fault
+        # hits the request's own decode)
+        srv.arm_fault("error")
+        code, text = srv.post("/completion", {"prompt": X[56:64], "n_predict": 2, "temperature": 0})
+        fired = not os.path.exists(srv.fault)
+        later = srv.complete(P1, G)
+        check("L9 a device error in a request: an error, the server goes on", fired and code >= 500 and srv.alive()
+              and same(later["tokens"], refs["P1"]), f"HTTP {code}: {text[:160]}; next request {later['tokens']}")
+
+        code, text = srv.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}],
+                                                        "max_tokens": 4, "temperature": 0, "stream": True})
+        chunks = [ln for ln in text.splitlines() if ln.startswith("data: ")]
+        check("chat completion streamed", code == 200 and chunks and chunks[-1] == "data: [DONE]",
+              f"HTTP {code}, {len(chunks)} events" + ("" if code == 200 else f": {text[:600]}"))
+    finally:
+        log_a = srv.stop()
+    probe_bad = [ln for ln in log_a.splitlines() if "not supported by this context" in ln or "llama_process() failed" in ln
+                 or "does not support partial" in ln]
+    check("L8 startup probe: partial removal supported", not probe_bad, "; ".join(probe_bad)[:200])
+    errs = [ln for ln in log_a.splitlines() if re.search(r"\bE (llama|srv|slot|cmn)", ln) and "exceeds the available context" not in ln]
+    print(f"server A log: {len(errs)} error lines{': ' + errs[0][:200] if errs else ''}", flush=True)
+
+    # server B: n_batch 16 (the prompt in several decodes), no warmup
+    srv = Server(args, ["-c", str(n_ctx), "-b", "16", "-ub", "16", "--no-warmup"], os.path.join(logs, "server_b.log"))
+    try:
+        r = srv.complete(P6, 3)
+        check("L2 n_batch 16 < the prompt (40), L8 no warmup", same(r["tokens"], refs["P6"]),
+              f"{r['tokens']} vs {refs['P6']}")
+    finally:
+        srv.stop()
+
+    print(f"test_llama_sa: {'FAIL ' + ', '.join(fails) if fails else 'PASS'} ({time.time() - t_start:.0f} s)", flush=True)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
