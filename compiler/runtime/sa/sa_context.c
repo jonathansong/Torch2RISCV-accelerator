@@ -450,6 +450,31 @@ static uint32_t sa_batch_build(sa_context_t* c) {
   return k;
 }
 
+// Fault injection for the engine tests (E8 / E11 of
+// integrations/llama_vllm_framework_integration.md §10.1): SA_FAULT=error
+// makes the next list's first descriptor an invalid header (opcode 0: the
+// fetch unit's shape error, after which rt_fw resets the unit),
+// SA_FAULT=hang a JUMP to itself (the list never ends: the transport times
+// out). Once: the variable is cleared when it fires.
+static void sa_fault_inject(sa_context_t* c) {
+  const char* f = getenv("SA_FAULT");
+  if (!f || !*f) return;
+  uint64_t* d = c->batch;
+  if (strcmp(f, "error") == 0) {
+    sa_desc_clear(d);
+    d[0] = 0;
+  } else if (strcmp(f, "hang") == 0) {
+    sa_desc_clear(d);
+    d[0] = 0x11;                // JUMP
+    d[1] = c->batch_phys;       // to this descriptor
+  } else {
+    return;
+  }
+  fprintf(stderr, "sa: SA_FAULT=%s injected into the next list\n", f);
+  unsetenv("SA_FAULT");
+  __sync_synchronize();
+}
+
 iree_status_t sa_context_batch_flush(sa_context_t* c) {
   iree_slim_mutex_lock(&c->mutex);
   if (c->entry_count == 0) {
@@ -460,6 +485,7 @@ iree_status_t sa_context_batch_flush(sa_context_t* c) {
   uint32_t built = sa_batch_build(c);
   __sync_synchronize();
   sa_record_list(c, c->batch, built);
+  if (!(c->record && c->record->dry)) sa_fault_inject(c);
   sa_completion_t done = {0};
   uint64_t t0 = iree_time_now();
   iree_status_t status = iree_ok_status();

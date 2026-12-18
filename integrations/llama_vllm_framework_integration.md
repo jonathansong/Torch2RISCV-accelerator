@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 设计草案 v1.5。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E2 近 `n_ctx`、E8、E11 待做）；S2 起尚未实现 |
+| 状态 | 设计草案 v1.5。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E 组除 E4 外均已逐项测试，E4 由其他测试间接覆盖）；S2 起尚未实现 |
 | 日期 | 2026-12-18 |
 | 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
 | 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
@@ -247,7 +247,7 @@ truncate(n)：要求 n <= n_past；history 截到 n；n_past = n
   | 命令超时 | 固件可能卡死。`RT_RESET` 也要由固件处理，此时不起作用 | 返回 `DEVICE_LOST`，拒绝后续所有调用；由外部复位 RV32 并重启进程 |
 
   两种情况都不自动重试，避免掩盖硬件问题。完成记录的序号不匹配时，也按 `DEVICE_LOST` 处理。
-- **重启**：`board_launcher.py` 启动时会重新加载 overlay 并启动固件。首版由外层的服务管理（如 systemd）在进程以约定的退出码结束后，重新执行整个启动命令。Engine 自身不复位 RV32。
+- **重启**：`board_launcher.py` 启动时会重新加载 overlay 并启动固件（E11 已在板上验证这样可以恢复）。首版由外层的服务管理（如 systemd）在进程以约定的退出码结束后，重新执行整个启动命令。Engine 自身不复位 RV32。
 - **线程安全**：Engine 用一把锁串行化所有操作。`sa_context` 本身是进程级单例，目前没有释放函数。**一个进程只打开一次 Engine**；更换模型需重启进程。
 - **进程**：只能在实际执行推理的进程中打开。vLLM 的 API 进程和 engine core 进程不同，不能在父进程中提前打开再 fork。
 - **独占设备**：一块板同一时刻只允许一个 Engine。打开时加文件锁，冲突时给出明确错误。
@@ -771,8 +771,11 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 | `sa-llm-run` 不变 | SmolLM2：20 个 token 的 prompt + 生成 3 个，token 与 logits 与改造前逐字节一致。Gemma 的 `--prefill_all_out`：逐行 logits 和最后一行逐字节一致。`run_tests.sh hfgen` 通过 |
 | E 组（`test_llm_engine.py`，SmolLM2，模拟器，712 s） | 参考为改造前的 `sa-llm-run` 逐 token decode 的 40 个位置的 logits。E1（prompt + greedy 生成）、E2（长度 1、15、16、17、32、33）、E3（分 4 次 eval）、E5（截断到 16、15、17、5、33 后继续，长短追加都有）、E6、E7（超出 `n_ctx`、超出词表）、取消（第一块后取消，再重做）、E10（8 次循环 RSS 不变）**全部逐字节一致** |
 | 板上（KV260，`board_llm_engine.sh`，4 个 v3.14 bundle） | 引擎版 `sa-llm-run` 与 bundle 自带的改造前版本：40 个 token 的 prompt + 生成 8 个，token 与 logits 逐字节一致（4/4）。E 组同上，4 个模型**全部通过**；参考为 bundle 自带 `sa-llm-run` 的逐 token decode。每个模型 24–146 s |
-| 计时口径 | 第一次上板时，引擎版报告的每步 decode 时间比原来长 3–7 ms（smollm2 37.7 → 40.8，qwen3 126.7 → 131.9，llama 215.9 → 219.9，gemma 57.3 → 64.3），差值随词表增大。原因是计时范围：原来只计 `iree_vm_invoke`，logits 的读回不计；一次 `eval` 则包含读回（gemma 每步 1 MB，读的是非缓存的设备内存）。prefill 的时间本来就包含读回，前后完全相同。`sa-llm-run` 已改为扣除 Engine 记录的读回时间（`last_transfer_s`），恢复原来的口径。对框架来说，读回是每个 token 实际要付的成本，应计入 |
-| 未做 | E2 接近 `n_ctx`（`NEAR_CTX=1`）；E8 / E11 故障注入 |
+| 计时口径 | 第一次上板时，引擎版报告的每步 decode 时间比原来长 3–7 ms（smollm2 37.7 → 40.8，qwen3 126.7 → 131.9，llama 215.9 → 219.9，gemma 57.3 → 64.3），差值随词表增大。原因是计时范围：原来只计 `iree_vm_invoke`，输入 buffer 的准备和 logits 的读回（gemma 每步 1 MB，读的是非缓存的设备内存）都不计；一次 `eval` 则包含两者。Engine 现在分别记录 `last_invoke_s` 和 `last_transfer_s`，`sa-llm-run` 的每步时间只取前者，与原来一致（板上复测：smollm2 37.7 / 37.8，qwen3 126.8 / 126.7，llama 216.0 / 215.9，gemma 57.3 / 57.2 ms）。对框架来说，准备输入和读回是每个 token 实际要付的成本，约 1–7 ms，应计入 |
+| E2 接近 `n_ctx`（`NEAR_CTX=1`） | smollm2 的 2047 / 2048、gemma 的 511 / 512 个 token 的 prompt 正常完成，之后再加 1 个 token 返回 `CONTEXT_FULL`。这一项只检查能完成，没有与参考逐字节比较 |
+| 故障注入 | 驱动在提交批量列表前检查环境变量 `SA_FAULT`（只用于测试，触发一次后清除）：`error` 把第一个描述符改成无效 opcode，`hang` 改成跳回自身的 `JUMP` |
+| E8（4 个模型，板上；SmolLM2 也在模拟器上） | 返回 `DEVICE_ERROR`，错误信息保留驱动的 `INTERNAL` 状态码和 “FETCH shape error”；之后会话拒绝 `eval` 和 `truncate`；`reset` 后重新 prefill 和 decode 的结果与参考逐字节一致。**IREE v3.14 原样传回了驱动的错误码，出错后 HAL 设备仍可继续使用**（4.9 中的待确认项），固件复位加速单元后命令照常执行 |
+| E11（SmolLM2，板上） | 10.0 s 后返回 `DEVICE_LOST`（驱动的 `DEADLINE_EXCEEDED`，“entry 8 not completed”），之后的 `eval`、`reset`、`truncate` 在 0.1 ms 内都返回 `DEVICE_LOST`；进程不等待设备直接退出（`sa_llm_close` 在 `DEVICE_LOST` 后不释放 IREE 设备，否则会无限等待）。重新启动 launcher（重新加载 overlay、重启固件）后 CLI 对比逐字节通过：板子恢复，无需重启系统 |
 
 实现中遇到的两点：`iree_flags_parse` 会就地修改参数字符串，合成的参数必须放在可写缓冲区中；`sa_llm_close` 不释放设备上下文（进程级单例），与模拟器的连接要到进程退出才断开。
 

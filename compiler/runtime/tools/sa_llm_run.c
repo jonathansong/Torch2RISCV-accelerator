@@ -310,9 +310,9 @@ static iree_status_t run(iree_allocator_t host) {
   for (int pos = pos0; pos < host_end && iree_status_is_ok(status); ++pos) {
     if (pos < ntok) token = toks[pos];
     int32_t t32 = (int32_t)token;
-    double t0 = now();
     r = sa_llm_eval_ex(sess, &t32, 1, true, NULL);
-    double dt = now() - t0 - e->last_transfer_s;   // (as before the engine: the logits' read-back not counted)
+    double dt = e->last_invoke_s;   // (as before the engine: the module call only, not the inputs' staging
+                                    // nor the logits' read-back)
     if (pos == 0) sa_context_profile_reset();      // the first step includes loading
     if (r != SA_LLM_OK) status = engine_status(e, r);
     if (iree_status_is_ok(status)) {

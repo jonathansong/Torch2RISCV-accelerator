@@ -305,6 +305,14 @@ sa_llm_status_t sa_llm_get_info(const sa_llm_engine_t* e, sa_llm_info_t* info) {
 void sa_llm_close(sa_llm_engine_t* e) {
   if (!e) return;
   if (e->session) e->session->engine = NULL;
+  if (e->lost) {
+    // the device may still hold the timed-out work: releasing the IREE device
+    // would wait for it without end. Only the lock is let go; the process is
+    // expected to exit (and the firmware to be restarted).
+    if (e->lock_fd >= 0) close(e->lock_fd);
+    e->lock_fd = -1;
+    return;
+  }
   iree_vm_context_release(e->context);
   iree_hal_allocator_release(e->allocator);
   iree_hal_device_list_free(e->device_list);
@@ -443,8 +451,11 @@ iree_status_t sa_llm_call(sa_llm_engine_t* e, iree_vm_function_t f, const int64_
   }
   for (int i = 0; i < 3; ++i) iree_hal_buffer_view_release(views[i]);
   if (iree_status_is_ok(status)) status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 1, e->host, &outputs);
-  if (iree_status_is_ok(status))
+  if (iree_status_is_ok(status)) {
+    double t0 = now_s();
     status = iree_vm_invoke(e->context, f, IREE_VM_INVOCATION_FLAG_NONE, NULL, inputs, outputs, e->host);
+    e->last_invoke_s += now_s() - t0;
+  }
   iree_hal_buffer_view_t* view = NULL;
   if (iree_status_is_ok(status)) {
     view = iree_vm_list_get_buffer_view_assign(outputs, 0);
@@ -486,7 +497,7 @@ sa_llm_status_t sa_llm_eval_ex(sa_llm_session_t* s, const int32_t* tokens, uint3
   sa_llm_status_t r = SA_LLM_OK;
   uint32_t end = s->n_past + n, M = e->steps.prefill_chunk;
   e->last_chunks = e->last_decodes = 0;
-  e->last_transfer_s = 0;
+  e->last_transfer_s = e->last_invoke_s = 0;
   if (e->lost) {
     r = SA_LLM_DEVICE_LOST;
   } else if (!s->valid) {

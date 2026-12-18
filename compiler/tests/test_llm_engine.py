@@ -144,6 +144,38 @@ def reference(args, tokens, generate=0, prefill=False):
     return got, [int(t) for t in line.split(":")[1].split()]
 
 
+def fault_hang(args, V, M):
+    """E11: SA_FAULT=hang (a JUMP to itself: the device never completes the
+    list). The eval returns DEVICE_LOST after the transport's timeout; every
+    later call fails at once with DEVICE_LOST. The process then exits without
+    waiting for the device (the firmware is restarted by the next launch)."""
+    rng = np.random.default_rng(args.seed)
+    X = [int(t) for t in rng.integers(1000, min(V, 20000), size=M + 4)]
+    eng = Engine(args.lib, args.bundle)
+    eng.eval(X[:M + 2], logits=False)
+    os.environ["SA_FAULT"] = "hang"
+    t0 = time.time()
+    r = eng.lib.sa_llm_eval(eng.s, (ctypes.c_int32 * 1)(X[M + 2]), 1, None)
+    dt = time.time() - t0
+    msg = eng.lib.sa_llm_last_error(eng.e).decode()
+    fails = []
+    print(f"E11 eval with a hung list: {STATUS[r]} after {dt:.1f} s: {msg[:300]}")
+    if STATUS[r] != "DEVICE_LOST":
+        fails.append("status")
+    later = []
+    t0 = time.time()
+    later.append(STATUS[eng.lib.sa_llm_eval(eng.s, (ctypes.c_int32 * 1)(X[0]), 1, None)])
+    later.append(STATUS[eng.lib.sa_llm_reset(eng.s)])
+    later.append(STATUS[eng.lib.sa_llm_truncate(eng.s, 0)])
+    dt = time.time() - t0
+    print(f"E11 later calls: {later} in {dt * 1e3:.1f} ms")
+    if later != ["DEVICE_LOST"] * 3 or dt > 1.0:
+        fails.append("later calls")
+    eng.close()                                  # (lost: no wait for the device)
+    print(f"test_llm_engine --fault-hang: {'FAIL ' + ', '.join(fails) if fails else 'PASS'}", flush=True)
+    os._exit(1 if fails else 0)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bundle", default="build/deploy_hfgen_smollm2c_v314")
@@ -157,6 +189,8 @@ def main():
     ap.add_argument("--near-ctx", action="store_true", help="E2 also at n_ctx - 1 and n_ctx (board: long)")
     ap.add_argument("--cycles", type=int, default=8, help="E10: session reset + eval cycles")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--fault-hang", action="store_true",
+                    help="E11 only (board): a list that never ends -> DEVICE_LOST, then every call fails at once")
     args = ap.parse_args()
     args.bundle = os.path.abspath(args.bundle)
     if not args.run:
@@ -164,6 +198,8 @@ def main():
     import json
     man = json.load(open(os.path.join(args.bundle, "manifest.json")))
     V, M, n_ctx = man["n_vocab"], man["prefill_chunk"], man["n_ctx"]
+    if args.fault_hang:
+        return fault_hang(args, V, M)
     L = max(args.len, 2 * M + 8)
     rng = np.random.default_rng(args.seed)
     X = [int(t) for t in rng.integers(1000, min(V, 20000), size=L)]
@@ -261,6 +297,24 @@ def main():
     ok = eng.n_past() == 2
     expect(f"cancelled between chunks (n_past {eng.n_past()}), then the eval again",
            eng.eval(X[2:2 * M + 4]) if ok else None, 2 * M + 3)
+
+    # E8: a command fails (SA_FAULT=error: an invalid descriptor, the device's
+    # fetch error): DEVICE_ERROR, the session refuses until reset, then all as before
+    eng.reset()
+    eng.eval(X[:M + 3], logits=False)
+    os.environ["SA_FAULT"] = "error"
+    r = eng.lib.sa_llm_eval(eng.s, (ctypes.c_int32 * 2)(*X[M + 3:M + 5]), 2, None)
+    msg = eng.lib.sa_llm_last_error(eng.e).decode()
+    os.environ.pop("SA_FAULT", None)
+    ok = STATUS[r] == "DEVICE_ERROR"
+    print(f"{'PASS' if ok else 'FAIL'} E8 injected command error: {STATUS[r]}: {msg[:300]}")
+    if not ok:
+        fails.append("E8 status")
+    eng.eval([X[0]], want=4, logits=False)          # (the failed session refuses: DEVICE_ERROR)
+    eng.truncate(1, want=4)
+    eng.reset()
+    expect("E8 after reset: prompt", eng.eval(X[:M + 5]), M + 4)
+    expect("E8 after reset: decode", eng.eval([X[M + 5]]), M + 5)
 
     # E2 near the context (long: board)
     if args.near_ctx:
