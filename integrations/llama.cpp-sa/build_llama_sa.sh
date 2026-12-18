@@ -2,6 +2,8 @@
 # Build llama.cpp with the sa engine (LLAMA_SA_ENGINE=ON) from the clone
 # integrations/llama.cpp at BASE_COMMIT with llama.cpp-sa.patch applied.
 #   build_llama_sa.sh host       -> build/llama.cpp-sa-host     (x86-64; the simulator)
+#   build_llama_sa.sh remote     -> build/llama.cpp-sa-remote   (x86-64, linked with libsa_llm_remote: no IREE;
+#                                                                 --sa-endpoint tcp://HOST:PORT of a sa-llm-server)
 #   build_llama_sa.sh aarch64    -> build/llama.cpp-sa-aarch64  (the KV260; needs build/kv260-sysroot,
 #                                                                 see kv260-toolchain.cmake)
 #   build_llama_sa.sh apply      applies the patch to a clean clone on branch sa-engine
@@ -26,10 +28,12 @@ fi
 case "$what" in
   host)    LIB=$ROOT/build/iree-v3.14.0/build-sa-host/runtime/plugins/hal/drivers/sa/libsa_llm.so
            EXTRA=() ;;
+  remote)  LIB=$ROOT/build/iree-v3.14.0/build-sa-host/runtime/plugins/hal/drivers/sa/libsa_llm_remote.so
+           EXTRA=() ;;
   aarch64) LIB=$ROOT/build/iree-v3.14.0/build-sa-aarch64/runtime/plugins/hal/drivers/sa/libsa_llm.so
            EXTRA=(-DCMAKE_TOOLCHAIN_FILE="$HERE/kv260-toolchain.cmake" -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
                   -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld '-DCMAKE_BUILD_RPATH=$ORIGIN') ;;
-  *) echo "usage: $0 host|aarch64|apply" >&2; exit 2 ;;
+  *) echo "usage: $0 host|remote|aarch64|apply" >&2; exit 2 ;;
 esac
 B=$ROOT/build/llama.cpp-sa-$what
 HF_UI_VERSION=${HF_UI_VERSION:-b13435} cmake -S "$SRC" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \

@@ -2,13 +2,14 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 设计草案 v1.6。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E 组除 E4 外均已逐项测试，E4 由其他测试间接覆盖）；**S2 已实现，L 组在模拟器和板上（4 个模型）通过**（2026-12-19，7.6、11 节；浏览器多轮对话待人工确认）；S3 起尚未实现 |
+| 状态 | 设计草案 v1.7。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E 组除 E4 外均已逐项测试，E4 由其他测试间接覆盖）；**S2 已实现，L 组在模拟器和板上（4 个模型）通过**（2026-12-19，7.6、11 节；浏览器多轮对话待人工确认）；**S3 已实现，R 组在模拟器和板上通过**（2026-12-19，8.2、11 节）；S4 起尚未实现 |
 | 日期 | 2026-12-19 |
 | 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
 | 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
 | 本项目基线 | `81ba666`（2026-12-11，IREE v3.14.0） |
 | llama.cpp 基线 | `87a9305f0`（2026-12-18，master，`b13465` 之后 3 个提交）；源码在 `integrations/llama.cpp` |
 | vLLM 基线 | `9d96fcd576`（2026-12-18，main，`v0.36.0rc0` 之后 379 个提交）；源码在 `integrations/vllm` |
+| v1.7 变更 | S3：`sa-llm-server`、`libsa_llm_remote`、协议（8.2 实现）、llama.cpp 的 `--sa-endpoint`，R 组结果（11 节） |
 | v1.6 变更 | S2：llama.cpp 补丁的实现（7.6）、驱动的 `SA_FAULT_FILE`（4.9）、L 组结果（11 节） |
 | v1.5 变更 | S1：Engine（`compiler/runtime/llm/`）与 `sa-llm-run` 的改造（4.1、4.8）；模拟器上的 E 组结果（11 节） |
 | v1.4 变更 | S0 完成：`manifest.json` 的实际格式与检查（5 节，E9 通过）；词表 GGUF 实验（13.1）和共享库实验（13.6）的结果，以及由此对 llama.cpp 补丁（7.1）和构建（4.8、4.9）的修改 |
@@ -677,6 +678,16 @@ HOST 上的远程客户端提供与本地 Engine 相同的 `sa_llm.h`。x86 版�
 
 每步返回完整 logits。词表约 15 万时为 600 KB 左右，千兆网理论上约 5 ms，对功能验证可以接受。
 
+**实现（S3）**：
+
+| 部分 | 文件 | 说明 |
+|---|---|---|
+| 协议 | `compiler/runtime/llm/sa_llm_proto.h` | 帧头为 `{u32 长度, u32 类型}`；`HELLO` / `HELLO_OK`（协议版本、ABI、模型信息、bundle 的 `manifest.json` 全文）、`EVAL`、`PROGRESS`、`TRUNCATE`、`RESET`、`RESULT`（状态、`n_past`、错误信息、logits）、`CANCEL` |
+| 服务端 | `compiler/runtime/llm/sa_llm_server.c`（`sa-llm-server`） | 单线程，`poll` 同时等待监听套接字和当前客户端。eval 期间借 Engine 的 `on_chunk` 发送 `PROGRESS`（prefill 每块和每个 decode 步各一个），借 `should_cancel` 非阻塞地读取 `CANCEL` 并检查断线；断线时取消 eval、丢弃会话（`reset`）。第二个客户端立即得到 `BUSY` 并被关闭。`DEVICE_LOST` 后回复，然后以状态 3 退出 |
+| 客户端 | `compiler/runtime/llm/sa_llm_remote.c`（`libsa_llm_remote.so`） | 与 `libsa_llm.so` 导出同样的 12 个函数，只依赖 libc，不含 IREE。等待应答时每 20 ms 询问一次 `should_cancel`；超过 `SA_LLM_REMOTE_TIMEOUT_MS`（默认 120 s）没有收到任何帧即判定断线。断线后所有调用返回 `DISCONNECTED`，只有 `sa_llm_reset` 会重新连接（空会话）；收到 `DEVICE_LOST` 后同样由 `reset` 重连新的 server |
+| 板上启动 | `compiler/scripts/board_sa_llm_server.sh` | 在 launcher 下运行 `sa-llm-server`；`LOOP=1` 在退出后重新启动（即重新加载 overlay 和固件） |
+| llama.cpp | 补丁 | `--sa-endpoint tcp://HOST:PORT` 写入同一个 `sa_bundle` 字段；`build_llama_sa.sh remote` 构建链接 `libsa_llm_remote.so` 的 HOST 版本。`llama_sa_memory` 在 `DISCONNECTED` / `DEVICE_LOST` 之后的下一次 eval 前先 `reset`（远程即重连），不再永久失败 |
+
 ### 8.3 各框架的部署风险
 
 | | 板子（方式 L） | HOST（方式 R） |
@@ -823,6 +834,23 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 - **交互使用**：`serve_llama_sa.sh <model>`（板上，root）在 launcher 下启动 `llama-server`。Llama 上实测：启动 51 s（含加载 overlay 和分配 1259 MB 窗口），web UI 返回 200，`/v1/chat/completions` 回答 “The capital of France is Paris.”，每 token 223 ms。浏览器中的多轮对话尚待人工确认（`ssh -L 8080:127.0.0.1:8080`）。
 - 测试中遇到的问题都在测试一侧：`sa-llm-run` 的 `tokens:` 行包含 `generate + 1` 个生成 token；`ignore_eos` 会屏蔽结束 token 而改变贪心结果，并且与 grammar 冲突，不能用于比较。
 
+**S3 结果**（2026-12-19）：
+
+| 编号 | 内容 | 模拟器（SmolLM2） | 板上（4 个模型） |
+|---|---|---|---|
+| R1 | `test_llm_engine.py --serve`：E 组（含 E8）经远程客户端，logits 与本地参考逐字节一致 | 通过（24 项） | 通过（客户端与服务端都在板上，经回环地址） |
+| R2 | 超时设为 prefill 总时间的 1/3（SmolLM2 0.50 s、Qwen3 1.30 s、Llama 1.94 s、Gemma 0.45 s；6 块的 prefill 为 1.3–5.8 s）时只靠 `PROGRESS` 维持；超时短于一块时返回 `DISCONNECTED`，之后重连，结果正确 | 通过 | 通过 |
+| R3 | prefill 中途取消：`CANCELLED`，`n_past` 不变，再次 eval 结果正确 | 通过 | 通过 |
+| R4 | 经测试中的 TCP 代理，在 prefill 的第一个 `PROGRESS` 处、以及 decode 步执行完之后断开：`DISCONNECTED`，不重发；`reset` 重连后结果正确；server 日志中每个 EVAL 只执行一次 | 通过 | 通过 |
+| R5 | 协议版本 99：`INCOMPATIBLE` 并关闭；`n_past` 与服务端不一致：`INVALID_ARG`，不执行 | 通过 | 通过 |
+| R6 | 第二个客户端：`BUSY`；第一个继续正常 | 通过 | 通过 |
+| R7 | `SA_FAULT_FILE=hang`：10.0 s 后 `DEVICE_LOST`，server 以状态 3 退出；重新启动 launcher 和 server 后客户端 `reset` 重连，结果正确 | —（模拟器会卡住） | 通过（SmolLM2） |
+| L 组（远程） | HOST 上的 `llama-server --sa-endpoint` 经 `sa-llm-server` 运行 L1–L9 和 chat；参考为远程 Engine 的贪心生成 | 通过 | 通过：HOST 上的 `llama-server` 经 SSH 隧道连板上的 `sa-llm-server`，4 个模型每一项生成的 token 都与 S2（框架在板上）完全相同 |
+
+- 方式 R 下 `llama-server` 报告的每 token decode 时间：SmolLM2 44.5、Qwen3 141.2、Llama 227.7、Gemma 79.1 ms，比方式 L（42.0、135.1、222.7、70.1 ms）多 2.5–9 ms，即经隧道传回 logits（Gemma 1 MB）的时间；采样改在 HOST 上做，抵消了一部分。
+- 板上 `sa-llm-server` 启动 29 s（SmolLM2，含 launcher 加载 overlay）。测试脚本：`compiler/tests/test_remote.py`（R2–R7）、`compiler/scripts/board_remote.sh`（板上 R1–R7）；L 组远程模式为 `test_llama_sa.py --serve`（模拟器）或 `--endpoint ... --fault-cmd ...`（板子）。
+- 板上测试之前须确认没有其他进程在使用设备：launcher 每次启动都会重新加载 overlay，正在运行的 server 会因此失去设备状态（一次实测中，一个正在运行的 `llama-server` 因此卡住，只能用 KILL 结束）。
+
 实现中遇到的两点：`iree_flags_parse` 会就地修改参数字符串，合成的参数必须放在可写缓冲区中；`sa_llm_close` 不释放设备上下文（进程级单例），与模拟器的连接要到进程退出才断开。
 
 **为什么这样排序**：
@@ -840,7 +868,10 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 ### 拟议的代码位置
 
 ```text
-compiler/runtime/llm/            # sa_llm.h、sa_llm.c、sa_llm_internal.h、CMakeLists.txt（S1 已实现）；glibc_compat.c；以后的远程客户端与 sa-llm-server
+compiler/runtime/llm/            # sa_llm.h、sa_llm.c、sa_llm_internal.h、CMakeLists.txt（S1）；glibc_compat.c；
+                                 #     S3：sa_llm_proto.h、sa_llm_server.c（sa-llm-server）、sa_llm_remote.c（libsa_llm_remote.so）
+compiler/tests/test_remote.py    # R2–R7（S3）；R1 为 test_llm_engine.py --serve
+compiler/scripts/board_remote.sh、board_sa_llm_server.sh   # S3 上板
 compiler/runtime/tools/sa_llm_run.c   # 改为调用 Engine
 compiler/tests/stage_manifest.py # 生成和检查 manifest.json（S0 已实现）
 compiler/tests/test_manifest.py  # E9（S0 已实现）

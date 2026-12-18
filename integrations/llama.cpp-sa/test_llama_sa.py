@@ -8,6 +8,9 @@ the server gets them as token arrays, so no BOS is added.
         (the simulator, one per server or reference run, started here)
     board: under board_launcher.py, with --board --server .../llama-server --run <bundle>/sa-llm-run
 The references run first: on the board the server holds the device.
+Remote (S3): llama-server --sa-endpoint against sa-llm-server, started here (--serve, with the
+simulator) or already running (--endpoint, e.g. the board through an SSH tunnel; --fault-cmd arms
+its fault file); the references are then the remote engine's greedy generation (--remote-lib).
 """
 import argparse
 import json
@@ -57,10 +60,11 @@ class Server:
         self.fault = os.path.join(os.path.dirname(log), "sa_fault")    # SA_FAULT_FILE: armed by fault()
         env["SA_FAULT_FILE"] = self.fault
         self.sim = None
-        if not args.board:
+        if not args.board and not args.ep:
             self.sim = T.Sim(args.d, args.mb)
             env["SA_SIM_SOCKET"] = self.sim.sock
-        cmd = [args.server, "-m", args.gguf, "--sa-bundle", args.bundle, "-np", "1", "--no-context-shift",
+        where = ["--sa-endpoint", args.ep] if args.ep else ["--sa-bundle", args.bundle]
+        cmd = [args.server, "-m", args.gguf, *where, "-np", "1", "--no-context-shift",
                "--fit", "off", "--port", str(args.port), "--host", "127.0.0.1", *extra]
         self.log = open(log, "w")
         t0 = time.time()
@@ -98,8 +102,17 @@ class Server:
         return json.loads(text)
 
     def arm_fault(self, kind):
-        with open(self.fault, "w") as f:
+        if self.args.fault_cmd:
+            subprocess.run(self.args.fault_cmd.replace("{}", kind), shell=True, check=True)
+            return
+        target = self.args.served.fault if self.args.served else self.fault
+        with open(target, "w") as f:
             f.write(kind + "\n")
+
+    def fault_fired(self):
+        if self.args.fault_cmd:
+            return True                  # (not seen from here: the error code says it)
+        return not os.path.exists(self.args.served.fault if self.args.served else self.fault)
 
     def alive(self):
         try:
@@ -122,7 +135,16 @@ class Server:
 
 def ref_tokens(args, prompt, n):
     """sa-llm-run: the bundle's prefill, then n greedy tokens (its tokens line: the
-    prompt, then generate + 1 tokens)."""
+    prompt, then generate + 1 tokens). Remote: the remote engine's greedy generation."""
+    if args.ep:
+        eng = T.Engine(args.remote_lib, args.bundle, None, args.ep)
+        out, logits = [], eng.eval(prompt)
+        for _ in range(n):
+            out.append(int(np.argmax(logits)))
+            if len(out) < n:
+                logits = eng.eval([out[-1]])
+        eng.close()
+        return out
     _, toks = T.reference(args, prompt, generate=n, prefill=True)
     return toks[len(prompt):len(prompt) + n]
 
@@ -140,9 +162,17 @@ def main():
     ap.add_argument("--gen", type=int, default=4, help="tokens generated per request")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--start-timeout", type=int, default=900)
+    ap.add_argument("--serve", default=None, help="remote: start this sa-llm-server (with the simulator unless --board)")
+    ap.add_argument("--endpoint", default=None, help="remote: a running sa-llm-server, tcp://HOST:PORT")
+    ap.add_argument("--remote-lib", default=os.path.join(os.path.dirname(T.HOST_LIB), "libsa_llm_remote.so"))
+    ap.add_argument("--fault-cmd", default=None, help="remote: a shell command arming the server's fault ({} = the kind)")
     ap.add_argument("--logs", default=None, help="directory for the server logs (default: next to the bundle's results)")
     args = ap.parse_args()
     args.bundle = os.path.abspath(args.bundle)
+    args.served, args.ep = None, args.endpoint
+    if args.serve:
+        args.served = T.Served(args)
+        args.ep = args.served.endpoint
     logs = args.logs or os.path.join(os.environ.get("TMPDIR", "/tmp"), f"llama_sa_{os.getpid()}")
     os.makedirs(logs, exist_ok=True)
     t_start = time.time()
@@ -228,7 +258,7 @@ def main():
         # hits the request's own decode)
         srv.arm_fault("error")
         code, text = srv.post("/completion", {"prompt": X[56:64], "n_predict": 2, "temperature": 0})
-        fired = not os.path.exists(srv.fault)
+        fired = srv.fault_fired()
         later = srv.complete(P1, G)
         check("L9 a device error in a request: an error, the server goes on", fired and code >= 500 and srv.alive()
               and same(later["tokens"], refs["P1"]), f"HTTP {code}: {text[:160]}; next request {later['tokens']}")
@@ -255,6 +285,8 @@ def main():
     finally:
         srv.stop()
 
+    if args.served:
+        args.served.stop()
     print(f"test_llama_sa: {'FAIL ' + ', '.join(fails) if fails else 'PASS'} ({time.time() - t_start:.0f} s)", flush=True)
     return 1 if fails else 0
 

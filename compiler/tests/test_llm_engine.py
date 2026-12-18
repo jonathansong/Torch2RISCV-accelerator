@@ -46,7 +46,7 @@ class Info(ctypes.Structure):
 class Engine:
     """libsa_llm through ctypes: one engine, one session."""
 
-    def __init__(self, lib, bundle, cancel=None):
+    def __init__(self, lib, bundle, cancel=None, endpoint="local"):
         self.lib = ctypes.CDLL(lib)
         L = self.lib
         L.sa_llm_open.argtypes = [ctypes.POINTER(Config), ctypes.POINTER(ctypes.c_void_p)]
@@ -63,7 +63,7 @@ class Engine:
         L.sa_llm_close.argtypes = [ctypes.c_void_p]
         L.sa_llm_session_destroy.argtypes = [ctypes.c_void_p]
         self.cancel_cb = CANCEL_FN(cancel) if cancel else CANCEL_FN()
-        cfg = Config(ctypes.sizeof(Config), b"local", bundle.encode(), self.cancel_cb, None)
+        cfg = Config(ctypes.sizeof(Config), endpoint.encode(), bundle.encode(), self.cancel_cb, None)
         self.e = ctypes.c_void_p()
         self.check("open", L.sa_llm_open(ctypes.byref(cfg), ctypes.byref(self.e)))
         info = Info(ctypes.sizeof(Info))
@@ -120,6 +120,42 @@ class Sim:
         if not ok:
             self.p.kill()
         self.p.wait(timeout=300)
+
+
+class Served:
+    """sa-llm-server on the bundle (and its simulator unless on the board): the
+    remote engine (R1: the E group through libsa_llm_remote)."""
+
+    def __init__(self, args, port=None, env_extra=None):
+        self.port = port or 17000 + os.getpid() % 2000
+        self.fault = os.path.join(tempfile.gettempdir(), f"sa_llm_fault_{os.getpid()}_{self.port}")
+        env = dict(os.environ, SA_FAULT_FILE=self.fault, **(env_extra or {}))
+        self.sim = None
+        if not args.board:
+            self.sim = Sim(args.d, args.mb)
+            env["SA_SIM_SOCKET"] = self.sim.sock
+        self.log = os.path.join(tempfile.gettempdir(), f"sa_llm_server_{os.getpid()}_{self.port}.log")
+        self.p = subprocess.Popen([args.serve, "--bundle", args.bundle, "--listen", f"127.0.0.1:{self.port}"],
+                                  stdout=subprocess.PIPE, stderr=open(self.log, "w"), text=True, env=env)
+        line = self.p.stdout.readline()
+        if "listening" not in line:
+            raise RuntimeError(f"sa-llm-server did not start: {line!r}; see {self.log}")
+        self.endpoint = f"tcp://127.0.0.1:{self.port}"
+
+    def arm_fault(self, kind):
+        with open(self.fault, "w") as f:
+            f.write(kind + "\n")
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+        if self.sim:
+            self.sim.done(ok=False)
 
 
 def reference(args, tokens, generate=0, prefill=False):
@@ -189,6 +225,7 @@ def main():
     ap.add_argument("--near-ctx", action="store_true", help="E2 also at n_ctx - 1 and n_ctx (board: long)")
     ap.add_argument("--cycles", type=int, default=8, help="E10: session reset + eval cycles")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--serve", default=None, help="R1: sa-llm-server; the tests run through --lib = libsa_llm_remote.so")
     ap.add_argument("--fault-hang", action="store_true",
                     help="E11 only (board): a list that never ends -> DEVICE_LOST, then every call fails at once")
     args = ap.parse_args()
@@ -211,8 +248,11 @@ def main():
     Rg = Rg.reshape(-1, V)
     print(f"references: decode-only over {L} tokens, prefill + {G} generated ({time.time() - t0:.0f} s)")
 
-    sim = None
-    if not args.board:
+    sim = served = None
+    if args.serve:
+        served = Served(args)
+        print(f"remote: {served.endpoint} (sa-llm-server, {os.path.basename(args.lib)})", flush=True)
+    elif not args.board:
         sim = Sim(args.d, args.mb)
         os.environ["SA_SIM_SOCKET"] = sim.sock
     asked = {"n": 0, "cancel_at": -1}
@@ -220,7 +260,13 @@ def main():
     def should_cancel(_):
         asked["n"] += 1
         return 1 if asked["n"] == asked["cancel_at"] else 0
-    eng = Engine(args.lib, args.bundle, should_cancel)
+    eng = Engine(args.lib, args.bundle, should_cancel, served.endpoint if served else "local")
+
+    def arm_fault(kind):
+        if served:
+            served.arm_fault(kind)
+        else:
+            os.environ["SA_FAULT"] = kind
     fails = []
 
     def expect(name, got, want_row):
@@ -302,7 +348,7 @@ def main():
     # fetch error): DEVICE_ERROR, the session refuses until reset, then all as before
     eng.reset()
     eng.eval(X[:M + 3], logits=False)
-    os.environ["SA_FAULT"] = "error"
+    arm_fault("error")
     r = eng.lib.sa_llm_eval(eng.s, (ctypes.c_int32 * 2)(*X[M + 3:M + 5]), 2, None)
     msg = eng.lib.sa_llm_last_error(eng.e).decode()
     os.environ.pop("SA_FAULT", None)
@@ -341,6 +387,8 @@ def main():
         fails.append("E10")
 
     eng.close()
+    if served:
+        served.stop()
     if sim:
         sim.done(ok=False)   # (the device context outlives the engine: its connection ends with the process)
     print(f"test_llm_engine: {'FAIL ' + ', '.join(fails) if fails else 'PASS'} ({time.time() - t0:.0f} s)")
