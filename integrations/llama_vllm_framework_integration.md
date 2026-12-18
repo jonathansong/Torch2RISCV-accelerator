@@ -2,13 +2,14 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 设计草案 v1.3，待评审。**尚未实现，也未上板验证** |
+| 状态 | 设计草案 v1.4。**S0 已完成**（2026-12-18，结果见 11 节）；S1 起尚未实现 |
 | 日期 | 2026-12-18 |
 | 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
 | 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
 | 本项目基线 | `81ba666`（2026-12-11，IREE v3.14.0） |
 | llama.cpp 基线 | `87a9305f0`（2026-12-18，master，`b13465` 之后 3 个提交）；源码在 `integrations/llama.cpp` |
 | vLLM 基线 | `9d96fcd576`（2026-12-18，main，`v0.36.0rc0` 之后 379 个提交）；源码在 `integrations/vllm` |
+| v1.4 变更 | S0 完成：`manifest.json` 的实际格式与检查（5 节，E9 通过）；词表 GGUF 实验（13.1）和共享库实验（13.6）的结果，以及由此对 llama.cpp 补丁（7.1）和构建（4.8、4.9）的修改 |
 | v1.3 变更 | 基线改为 `integrations/` 下已下载的源码，并按其核对全文：llama.cpp 的入口改为 `llama_process` / `llama_batch_ext`（7.1、7.2），`llama_memory_i` 的完整接口（7.3）；vLLM Worker 实际被调用的函数（6.4）；补充 IREE v3.14 上的板上实测（2.1、4.6、4.9）及板子的系统、Python、内存与 CPU（8.3）；目录改为 `integrations/` |
 | v1.2 变更 | 新增 4.9 现有 runtime 的修改清单；4.5 区分命令出错与超时两种恢复方式；相应更新 API、测试、计划与风险 |
 | v1.1 变更 | step 定义为“整个 prefill”或“一次 decode”；HOST 部署改为正式目标，新增远程 Engine；实施顺序改为先 llama.cpp（板子 → HOST），再 vLLM；新增 RV32 执行 step 的后续方案 |
@@ -68,6 +69,19 @@
 | Granite-3.1-1B-A400M | 以模型包为准 | **无** | prompt 只能逐 token 输入 |
 
 “编译上下文”是现有 bundle 的配置。Engine 不能在运行时超过它。
+
+S0 中从 4 个稠密模型的 bundle 得到的词表情况（`build/deploy_hfgen_*c_v314`）：
+
+| 模型 | logits 宽度 | HF tokenizer | 词表 GGUF | GGUF 中的 chat template | llama.cpp 的结束 token |
+|---|---:|---:|---:|---|---|
+| SmolLM2-135M | 49152 | 49152 | 49152 | 无 | 0, 2, 4 |
+| Qwen3-0.6B | 151936 | 151669 | 151936 | 无 | 151643, 151645, 151662–151664, 128247 |
+| Llama-3.2-1B | 128256 | 128256 | 128256 | 有 | 128001, 128008, 128009 |
+| Gemma-3-270M | 262144 | **262145** | 262144 | 无 | 1, 106, 212 |
+
+- 本地的三个 checkpoint 不带 chat template，生成的 GGUF 也没有；`llama-server --jinja` 需要用 `--chat-template-file` 指定模板（`stage_model_json.py` 的 `CHAT` 是同一个问题的现有对策）。
+- Gemma 的 HF tokenizer 比 logits 多一个 id（262144）；GGUF 转换时已去掉。vLLM 使用 HF tokenizer，采样只在 logits 宽度内进行，不受影响。
+- Qwen3 的 128247 是词表里的普通 token `</s>`，被 llama.cpp 按名字认作结束 token。模型正常不会生成它，可以接受。
 
 ## 3. 总体架构
 
@@ -263,7 +277,10 @@ Engine 内部把“执行一块或一步”抽象为一个接口，便于以后�
 
 `sa-llm-run` 改为调用 Engine，保留现有的命令行参数和输出格式，现有的板上测试和 profile 脚本继续可用。`--rvsched` 和 `--prefill_all_out` 先留在原程序中。
 
-构建上新增共享库目标，依赖的静态库需要以 `-fPIC` 编译，并只导出 `sa_llm_*` 符号，避免与框架自带的库冲突。
+构建上新增共享库目标。S0 的实验（13.6）表明：
+
+- IREE 默认以 PIC 编译（`IREE_ENABLE_POSITION_INDEPENDENT_CODE`，`build-sa-host`、`build-sa-aarch64` 均如此），现有静态库可以直接链接成共享库，且默认隐藏符号。API 函数要显式标为 `visibility("default")`，其余符号不会与框架自带的库冲突。
+- **aarch64 的 glibc 版本**：交叉编译环境的 glibc 是 2.38，板子是 2.35（Ubuntu 22.04）。链接出的库引用了 `fmod@GLIBC_2.38`、`fmodf@GLIBC_2.38` 和 `__isoc23_strtoul@GLIBC_2.38`，在板上 `dlopen` 失败。现有 `sa-llm-run` 是静态链接的，所以不受影响。在库内为这三个符号提供本地定义（前两个转到 `@GLIBC_2.17`，后者转到 `strtoul`）后，所需版本降到 2.34，板上 Python 3.10 可以 `dlopen` 并调用。S1 采用这个垫片（`compiler/runtime/llm/glibc_compat.c`），并在构建时检查不出现高于 2.35 的版本；长期的做法是用板子的 sysroot 交叉编译。
 
 ### 4.9 现有 runtime 的修改清单
 
@@ -283,9 +300,9 @@ Engine 基于 IREE v3.14 上的 runtime（2026-12 移植：HAL module v7、proac
 
 | 项目 | 现状 | 修改 |
 |---|---|---|
-| 构建 | aarch64 版本是静态构建的可执行文件 | 增加库目标：llama.cpp 可静态或动态链接，vLLM 需要动态库 |
+| 构建 | aarch64 版本是静态构建的可执行文件 | 增加库目标：llama.cpp 可静态或动态链接，vLLM 需要动态库。aarch64 的动态库需要 glibc 兼容垫片（4.8） |
 | 错误分类 | 超时返回 `DEADLINE_EXCEEDED`，序号不匹配返回 `DATA_LOSS`，命令出错返回带状态的错误 | Engine 映射为 `DEVICE_LOST` 或 `DEVICE_ERROR`；driver 只需保证状态码可以区分 |
-| 容量检查 | 加载时检查 D 和 CAPS，未见检查 SPAD / ACC 容量 | Engine 根据 `manifest.json` 检查 |
+| 容量检查 | 加载时检查 D 和 CAPS，未见检查 SPAD / ACC 容量；CAPS 寄存器中没有容量信息 | Engine 根据 `manifest.json` 和 overlay 的 `.hwh` 检查（5 节） |
 | 关闭和重开 | 设备上下文不释放 | 首版以“一个进程只打开一次”规避；需要在线换模型时再实现释放 |
 
 从 `sa_llm_run.c` 迁移的代码：
@@ -299,47 +316,70 @@ Engine 基于 IREE v3.14 上的 runtime（2026-12 移植：HAL module v7、proac
 
 ## 5. 模型包
 
-现有 bundle 目录保持不变，新增 `manifest.json` 汇总分散的信息：
+现有 bundle 目录保持不变，新增 `manifest.json` 汇总分散的信息。生成和检查都由 `compiler/tests/stage_manifest.py` 完成（S0 已实现）：
 
 ```text
 <bundle>/
-├── manifest.json        [拟议]
+├── manifest.json        [已有] stage_manifest.py write
 ├── sa.vmfb              [已有]
 ├── sa_packed.irpa       [已有]
 ├── tokenizer.json       [已有]
+├── picorv32.hwh         [已有] overlay 的硬件描述，用于容量检查
 ├── sa_args.txt 等       [已有，保留给现有脚本]
 └── vocab.gguf           [拟议] 仅 llama.cpp 使用
 ```
 
+```bash
+stage_manifest.py write <bundle> [--model <HF 目录>]
+stage_manifest.py check <bundle> [--hwh <overlay 的 .hwh>] [--full]
+```
+
+`write` 只读 bundle 中已有的文件，现有 bundle 无需重新构建。SmolLM2 bundle 的实际内容（`tokenizer_probes` 和 `files` 有省略）：
+
 ```json
 {
-  "format_version": 1,
-  "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
-  "model_revision": "...",
-  "abi": "hfv",
-  "n_vocab": 49152,
-  "n_ctx": 2048,
-  "prefill_chunk": 16,
-  "attention_pad": 16,
-  "window_mb": 168,
-  "target": {"d": 16, "gemv_ports": 4, "spad_kb": 256, "acc_kb": 256},
-  "bos_token_id": 1,
-  "eos_token_ids": [2],
-  "sha256": {"sa.vmfb": "...", "sa_packed.irpa": "...", "tokenizer.json": "..."},
-  "tokenizer_probes": [{"text": "Hello, 世界 123", "ids": [0]}]
+ "format_version": 1,
+ "model_id": "SmolLM2-135M-W8A8",
+ "source_commit": "5d1a8b557ef7de7bffc463114cef45b00dbfea8b",
+ "abi": "hfv", "n_ctx": 2048, "prefill_chunk": 16, "attention_pad": 16,
+ "n_vocab": 49152,
+ "exports": ["main", "prefill", "prefill_kv"],
+ "target": {"d": 16, "gemv_ports": 4, "spad_bytes": 131072, "acc_bytes": 262144,
+            "max_dynamic": 2048, "params": 8, "bases": 16, "dyn_fields": 2,
+            "caps_required": 60817408, "desc_version": 3, "executables": 1070},
+ "bos_token_id": null, "eos_token_ids": [0],
+ "window_mb": 190,
+ "tokenizer_vocab": 49152,
+ "tokenizer_probes": [{"text": "Hello, world!", "ids": [19556, 28, 905, 17]}, ...],
+ "files": {"sa.vmfb": {"bytes": 10083507, "sha256": "..."}, ...}
 }
 ```
 
-以上数值只是格式示例，由 `stage` 脚本根据实际构建生成。
+字段来源：
 
-加载时的检查：
-
-| 检查 | 原因 |
+| 字段 | 来源 |
 |---|---|
-| `target` 与编译配置、overlay 的 D 和 CAPS 一致 | 现有加载器检查 D 和 CAPS，**未见对 SPAD / ACC 容量的检查** |
-| logits 长度等于 `n_vocab` | 防止写越界或 token 错位 |
-| `tokenizer_probes` 编码结果一致 | GGUF 与 `tokenizer.json` 格式不同，**不能直接比较文件 hash**，要比较编码结果 |
-| 文件 hash | 防止混用不同构建的文件。大文件可只在打包和安装时检查 |
+| `abi`、`n_ctx`、`prefill_chunk`、`attention_pad` | `sa_args.txt`（`--abi`、`--valid_len`、`--prefill`、`--pad`） |
+| `n_vocab` | `expected_logits.npy` 的宽度；给出 `--model` 时与 `config.json` 的 `vocab_size` 核对 |
+| `exports` | `iree.runtime` 读取 `sa.vmfb` 的导出函数（只在 HOST 生成时需要） |
+| `target` | `sa.vmfb` 中 `sa-desc-v1` 目标的属性；`caps_required` 是各 executable 头部所需 CAPS 位（DESC、NOTIFY、FPVE、CMDX、GEMV）的并集 |
+| `bos_token_id`、`eos_token_ids` | `model.json` |
+| `window_mb` | `board.txt` |
+| `tokenizer_probes` | 6 个固定文本（中英文、空白、emoji、代码）由 HF `tokenizers` 编码的结果，作为参考编码 |
+| `files` | 三个文件的大小和 SHA-256 |
+
+加载时的检查（`check`，退出码 0 表示可以加载）：
+
+| 检查 | 说明 |
+|---|---|
+| 文件大小和 hash | 大小总是比较；hash 默认不算 `sa_packed.irpa`，`--full` 时也算（板上 Llama 的 1.27 GB 约 87 s） |
+| `sa_args.txt` 与 manifest 一致 | 防止上下文或分块长度被改动 |
+| `sa.vmfb` 的目标属性与 manifest 一致 | 防止混用其他构建的模块 |
+| overlay 的 D、GEMV 端口、SPAD / ACC 容量 | 从 `.hwh` 中 `sa_unit` 的参数读取：`spad_bytes = SPAD_WORDS × D`，`acc_bytes = ACC_WORDS × 4D`。CAPS 寄存器没有容量信息，所以只能靠 `.hwh`；CAPS 位由现有加载器在运行时检查 |
+| tokenizer 探测 | 有 `tokenizers` 时用它，否则用 `compiler/frontend/hf_tokenizer.py`（板上没有 `tokenizers`）。GGUF 与 `tokenizer.json` 格式不同，**不能比较文件 hash**，要比较编码结果 |
+| `model.json` 的 BOS 和结束 token | 与 manifest 一致 |
+
+`check` 只依赖 Python 标准库，可以在板上运行（Python 3.10，热缓存时每个 bundle 1.5–11 s，主要是 tokenizer 加载和 `sa.vmfb` 的 hash）。S1 的 Engine 在 C 中实现同样的检查，或在启动脚本中调用它。
 
 ## 6. vLLM 集成
 
@@ -461,16 +501,21 @@ def sample_tokens(self, grammar_output):
 | 位置 | 改动 |
 |---|---|
 | 参数 | 新增 `--sa-bundle DIR`（本地）和 `--sa-endpoint URL`（远程），写入 `llama_model_params` |
-| 模型加载 | 设置后只读取超参数、词表和 chat template，**不加载权重** |
+| 模型加载 | 设置后以 `llama_model_params.vocab_only = true` 加载，只读取超参数、词表和 chat template，**不加载权重** |
 | 创建 memory | 返回 `llama_sa_memory`，不创建 llama.cpp 自己的 KV cache |
-| 创建 context | 跳过计算图预留和 backend 调度器，保留 logits 输出缓冲 |
+| 创建 context | `vocab_only` 分支中补上 `llama_sa_memory` 和 `output_reserve`（logits 缓冲）；仍跳过 backend、计算图预留和调度器 |
 | `llama_context::decode(const llama_batch_ext &)` | 入口处转到 `decode_sa` |
 
 tokenizer、采样器、grammar、`llama-cli` 和 `llama-server` 的主体代码不变。
 
 **入口**：基线中 `llama_decode(ctx, llama_batch)` 已标为废弃，新的入口是 `llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, llama_batch_ext *)`，`llama-server` 和启动探测都用它。旧接口经 `llama_batch_compat` 转换后，同样进入 `llama_context::decode(const llama_batch_ext &)`（`src/llama-context.cpp`），因此补丁只拦截这一处。两者的返回值含义相同（`include/llama.h`）。
 
-配套的 GGUF 可由 `convert_hf_to_gguf.py --vocab-only` 生成。需要确认它是否包含创建 context 所需的全部超参数；如果不够，改用完整转换的 GGUF，同样不加载权重。
+配套的 GGUF 由 `convert_hf_to_gguf.py --vocab-only` 生成（S0 实测，13.1）：
+
+- 文件只有 1.8–7.8 MB，含架构超参数和词表，没有张量。不以 `vocab_only` 加载时会因缺少张量而失败。
+- 以 `vocab_only` 加载后，**可以**用 `llama_init_from_model` 创建 context，但 context 构造函数（`src/llama-context.cpp`）在 `vocab_only` 时跳过了 backend、logits 输出缓冲和 memory 模块。没有 memory 时，`decode` 会转去调用 `encode` 并失败，启动探测也会判定为“不支持删除”。因此补丁必须在这个分支中创建 `llama_sa_memory` 并调用 `output_reserve`（它只用 CPU buffer，不依赖 backend）。
+- 4 个模型的 6 个探测文本，llama.cpp 的编码结果与 HF `tokenizers` 完全一致；词表大小与 logits 宽度一致；BOS 与结束 token 一致（2.3）。
+- 转换脚本需要 `sentencepiece`；它装在单独的 `build/integ-venv` 中，该 venv 通过 `.pth` 复用 IREE venv 的其他包。
 
 ### 7.2 `decode_sa`
 
@@ -637,7 +682,7 @@ vLLM 上板的问题：
 | E6 | 请求 A → B → A，两次 A 的结果相同，且 B 比 A 长 |
 | E7 | 超出 `n_ctx` 时返回错误，会话保持可用 |
 | E8 | 注入命令错误：返回 `DEVICE_ERROR`，reset 后结果与基准一致 |
-| E9 | 模型包的 hash、tokenizer 或目标配置不匹配时拒绝加载 |
+| E9 | 模型包的 hash、tokenizer 或目标配置不匹配时拒绝加载。**S0 已通过**（`compiler/tests/test_manifest.py`，见 11 节） |
 | E10 | 长时间反复创建会话和生成，内存不持续增长 |
 | E11 | 注入超时：返回 `DEVICE_LOST`，后续调用立即失败；重启固件和进程后恢复 |
 
@@ -694,6 +739,15 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 
 工期是单人估计，没有实测依据。
 
+**S0 结果**（2026-12-18，完成）：
+
+| 项目 | 结果 |
+|---|---|
+| `manifest.json` | `compiler/tests/stage_manifest.py`（`write` / `check`）。已为 4 个 v3.14 bundle 生成，HOST 与板上检查均通过 |
+| E9 | `compiler/tests/test_manifest.py`：以 SmolLM2、Gemma 两个 bundle 为基础，分别改动 tokenizer 词表、换用其他模型的 `sa.vmfb`、改 `sa_args.txt` 的上下文和分块长度、改结束 token、overlay 的 D = 8 / SPAD 减半 / GEMV 端口为 2、缺少 `.hwh`、参数文件截断、参数文件改 1 字节（仅 `--full` 发现）、缺少 manifest，全部被拒绝；原样的 bundle 通过；板上的 `hf_tokenizer.py` 与参考编码一致 |
+| 13.1 词表 GGUF | 可用，但补丁要在 `vocab_only` 的 context 中补上 memory 和 logits 缓冲（7.1）。实验程序：`integrations/llama.cpp-sa/vocab_probe.cpp`、`check_vocab.py` |
+| 13.6 共享库 | 可行。HOST 直接链接成功；aarch64 需要 glibc 兼容垫片，加上后在板上 `dlopen` 并调用成功（4.8）。尚未在板上通过共享库跑模型（需要加载 overlay，放到 S1） |
+
 **为什么这样排序**：
 
 - S2 只有一块板、一个进程，出错时最容易定位，先证明“框架 → Engine → FPGA”走得通。
@@ -709,12 +763,13 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 ### 拟议的代码位置
 
 ```text
-compiler/runtime/llm/            # sa_llm.h；本地 Engine；远程客户端与 sa-llm-server；测试
+compiler/runtime/llm/            # sa_llm.h；本地 Engine；远程客户端与 sa-llm-server；测试；glibc_compat.c（S0 已有）
 compiler/runtime/tools/sa_llm_run.c   # 改为调用 Engine
-compiler/tests/stage_manifest.py # 生成 manifest.json
+compiler/tests/stage_manifest.py # 生成和检查 manifest.json（S0 已实现）
+compiler/tests/test_manifest.py  # E9（S0 已实现）
 integrations/python/sa_llm.py    # ctypes 封装
 integrations/vllm_sa/            # vLLM 插件
-integrations/llama.cpp-sa/       # llama.cpp 补丁与 BASE_COMMIT
+integrations/llama.cpp-sa/       # llama.cpp 补丁与 BASE_COMMIT；S0 的 vocab_probe.cpp、check_vocab.py
 integrations/llama.cpp/          # llama.cpp 源码（基线克隆，不提交）
 integrations/vllm/               # vLLM 源码（基线克隆，不提交）
 ```
@@ -737,16 +792,16 @@ integrations/vllm/               # vLLM 源码（基线克隆，不提交）
 
 ## 13. 待确认
 
-1. `--vocab-only` 生成的 GGUF 是否足以创建 llama.cpp 的 context？
+1. ~~`--vocab-only` 生成的 GGUF 是否足以创建 llama.cpp 的 context？~~ 已确认：可以创建，但没有 memory 和 logits 缓冲，由补丁补上（7.1）。
 2. vLLM 在读取带 `quantization_config` 的 HuggingFace 配置时，会不会在 Worker 启动前就因量化格式报错？
 3. vLLM 自带的采样器能否脱离它的 GPU model runner 单独使用？
 4. vLLM 能否在 KV260 上安装和启动？实际占用多少内存？
 5. 截断后的短追加，用 decode 还是重叠 prefill 更快？阈值取多少？
-6. 现有 IREE 静态库能否直接以 `-fPIC` 链接成共享库？
+6. ~~现有 IREE 静态库能否直接以 `-fPIC` 链接成共享库？~~ 已确认：可以；aarch64 需要 glibc 兼容垫片（4.8）。
 
 7. prefill 的命令列表在同一长度档位内是否与起始位置无关？（仅 S6 需要）
 
-第 1、6 项在 S0 完成，第 4 项在 S4 期间提前试装，各约半天到一天。
+第 1、6 项已在 S0 完成；第 4 项在 S4 期间提前试装，约半天到一天。
 
 ## 参考
 

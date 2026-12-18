@@ -3,7 +3,7 @@
 # runs from your own terminal (processes started by a Claude Code session end
 # with it).
 #   compiler/scripts/run_tests.sh [-j JOBS] [-t THREADS] [-o LOGDIR] TEST...
-# TEST: golden | fallback | hfgen | c3 | c5 | c5cfg | smollm2 | qwen3l2 | synth | qwen3export | qwen3 | "any command line"
+# TEST: golden | manifest | fallback | hfgen | c3 | c5 | c5cfg | smollm2 | qwen3l2 | synth | qwen3export | qwen3 | "any command line"
 #   -j JOBS     tests at a time (default 1)
 #   -t THREADS  threads per test: OpenMP / BLAS, and iree-compile
 #               single-threaded when 1 (default 2)
@@ -46,6 +46,8 @@ declare -A cmd=(
   [longctx]="$SA_PY -u $T/test_long_context.py"
   [longctxq]="$SA_PY -u $T/test_long_context.py --model build/llm_cache/Qwen3-0.6B-W8A8 --max-len 1024 --out build/hfgen/qwen3_l2_t1024 --t 16,496,512,528,1024"
   [longctxq2k]="$SA_PY -u $T/test_long_context.py --model build/llm_cache/Qwen3-0.6B-W8A8 --max-len 2048 --out build/hfgen/qwen3_l2_t2048lc --t 16,1024,1040,2032,2048"
+  # E9 (integrations/llama_vllm_framework_integration.md): a bundle not matching its manifest.json is refused
+  [manifest]="$SA_PY -u $T/test_manifest.py && $SA_PY -u $T/test_manifest.py --bundle build/deploy_hfgen_gemmac_v314 --other build/deploy_hfgen_qwen3c_v314"
   [c3]="$SA_PY -u $T/test_c3.py --skip-export --out build/c4/fuse"
   [c5]="$SA_PY -u $T/test_c5.py"
   [c5cfg]="$SA_PY -u $T/test_c5.py --configs"
