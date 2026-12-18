@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 设计草案 v1.5。**S0 已完成**；**S1 已实现，模拟器上验证通过**，板上验证待做（2026-12-18，结果见 11 节）；S2 起尚未实现 |
+| 状态 | 设计草案 v1.5。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E2 近 `n_ctx`、E8、E11 待做）；S2 起尚未实现 |
 | 日期 | 2026-12-18 |
 | 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
 | 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
@@ -770,7 +770,9 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 | 构建 | `sa_llm`（静态，`sa-llm-run` 链接它）和 `libsa_llm.so`（只导出 12 个 `sa_llm_*` 函数；aarch64 最高依赖 GLIBC_2.34）。`build_sa_runtime.sh` 的目标中加入 `sa_llm_shared` |
 | `sa-llm-run` 不变 | SmolLM2：20 个 token 的 prompt + 生成 3 个，token 与 logits 与改造前逐字节一致。Gemma 的 `--prefill_all_out`：逐行 logits 和最后一行逐字节一致。`run_tests.sh hfgen` 通过 |
 | E 组（`test_llm_engine.py`，SmolLM2，模拟器，712 s） | 参考为改造前的 `sa-llm-run` 逐 token decode 的 40 个位置的 logits。E1（prompt + greedy 生成）、E2（长度 1、15、16、17、32、33）、E3（分 4 次 eval）、E5（截断到 16、15、17、5、33 后继续，长短追加都有）、E6、E7（超出 `n_ctx`、超出词表）、取消（第一块后取消，再重做）、E10（8 次循环 RSS 不变）**全部逐字节一致** |
-| 未做 | E2 接近 `n_ctx`（模拟器太慢，在板上做：`board_llm_engine.sh`，`NEAR_CTX=1`）；E8 / E11 故障注入；其他 3 个模型；板上全部项目 |
+| 板上（KV260，`board_llm_engine.sh`，4 个 v3.14 bundle） | 引擎版 `sa-llm-run` 与 bundle 自带的改造前版本：40 个 token 的 prompt + 生成 8 个，token 与 logits 逐字节一致（4/4）。E 组同上，4 个模型**全部通过**；参考为 bundle 自带 `sa-llm-run` 的逐 token decode。每个模型 24–146 s |
+| 计时口径 | 第一次上板时，引擎版报告的每步 decode 时间比原来长 3–7 ms（smollm2 37.7 → 40.8，qwen3 126.7 → 131.9，llama 215.9 → 219.9，gemma 57.3 → 64.3），差值随词表增大。原因是计时范围：原来只计 `iree_vm_invoke`，logits 的读回不计；一次 `eval` 则包含读回（gemma 每步 1 MB，读的是非缓存的设备内存）。prefill 的时间本来就包含读回，前后完全相同。`sa-llm-run` 已改为扣除 Engine 记录的读回时间（`last_transfer_s`），恢复原来的口径。对框架来说，读回是每个 token 实际要付的成本，应计入 |
+| 未做 | E2 接近 `n_ctx`（`NEAR_CTX=1`）；E8 / E11 故障注入 |
 
 实现中遇到的两点：`iree_flags_parse` 会就地修改参数字符串，合成的参数必须放在可写缓冲区中；`sa_llm_close` 不释放设备上下文（进程级单例），与模拟器的连接要到进程退出才断开。
 

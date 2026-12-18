@@ -57,6 +57,7 @@ struct sa_llm_engine {
   void* on_chunk_user;
   uint32_t last_chunks;     // the last eval's prefill chunks
   uint32_t last_decodes;    // and decode steps
+  double last_transfer_s;   // the last eval's time reading outputs back (sa-llm-run's step times exclude it)
 };
 
 struct sa_llm_session {

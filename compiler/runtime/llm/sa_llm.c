@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "iree/base/tooling/flags.h"
@@ -401,6 +402,12 @@ iree_host_size_t sa_llm_attention_len(const sa_llm_engine_t* e, uint32_t last_po
   return t;
 }
 
+static double now_s(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
 static iree_status_t make_view(sa_llm_engine_t* e, const void* data, iree_host_size_t n, iree_hal_element_type_t type,
                                iree_hal_buffer_view_t** out) {
   iree_hal_dim_t shape[2] = {n, 1};
@@ -451,10 +458,12 @@ iree_status_t sa_llm_call(sa_llm_engine_t* e, iree_vm_function_t f, const int64_
       if (!*out) status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "host memory");
     }
     *out_count = count;
+    double t0 = now_s();
     if (iree_status_is_ok(status))
       status = iree_hal_device_transfer_d2h(e->device, iree_hal_buffer_view_buffer(view), 0, *out,
                                             count * sizeof(float), IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
                                             iree_infinite_timeout());
+    e->last_transfer_s += now_s() - t0;
   }
   iree_vm_list_release(inputs);
   iree_vm_list_release(outputs);
@@ -477,6 +486,7 @@ sa_llm_status_t sa_llm_eval_ex(sa_llm_session_t* s, const int32_t* tokens, uint3
   sa_llm_status_t r = SA_LLM_OK;
   uint32_t end = s->n_past + n, M = e->steps.prefill_chunk;
   e->last_chunks = e->last_decodes = 0;
+  e->last_transfer_s = 0;
   if (e->lost) {
     r = SA_LLM_DEVICE_LOST;
   } else if (!s->valid) {
