@@ -4,3 +4,7 @@ __pycache__/
 
 # Chinese copies of the docs: local only (the English docs/*.md are authoritative)
 /docs/*.zh.md
+
+# framework source trees (baseline clones; integrations/llama_vllm_framework_integration.md)
+integrations/llama.cpp/
+integrations/vllm/

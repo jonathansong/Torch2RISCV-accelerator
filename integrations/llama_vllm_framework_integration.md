@@ -1,0 +1,773 @@
+# Torch2RISCV-accelerator 与 llama.cpp / vLLM 集成方案
+
+| 项目 | 内容 |
+|---|---|
+| 状态 | 设计草案 v1.3，待评审。**尚未实现，也未上板验证** |
+| 日期 | 2026-12-18 |
+| 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
+| 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
+| 本项目基线 | `81ba666`（2026-12-11，IREE v3.14.0） |
+| llama.cpp 基线 | `87a9305f0`（2026-12-18，master，`b13465` 之后 3 个提交）；源码在 `integrations/llama.cpp` |
+| vLLM 基线 | `9d96fcd576`（2026-12-18，main，`v0.36.0rc0` 之后 379 个提交）；源码在 `integrations/vllm` |
+| v1.3 变更 | 基线改为 `integrations/` 下已下载的源码，并按其核对全文：llama.cpp 的入口改为 `llama_process` / `llama_batch_ext`（7.1、7.2），`llama_memory_i` 的完整接口（7.3）；vLLM Worker 实际被调用的函数（6.4）；补充 IREE v3.14 上的板上实测（2.1、4.6、4.9）及板子的系统、Python、内存与 CPU（8.3）；目录改为 `integrations/` |
+| v1.2 变更 | 新增 4.9 现有 runtime 的修改清单；4.5 区分命令出错与超时两种恢复方式；相应更新 API、测试、计划与风险 |
+| v1.1 变更 | step 定义为“整个 prefill”或“一次 decode”；HOST 部署改为正式目标，新增远程 Engine；实施顺序改为先 llama.cpp（板子 → HOST），再 vLLM；新增 RV32 执行 step 的后续方案 |
+| 存放位置 | `integrations/llama_vllm_framework_integration.md`（未提交）。若移入 `docs/`，按 CLAUDE.md 须改写为英文 |
+
+标注说明：**[已有]** 表示仓库中已存在；**[拟议]** 表示本方案新增。文中的框架行为来自阅读上述基线的源码（v1.3 逐项核对过文中引用的函数、字段和命令行参数），未注明“实测”的均未运行验证。
+
+## 1. 结论
+
+1. **两个框架都在 prefill / decode 级接入**，共用一个新的 C 库 `libsa_llm`（下称 Engine）。
+2. **vLLM 用平台插件接入**，不修改 vLLM 源码。
+3. **llama.cpp 用补丁接入**，在 `llama_decode` 处转到 Engine。它没有模型级的插件机制，因此要固定基线并维护补丁。
+4. **首版不修改 RTL、firmware 和编译器**，现有 runtime 的执行路径也不变，只补少量常驻运行所需的内容（4.9）。主要工作是把 `sa-llm-run` 中的推理循环拆成可常驻、可重复调用的库，由它提供 step 接口。
+5. **一个 step 是“整个 prefill”或“一次 decode”**。prompt 的分块在 Engine 内部完成，框架看不到。
+6. **框架可以部署在板子或 HOST**。Engine 始终在板子上；HOST 上的框架通过接口相同的远程客户端访问它。
+7. **先完成 llama.cpp，再做 vLLM**：llama.cpp 上板 → llama.cpp 在 HOST → vLLM 在 HOST → vLLM 上板。
+8. **ggml 算子级后端不在主线**，作为可选的研究实验（第 9 节）。
+
+选择这一层级，是因为本项目由 IREE 离线编译整个模型。FFN / attention 融合、prefetch 和内存规划都依赖整图，按算子接入会失去跨算子优化；在整段生成的层级接入，框架又无法逐 token 采样、流式输出和及时停止。
+
+## 2. 现状与差距
+
+### 2.1 已经具备的能力
+
+| 框架需要 | 现状 | 依据 |
+|---|---|---|
+| 单步 decode | `main(token, pos[, valid])` 返回 logits | `sa_llm_run.c` |
+| 分块 prefill | `prefill_kv`（只写 KV）、`prefill`（返回最后位置的 logits），分块长度 M 固定 | `hf_generic.py` |
+| KV 跨调用保留 | KV 是模块的可变全局变量，进程不退出就一直有效 | `sa_llm_run.c` |
+| 从任意位置继续 | 位置由调用方传入，不由模块内部计数 | `PositionedCache` / `SaCache` |
+| 完整 logits | 每步返回整个词表的 fp32 logits | `sa_llm_run.c` |
+| 截断 | attention 只使用 `t <= pos` 的位置，回退后旧 KV 不会被读取 | `sa_attention` 的 `mask` |
+| prefill 与 decode 写入相同 KV | **板上实测**（2026-12-10，IREE v3.14）：smollm2 / qwen3 / llama 2032 个 token、gemma 496 个 token 的 prompt，prefill 与纯 decode 的 logits 在 17/17 行逐位一致 | `board_longctx.py`，`build/deploy_hfgen_*c_v314/results` |
+| PC 上联调 | `sim` transport 与 `sa_sim_server.py`，与硬件 bit-exact | `sa_transport_sim.c` |
+
+因此不需要新增设备侧的单步执行协议，也不需要 top-k 回传。
+
+### 2.2 需要补的部分
+
+| 差距 | 现状 | 处理 |
+|---|---|---|
+| 无法被外部调用 | 逻辑都在命令行程序里，生成一次就退出 | 拆出 Engine（第 4 节） |
+| 每轮对话全部重算 | `board_generate.py` 每条消息重启 `sa-llm-run` 并重新 prefill | Engine 常驻并保留历史 |
+| 采样写死 | 循环内 greedy argmax | Engine 只返回 logits，由框架采样 |
+| 参数分散 | `sa_args.txt`、`model.json`、`board.txt`、`build_info.txt` | 统一为 `manifest.json`（第 5 节） |
+| prompt 长度 | 固定数组，最多 4096 个 token | 改为动态分配，以编译上下文为上限 |
+| 框架适配 | 无 | vLLM 插件、llama.cpp 补丁 |
+
+### 2.3 各模型的限制
+
+| 模型 | 编译上下文 | 分块 prefill | 备注 |
+|---|---:|---|---|
+| SmolLM2-135M | 2048 | 有 | 建议作为第一个联调模型，体积最小 |
+| Qwen3-0.6B | 2048 | 有 | chat template 会删除历史中的思考内容，可用来测试截断 |
+| Llama-3.2-1B | 2048 | 有 | |
+| Gemma-3-270M | 512 | 有 | 受滑动窗口限制 |
+| Granite-3.1-1B-A400M | 以模型包为准 | **无** | prompt 只能逐 token 输入 |
+
+“编译上下文”是现有 bundle 的配置。Engine 不能在运行时超过它。
+
+## 3. 总体架构
+
+```text
+        方式 L：框架在板子                    方式 R：框架在 HOST
+
+┌──────── KV260 ARM ────────┐      ┌──────── x86 HOST ─────────┐
+│ llama.cpp 或 vLLM          │      │ llama.cpp 或 vLLM          │
+│   └ 适配层（补丁 / 插件）   │      │   └ 适配层（同一份代码）    │
+│        │ sa_llm.h          │      │        │ sa_llm.h          │
+│        │                   │      │   远程客户端 libsa_llm      │
+│        │                   │      └────────┼──────────────────┘
+│        │                   │               │ TCP
+│        │                   │      ┌────────▼──── KV260 ARM ───┐
+│        │                   │      │ sa-llm-server             │
+│        ▼                   │      │        ▼                  │
+│ Engine（libsa_llm，本地）   │      │ Engine（libsa_llm，本地）  │
+│        ▼                   │      │        ▼                  │
+│ IREE + sa HAL driver       │      │ IREE + sa HAL driver      │
+└────────┼──────────────────┘      └────────┼──────────────────┘
+         ▼ 共享 DDR                          ▼ 共享 DDR
+   rt_fw（RV32）+ FPGA                  rt_fw（RV32）+ FPGA
+```
+
+板子和 HOST 是框架的两种运行位置，二选一。无论哪种方式，**板子 ARM 都要运行 Engine**，因为只有它能直接访问 FPGA。
+
+| 层 | 负责 | 不负责 |
+|---|---|---|
+| 框架 | tokenizer、chat template、请求排队、停止条件、对外 API | 权重、KV 的物理存储 |
+| 适配层（补丁 / 插件） | 框架数据结构与 `sa_llm.h` 之间的转换，错误映射 | 分块策略、KV 正确性、板子在哪里 |
+| 远程客户端 / 服务 | 把 `sa_llm.h` 的调用转发到板子 | 会话语义 |
+| Engine | 模型包校验、会话状态、分块、截断、串行化访问 | 采样、请求调度 |
+| HAL driver / firmware | 执行 dispatch | 会话语义 |
+
+适配层只依赖 `sa_llm.h`。切换部署位置只改配置，不改代码。
+
+## 4. Engine：`libsa_llm`
+
+### 4.1 C API
+
+```c
+typedef struct sa_llm_engine  sa_llm_engine_t;
+typedef struct sa_llm_session sa_llm_session_t;
+
+typedef enum {
+    SA_LLM_OK = 0,
+    SA_LLM_INVALID_ARG,
+    SA_LLM_CONTEXT_FULL,      /* 超过编译上下文；会话不变 */
+    SA_LLM_INCOMPATIBLE,      /* 模型包、overlay 或 ABI 不匹配 */
+    SA_LLM_DEVICE_ERROR,      /* 命令出错；会话失效，reset 后可继续 */
+    SA_LLM_DEVICE_LOST,       /* 超时，固件可能卡死；须重启固件和进程 */
+    SA_LLM_DISCONNECTED,      /* 仅远程：连接中断，会话失效 */
+    SA_LLM_CANCELLED,         /* 被取消；n_past 不变，会话仍可用 */
+} sa_llm_status_t;
+
+typedef struct {
+    uint32_t struct_size;
+    const char *endpoint;     /* "local" 或 "tcp://host:port" */
+    const char *bundle_dir;   /* 仅 local；远程时由服务端指定 */
+    int  (*should_cancel)(void *user);  /* 可为 NULL；在分块之间检查 */
+    void  *user;
+} sa_llm_config_t;
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t n_vocab;         /* logits 的长度 */
+    uint32_t n_ctx;           /* 编译上下文 */
+    uint32_t prefill_chunk;   /* M；0 表示没有 prefill */
+} sa_llm_info_t;
+
+uint32_t        sa_llm_abi_version(void);
+sa_llm_status_t sa_llm_open(const sa_llm_config_t *cfg, sa_llm_engine_t **out);
+sa_llm_status_t sa_llm_get_info(const sa_llm_engine_t *e, sa_llm_info_t *info);
+void            sa_llm_close(sa_llm_engine_t *e);
+
+/* 首版每个进程一个 Engine、一个活动会话 */
+sa_llm_status_t sa_llm_session_create(sa_llm_engine_t *e, sa_llm_session_t **out);
+void            sa_llm_session_destroy(sa_llm_session_t *s);
+
+/* 一个 step：从 n_past 追加 n 个 token（整个 prefill，或 n = 1 的 decode）。
+   logits 可为 NULL；
+   非 NULL 时写入最后一个 token 的 n_vocab 个 fp32 */
+sa_llm_status_t sa_llm_eval(sa_llm_session_t *s, const int32_t *tokens,
+                            uint32_t n, float *logits);
+
+sa_llm_status_t sa_llm_truncate(sa_llm_session_t *s, uint32_t n_past);
+sa_llm_status_t sa_llm_reset(sa_llm_session_t *s);
+uint32_t        sa_llm_n_past(const sa_llm_session_t *s);
+const char     *sa_llm_last_error(const sa_llm_engine_t *e);
+```
+
+一次 `sa_llm_eval` 就是一个 step：
+
+| step | 输入 | 输出 |
+|---|---|---|
+| **prefill** | 整个 prompt；多轮对话时为新增的全部 token | 最后一个位置的 logits |
+| **decode** | 1 个 token | 该位置的 logits |
+
+框架不需要知道模块的分块长度 M。即使框架把 prompt 拆成几次传入，结果也必须相同（测试 E3）。
+
+### 4.2 会话状态
+
+| 字段 | 含义 |
+|---|---|
+| `history[0..n_past)` | 已写入 KV 的 token。重叠分块和出错后重算都要用到 |
+| `n_past` | KV 中的有效长度，也是下一个 token 的位置 |
+| `valid` | 会话是否可用。设备出错后置为 false |
+
+不变量：`history` 的长度恒等于 `n_past`；只有整次 `eval` 成功后才更新两者。
+
+### 4.3 分块算法
+
+模块的 prefill 一次必须输入恰好 M 个 token。现有 `sa-llm-run` 的做法是让最后一块与前面重叠，Engine 把它推广到从任意 `n_past` 开始：
+
+```text
+eval(new[0..n))：
+  end = n_past + n
+  若 end > n_ctx：返回 CONTEXT_FULL，不改变会话
+  seq = history + new
+
+  若没有 prefill，或 end < M，或 n 较小：
+      从 n_past 到 end-1 逐个调用 main
+  否则：
+      p = n_past
+      当 p + M < end：
+          prefill_kv(seq[p .. p+M))；p += M
+      s = end - M                      # 可能与已有位置重叠
+      prefill(seq[s .. end)) → logits  # 不需要 logits 时用 prefill_kv
+
+  history = seq；n_past = end
+```
+
+说明：
+
+- **重叠是安全的**：前提是 prefill 与 decode 对同一位置写入相同的 KV。编译器文档记录两者在模拟器上 bit-exact，测试 E4 会在 Engine 层再次确认。
+- **短追加的取舍**：追加很少的 token 时，逐个 decode 可能比重算一整块更快。首版用固定阈值，之后按实测调整，两条路径的结果必须相同。
+- **attention 长度**：`T = min(roundup(最后位置 + 1, pad), n_ctx)`。
+- **`valid` 数组**：每次调用都按当前位置重建，不沿用上一个请求的内容。
+
+### 4.4 截断
+
+```text
+truncate(n)：要求 n <= n_past；history 截到 n；n_past = n
+```
+
+不需要访问设备。attention 的 mask 会排除当前位置之后的内容，后续写入会覆盖旧 KV。这是从前端的模型定义得出的结论，必须用 E5、E6 验证，包括 V 缓存的打包布局和 Gemma。
+
+若某个模型验证不通过，Engine 改为“重置 + 重新 eval 保留的历史”，对外接口不变。
+
+### 4.5 错误、并发与进程
+
+- **设备错误**分两种，处理方式不同：
+
+  | 情况 | 设备状态 | Engine 的处理 |
+  |---|---|---|
+  | 命令执行出错 | 固件已复位加速单元，仍可接收命令 | 返回 `DEVICE_ERROR`，会话失效；`reset` 后重新 prefill |
+  | 命令超时 | 固件可能卡死。`RT_RESET` 也要由固件处理，此时不起作用 | 返回 `DEVICE_LOST`，拒绝后续所有调用；由外部复位 RV32 并重启进程 |
+
+  两种情况都不自动重试，避免掩盖硬件问题。完成记录的序号不匹配时，也按 `DEVICE_LOST` 处理。
+- **重启**：`board_launcher.py` 启动时会重新加载 overlay 并启动固件。首版由外层的服务管理（如 systemd）在进程以约定的退出码结束后，重新执行整个启动命令。Engine 自身不复位 RV32。
+- **线程安全**：Engine 用一把锁串行化所有操作。`sa_context` 本身是进程级单例，目前没有释放函数。**一个进程只打开一次 Engine**；更换模型需重启进程。
+- **进程**：只能在实际执行推理的进程中打开。vLLM 的 API 进程和 engine core 进程不同，不能在父进程中提前打开再 fork。
+- **独占设备**：一块板同一时刻只允许一个 Engine。打开时加文件锁，冲突时给出明确错误。
+
+### 4.6 整个 prefill 作为一个 step 的影响
+
+- **耗时长**：每块耗时随上下文增长。板上实测（IREE v3.14）Llama-3.2-1B：40 个 token 时每块约 0.97 s；2032 个 token 的 prompt 共 182.9 s，约 3 分钟，平均每块 1.44 s。调用期间框架线程会一直等待。
+- **超时**：不能对整个 step 使用固定超时。现有驱动对每个命令列表的超时是 10 s，由 ARM 逐块提交时仍然适用。
+- **取消**：在分块之间调用 `should_cancel`，最多多等一块。取消后 `n_past` 不变；已写入的 KV 位于有效长度之外，不影响后续结果。
+- **进度**：Engine 每完成一块记录一次日志，远程方式还会发送进度帧（8.2）。
+
+### 4.7 step 的执行后端
+
+Engine 内部把“执行一块或一步”抽象为一个接口，便于以后替换：
+
+| 后端 | 做法 | 阶段 |
+|---|---|---|
+| **`arm`** | ARM 通过 IREE 调用 `main` / `prefill_kv` / `prefill` | 首版，能力已有 |
+| **`rv32`** | ARM 发一条 `STEP` 命令，PicoRV32 按步骤表提交全部命令 | S6，可选 |
+
+`rv32` 后端以现有的 `--rvsched`（固件命令 `RT_RUN_SCHED`）为基础。它目前只覆盖 decode，需要补充：
+
+1. **三张步骤表**：`decode`、`prefill_kv`、`prefill`，初始化时录制一次。
+2. **整个 prefill 一条命令**：输入为起始位置、token 数和 token 数组地址。固件按 4.3 的规则选表并循环，在块之间更新进度、检查取消标志。
+3. **跨命令保存当前长度档位**：现在每次启动都会重新修补地址（Qwen3 约 2700 个字）。若每个 token 启动一次，估算每步多约 10 ms。
+4. **可跳过 argmax**：框架自己采样时不需要。
+5. **固定录制后的内存**：表中是物理地址，录制用到的缓冲区必须一直保留；录制后不能再随意通过 IREE 直接执行模型。
+6. **按长度计算超时**：整个 prefill 是一条命令，超时要随 token 数增加。
+
+前提是**同一长度档位内，命令列表不随具体位置变化，且不含需要 ARM 执行的操作**。decode 已验证，prefill 尚未验证，尤其是起始位置不对齐的最后一块。两种后端的 logits 必须逐字节一致。
+
+### 4.8 对 `sa-llm-run` 的改造
+
+`sa-llm-run` 改为调用 Engine，保留现有的命令行参数和输出格式，现有的板上测试和 profile 脚本继续可用。`--rvsched` 和 `--prefill_all_out` 先留在原程序中。
+
+构建上新增共享库目标，依赖的静态库需要以 `-fPIC` 编译，并只导出 `sa_llm_*` 符号，避免与框架自带的库冲突。
+
+### 4.9 现有 runtime 的修改清单
+
+step 接口放在 Engine，不放进 HAL driver。driver 只处理 dispatch 和内存，不涉及 token、位置和 KV。
+
+Engine 基于 IREE v3.14 上的 runtime（2026-12 移植：HAL module v7、proactor 信号量、`iree_hal_device_list_t`，`sa_llm_run.c` 已按此修改）。该版本每步 decode 比 3.11 慢 0.3–0.6 ms，原因尚未确认（推测是每次提交的固定开销），Engine 的计时应把它单独列出。
+
+| 层 | 首版 | S6（`rv32` 后端） |
+|---|---|---|
+| Engine | **新增** | 增加后端 |
+| IREE runtime | 不改 | 不改 |
+| sa HAL driver | 小改，见下表 | transport 增加提交 STEP 的函数；录制扩展到三张表 |
+| `rt_fw` | 不改 | 新增 STEP 命令 |
+| RTL、编译器 | 不改 | 预计不改，取决于 prefill 的录制实验（4.7） |
+
+首版需要补的内容：
+
+| 项目 | 现状 | 修改 |
+|---|---|---|
+| 构建 | aarch64 版本是静态构建的可执行文件 | 增加库目标：llama.cpp 可静态或动态链接，vLLM 需要动态库 |
+| 错误分类 | 超时返回 `DEADLINE_EXCEEDED`，序号不匹配返回 `DATA_LOSS`，命令出错返回带状态的错误 | Engine 映射为 `DEVICE_LOST` 或 `DEVICE_ERROR`；driver 只需保证状态码可以区分 |
+| 容量检查 | 加载时检查 D 和 CAPS，未见检查 SPAD / ACC 容量 | Engine 根据 `manifest.json` 检查 |
+| 关闭和重开 | 设备上下文不释放 | 首版以“一个进程只打开一次”规避；需要在线换模型时再实现释放 |
+
+从 `sa_llm_run.c` 迁移的代码：
+
+| 现有代码 | 迁移后 |
+|---|---|
+| 加载模块、查找导出函数 | `sa_llm_open` |
+| prefill 分块循环 | `sa_llm_eval`（n > 1） |
+| decode 循环中的一步 | `sa_llm_eval`（n = 1） |
+| argmax、打印、logits 写文件 | 留在命令行程序 |
+
+## 5. 模型包
+
+现有 bundle 目录保持不变，新增 `manifest.json` 汇总分散的信息：
+
+```text
+<bundle>/
+├── manifest.json        [拟议]
+├── sa.vmfb              [已有]
+├── sa_packed.irpa       [已有]
+├── tokenizer.json       [已有]
+├── sa_args.txt 等       [已有，保留给现有脚本]
+└── vocab.gguf           [拟议] 仅 llama.cpp 使用
+```
+
+```json
+{
+  "format_version": 1,
+  "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
+  "model_revision": "...",
+  "abi": "hfv",
+  "n_vocab": 49152,
+  "n_ctx": 2048,
+  "prefill_chunk": 16,
+  "attention_pad": 16,
+  "window_mb": 168,
+  "target": {"d": 16, "gemv_ports": 4, "spad_kb": 256, "acc_kb": 256},
+  "bos_token_id": 1,
+  "eos_token_ids": [2],
+  "sha256": {"sa.vmfb": "...", "sa_packed.irpa": "...", "tokenizer.json": "..."},
+  "tokenizer_probes": [{"text": "Hello, 世界 123", "ids": [0]}]
+}
+```
+
+以上数值只是格式示例，由 `stage` 脚本根据实际构建生成。
+
+加载时的检查：
+
+| 检查 | 原因 |
+|---|---|
+| `target` 与编译配置、overlay 的 D 和 CAPS 一致 | 现有加载器检查 D 和 CAPS，**未见对 SPAD / ACC 容量的检查** |
+| logits 长度等于 `n_vocab` | 防止写越界或 token 错位 |
+| `tokenizer_probes` 编码结果一致 | GGUF 与 `tokenizer.json` 格式不同，**不能直接比较文件 hash**，要比较编码结果 |
+| 文件 hash | 防止混用不同构建的文件。大文件可只在打包和安装时检查 |
+
+## 6. vLLM 集成
+
+### 6.1 组成
+
+独立 Python 包 `vllm-sa` [拟议]，通过 `vllm.platform_plugins` entry point 注册：
+
+```text
+integrations/vllm_sa/
+├── pyproject.toml
+└── vllm_sa/
+    ├── __init__.py      # register()：设置了 SA_BUNDLE 或 SA_ENDPOINT 时才启用
+    ├── platform.py      # SaPlatform
+    ├── worker.py        # SaWorker
+    ├── sampling.py      # 采样
+    └── engine.py        # libsa_llm 的 ctypes 封装
+```
+
+`--model` 指向 HuggingFace 目录，只用于 tokenizer、chat template 和配置。实际权重来自板子上的模型包。部署位置由环境变量 `SA_ENDPOINT` 指定，默认 `local`。
+
+### 6.2 平台配置
+
+`SaPlatform` 继承 `CpuPlatform`，在 `check_and_update_config` 中强制：
+
+| 配置 | 值 | 原因 |
+|---|---|---|
+| `worker_cls` | `vllm_sa.worker.SaWorker` | 接入点 |
+| `max_num_seqs` | 1 | 只有一份 KV |
+| `max_model_len` | ≤ `n_ctx` | 编译时固定 |
+| prefix caching | 关闭 | vLLM 不掌握实际 KV |
+| `max_num_batched_tokens` | ≥ `max_model_len` | 让整个 prompt 在一个 step 内下发 |
+| 异步调度、投机解码、LoRA | 关闭 | 首版不支持 |
+| TP / PP / DP | 1 | 单设备 |
+
+不支持的请求在 `validate_request` 中直接拒绝，例如 prompt logprobs、embedding 和多模态输入。`n > 1` 会被拆成多个请求依次执行。
+
+### 6.3 KV 记账
+
+Worker 上报一个**虚拟 attention 层**，block 数量恰好容纳一条 `max_model_len` 的序列，再加 vLLM 内部占用的一个空 block。vLLM 据此做准入和长度管理，真正的 KV 始终在 IREE 模块中，Worker 忽略它下发的 block 编号。
+
+另一种方式是上报“没有 KV 层”。从源码看（`EngineCore` 调用 `resolve_unchunked_prefill(no_kv_cache=True)`），vLLM 会因此关闭分块 prefill 和 prefix caching，并要求一步装下整个 prompt。这条路径是为无 KV 的模型准备的，只作为备选。
+
+### 6.4 Worker 需要实现的函数
+
+`SaWorker` 继承 `WorkerBase`（`vllm/v1/worker/worker_base.py`）。下表按 executor 实际调用的函数列出（`vllm/v1/executor/abstract.py`、`vllm/v1/engine/core.py`）；其中 `determine_available_memory`、`initialize_from_config`、`get_supported_tasks` 不在 `WorkerBase` 中（由 GPU 的 `Worker` 提供，`CPUWorker` 继承它），`SaWorker` 必须自己实现。
+
+| 函数 | 行为 |
+|---|---|
+| `init_device` | 设置 CPU 设备信息；获取设备锁 |
+| `load_model` | `sa_llm_open`（本地或远程），核对 `n_vocab`、`n_ctx` 和 tokenizer。不构建 PyTorch 模型 |
+| `get_supported_tasks` | 只返回 `generate` |
+| `get_kv_cache_layer_configs` | 返回虚拟 attention 层 |
+| `get_supported_kv_cache_layouts` | 返回固定布局；基类实现会查询真实的 attention 后端，必须覆盖 |
+| `determine_available_memory` | 返回恰好容纳一条序列的虚拟大小 |
+| `initialize_from_config` | 只记录配置，不分配 KV |
+| `compile_or_warm_up_model` | 执行一次短 eval 后 reset |
+| `execute_model` / `sample_tokens` | 见 6.5 |
+| `shutdown` | 关闭 Engine，释放设备 |
+
+`WorkerBase` 中有默认实现、首版沿用的：`check_health`、`notify_kv_cache_ready`、`synchronize_device`、`extensible_kv_cache_unsupported_reason`（不支持扩展 KV）。`probe_forward` 默认返回“未实现”，`/health_generate` 会因此报告失败；需要该接口时用一次短 eval 实现。`update_max_model_len` 只在 vLLM 自动调整 `max_model_len` 时调用，平台配置固定了它，正常不会触发。
+
+### 6.5 每步执行
+
+```python
+def execute_model(self, so):
+    if so.finished_req_ids and self.req_id in so.finished_req_ids:
+        self.release()
+
+    if so.total_num_scheduled_tokens == 0:
+        return EMPTY_OUTPUT
+
+    for r in so.scheduled_new_reqs:              # 最多一个
+        self.session.reset()
+        self.req_id, self.params = r.req_id, r.sampling_params
+        self.tokens = list(r.prefill_token_ids)  # 恢复的请求包含已生成的 token
+
+    n = so.num_scheduled_tokens[self.req_id]
+    start = self.session.n_past
+    chunk = self.tokens[start:start + n]
+    is_last = start + n == len(self.tokens)
+
+    self.pending = self.session.eval(chunk, want_logits=is_last)
+    return None                                  # 随后调用 sample_tokens
+
+def sample_tokens(self, grammar_output):
+    if self.pending is None:                     # prefill 尚未结束
+        return output(self.req_id, [])
+    token = sample(self.pending, self.params, self.tokens, grammar_output)
+    self.tokens.append(token)
+    return output(self.req_id, [token])
+```
+
+这是流程示意，不是可直接运行的代码。要点：
+
+- **Worker 自己保存 token**。非流水线并行时，vLLM 不会把上一步采样出的 token 再发下来（`CachedRequestData.new_token_ids` 只在 PP 时填写，见 `vllm/v1/core/sched/output.py` 的注释）。
+- **正常情况下整个 prompt 在一个 step 内到达**，对应一次 `eval`。代码仍保留对分段下发的处理，只有最后一段需要 logits 和采样。
+- 每步检查 vLLM 的 `num_computed_tokens` 与 Engine 的 `n_past` 一致，不一致立即报错。
+- 请求被取消或抢占时，会话直接释放。恢复时 vLLM 会重新下发全部 token。
+
+### 6.6 采样
+
+采样在 Worker 中完成，输入是完整 logits：
+
+1. **第一步**：greedy、temperature、top-k、top-p、seed、logprobs。
+2. **第二步**：重复 / 频率 / 存在惩罚、`logit_bias`、结构化输出的语法掩码。
+
+因为有完整 logits，结构化输出不会遇到“合法 token 不在 top-k 中”的问题。实现前先评估能否直接复用 vLLM 自带的采样器，以减少语义差异。
+
+### 6.7 版本
+
+上述接口是 vLLM 的内部接口，不保证稳定。插件声明精确的 vLLM 版本，升级时重跑 V 组测试。基线要求 Python ≥ 3.11、< 3.15。
+
+## 7. llama.cpp 集成
+
+### 7.1 原理
+
+补丁通过 CMake 选项 `LLAMA_SA_ENGINE=ON` 启用，默认关闭时行为不变。
+
+| 位置 | 改动 |
+|---|---|
+| 参数 | 新增 `--sa-bundle DIR`（本地）和 `--sa-endpoint URL`（远程），写入 `llama_model_params` |
+| 模型加载 | 设置后只读取超参数、词表和 chat template，**不加载权重** |
+| 创建 memory | 返回 `llama_sa_memory`，不创建 llama.cpp 自己的 KV cache |
+| 创建 context | 跳过计算图预留和 backend 调度器，保留 logits 输出缓冲 |
+| `llama_context::decode(const llama_batch_ext &)` | 入口处转到 `decode_sa` |
+
+tokenizer、采样器、grammar、`llama-cli` 和 `llama-server` 的主体代码不变。
+
+**入口**：基线中 `llama_decode(ctx, llama_batch)` 已标为废弃，新的入口是 `llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, llama_batch_ext *)`，`llama-server` 和启动探测都用它。旧接口经 `llama_batch_compat` 转换后，同样进入 `llama_context::decode(const llama_batch_ext &)`（`src/llama-context.cpp`），因此补丁只拦截这一处。两者的返回值含义相同（`include/llama.h`）。
+
+配套的 GGUF 可由 `convert_hf_to_gguf.py --vocab-only` 生成。需要确认它是否包含创建 context 所需的全部超参数；如果不够，改用完整转换的 GGUF，同样不加载权重。
+
+### 7.2 `decode_sa`
+
+1. 检查 batch（`llama_batch_ext`）：只接受 token 输入，`seq_id` 为 0，位置从 `n_past` 连续递增。
+2. 按“需要输出的位置”切分 batch，每段调用一次 `sa_llm_eval`。
+3. 把 logits 写入 llama.cpp 的输出缓冲，并更新输出行的映射。
+4. 按下表转换错误：
+
+| Engine | `llama_decode` 返回值 |
+|---|---|
+| `OK` | 0 |
+| `CONTEXT_FULL` | 1 |
+| `INVALID_ARG` | -1 |
+| `CANCELLED` | 2（llama.cpp 定义的 aborted）；`n_past` 不变 |
+| `DEVICE_ERROR` | 小于 -1，并清空会话 |
+| `DEVICE_LOST`、`DISCONNECTED` | 小于 -1；后续调用持续失败，直到服务重启或重连 |
+
+llama.cpp 通过 `llama_set_abort_callback` 设置的回调，接到 Engine 的 `should_cancel`。
+
+要求输出每个位置的 logits 时，每段只剩一个 token，速度会退化为逐 token 执行。以后可以接入已有的 `prefill_all`。
+
+### 7.3 `llama_sa_memory`
+
+`llama_memory_i`（`src/llama-memory.h`）的纯虚函数除下表外，还有 `init_batch`、`init_full`、`init_update` 和 `memory_breakdown`。前三个返回的 memory context 只需报告成功、不做任何计算（真正的执行在 `decode_sa` 中）；`memory_breakdown` 返回空表，KV 不占用 llama.cpp 的 buffer。
+
+| llama.cpp 操作 | 处理 |
+|---|---|
+| `seq_rm(0, p0, -1)` | `truncate(p0)`，返回 true |
+| `seq_rm(0, -1, -1)`、`clear` | `reset` |
+| `seq_rm` 删除中间一段 | 返回 false，不支持 |
+| `seq_pos_min` / `seq_pos_max` | 空会话都返回 -1；否则返回 0 和 `n_past - 1` |
+| `seq_cp` / `seq_keep` | 单序列下只接受无实际影响的调用 |
+| `seq_add` / `seq_div` | 不支持；`get_can_shift()` 返回 false |
+| `state_write` / `state_read` | 保存 token 历史，恢复时重新 eval |
+
+两处需要特别注意：
+
+- **截断不能失败**。`common_context_seq_rm`（`common/common.cpp` 中的静态函数）在 `seq_rm` 返回 false 时调用 `GGML_ABORT` 终止进程。删除尾部必须始终成功；如果原生截断不可用，就重算保留的历史。
+- **启动探测会执行推理**。`llama-server` 加载时调用 `common_context_can_seq_rm`（`tools/server/server-context.cpp`）：清空后用 `llama_process` eval 两个 token（id 均为 0），再 `seq_rm(0, 1, -1)` 删除第二个，用来判断是否支持部分删除，随后清空。Engine 必须正确支持这组操作，它也是很好的冒烟测试。`llama_n_rs_seq` 须返回 0，否则探测被跳过并按循环状态模型处理。
+
+### 7.4 运行参数
+
+```bash
+# 方式 L：在板子上
+llama-server -m vocab.gguf --sa-bundle <bundle> \
+    -np 1 -c 2048 -b 2048 --no-context-shift --fit off --jinja
+
+# 方式 R：在 HOST 上
+llama-server -m vocab.gguf --sa-endpoint tcp://127.0.0.1:7070 \
+    -np 1 -c 2048 -b 2048 --no-context-shift --fit off --jinja
+```
+
+- `-c` 不得超过编译上下文，否则创建 context 失败。超出上下文时返回错误，不做自动平移。
+- `-b` 不小于 `-c`，使整个 prompt 尽量在一次 `llama_decode` 中下发。
+
+### 7.5 功能范围
+
+| 功能 | 首版 |
+|---|---|
+| 交互对话、OpenAI 接口、流式输出、停止串 | 支持 |
+| 全部基于 logits 的采样器、grammar、JSON schema、logprobs | 支持 |
+| 多轮对话复用 KV、重新生成、编辑历史 | 支持，依赖截断 |
+| 多 slot 并发 | 不支持，请求排队 |
+| 投机解码 | 不支持；缺少高效的多位置输出 |
+| context shift、`--cache-reuse` | 不支持 |
+| embedding、LoRA、多模态 | 不支持 |
+| 任意 GGUF 模型 | **不支持**，只能运行预编译的模型包 |
+
+## 8. 部署
+
+| 方式 | 框架 | Engine | 设备 | 用途 |
+|---|---|---|---|---|
+| **S** | PC | PC | 功能模拟器 | 上板前的功能检查，不是部署目标 |
+| **L** | 板子 ARM | 板子 ARM | FPGA | 板子独立提供服务 |
+| **R** | x86 HOST | 板子 ARM | FPGA | HOST 运行框架，板子作为加速设备 |
+
+### 8.1 方式 L：框架在板子上
+
+`board_launcher.py` [已有] 负责加载 overlay、分配设备内存、启动 firmware，并通过环境变量把参数传给任意子程序。首版直接用它包住框架进程：
+
+```bash
+python3 board_launcher.py --bit picorv32.bit --fw rt_fw.bin --mb <window_mb> \
+    -- llama-server -m vocab.gguf --sa-bundle <bundle> -np 1 -c 2048 -b 2048
+```
+
+启动流程需要 root。对外提供服务前，应把需要特权的启动步骤与网络服务分开。
+
+### 8.2 方式 R：框架在 HOST 上
+
+板子运行 `sa-llm-server` [拟议]，它只是 Engine 的网络外壳：
+
+```bash
+# 板子
+python3 board_launcher.py ... -- sa-llm-server --bundle <bundle> --listen 127.0.0.1:7070
+# HOST：通过 SSH 隧道访问
+ssh -L 7070:127.0.0.1:7070 <板子>
+```
+
+HOST 上的远程客户端提供与本地 Engine 相同的 `sa_llm.h`。x86 版本可以只编译远程部分，**不依赖 IREE**。HOST 只需要 tokenizer 或 `vocab.gguf`，权重与 KV 都留在板上。
+
+**协议**：TCP，小端，长度前缀的二进制帧。
+
+| 请求 | 内容 | 应答 |
+|---|---|---|
+| `HELLO` | 协议版本 | 协议版本、模型信息、tokenizer 探针 |
+| `EVAL` | 期望的 `n_past`、token 数组、是否需要 logits | 零个或多个 `PROGRESS`，然后是状态、新的 `n_past`、logits |
+| `TRUNCATE` | 目标 `n_past` | 状态、新的 `n_past` |
+| `RESET` | — | 状态 |
+
+**规则**：
+
+- **每个 step 一次往返**。整个 prefill 只发送一次 token 数组，返回一次 logits。
+- **核对 `n_past`**：请求携带客户端认为的位置，与服务端不同则拒绝执行，防止两端状态不一致。
+- **长 prefill**：服务端每完成一块发送 `PROGRESS`。客户端按“多久没有收到任何帧”判断超时，而不是按总时间。
+- **取消**：客户端在等待期间可发送 `CANCEL`，服务端在分块之间检查。
+- **断线**：服务端丢弃会话；客户端返回 `SA_LLM_DISCONNECTED`。**不自动重发 `EVAL`**，因为无法判断它是否已执行。重连后从空会话重新 prefill。
+- **单客户端**：已有连接时拒绝新连接。
+- **安全**：协议没有认证和加密，默认只监听本机地址，通过 SSH 隧道访问，不直接暴露到网络。
+
+每步返回完整 logits。词表约 15 万时为 600 KB 左右，千兆网理论上约 5 ms，对功能验证可以接受。
+
+### 8.3 各框架的部署风险
+
+| | 板子（方式 L） | HOST（方式 R） |
+|---|---|---|
+| **llama.cpp** | 风险低：C/C++，依赖少，不加载权重 | 风险低：只增加远程客户端 |
+| **vLLM** | **风险高**，见下 | 风险低：标准 x86 环境 |
+
+vLLM 上板的问题：
+
+| 项目 | 情况 |
+|---|---|
+| 内存 | 板上共 4 GB，设备内存池已占 1280–1536 MiB。**实测**（2026-12-18，空闲，未运行模型）：`free -m` 总计 3910 MB、可用（available）1801 MB，要容纳框架、Python 和 PyTorch |
+| Python | **实测**：Ubuntu 22.04.5 LTS，系统 Python 与 PYNQ venv（`/usr/local/share/pynq-venv`）均为 3.10.12；基线 vLLM 要求 ≥ 3.11、< 3.15，需另装 Python |
+| CPU | **实测**：4 核 Cortex-A53（CPU part `0xd03`）。能否运行 vLLM 的 aarch64 预编译包**尚未确认** |
+
+因此 vLLM **先部署在 HOST，再尝试上板**。若上板不可行，记录原因后以方式 R 作为 vLLM 的正式部署方式，不影响其他阶段。
+
+## 9. 可选实验：ggml 算子级后端
+
+目的不是产品功能，而是回答研究问题：**编译器能看到的范围，对性能和最优硬件有多大影响？**
+
+| 级别 | 设备执行的范围 | 保留的优化 |
+|---|---|---|
+| G1 | 单个 `MUL_MAT` | tiling、GEMV、双缓冲等算子内优化 |
+| G2 | 识别出的 FFN 子图 | 加上 FFN 融合 |
+| G3 | 本方案主线（整模型） | 全部优化 |
+
+对比时必须使用相同的权重量化，并分开统计 ARM 计算、提交开销和设备时间。G1 需要把 GGUF 的分块量化权重转成每通道一个缩放系数，还需要新的 matmul 内核接口。只有主线完成，且论文确实需要这组数据时才启动。
+
+## 10. 测试
+
+### 10.1 Engine（E）
+
+基准是改造前的 `sa-llm-run` 在同一模型包上的 logits。除特别说明外，要求**逐字节一致**。
+
+| 编号 | 内容 |
+|---|---|
+| E1 | 单次 prompt + greedy 生成，与基准一致 |
+| E2 | prompt 长度为 1、M−1、M、M+1、2M、2M+1，以及接近 `n_ctx` |
+| E3 | 把同一 prompt 拆成多次 `eval`，结果与一次输入相同 |
+| E4 | 分块 prefill 与逐 token decode 的结果相同 |
+| E5 | 截断到 n 后继续，与重新 prefill 前 n 个 token 后继续的结果相同；n 覆盖分块边界和 `attention_pad` 边界 |
+| E6 | 请求 A → B → A，两次 A 的结果相同，且 B 比 A 长 |
+| E7 | 超出 `n_ctx` 时返回错误，会话保持可用 |
+| E8 | 注入命令错误：返回 `DEVICE_ERROR`，reset 后结果与基准一致 |
+| E9 | 模型包的 hash、tokenizer 或目标配置不匹配时拒绝加载 |
+| E10 | 长时间反复创建会话和生成，内存不持续增长 |
+| E11 | 注入超时：返回 `DEVICE_LOST`，后续调用立即失败；重启固件和进程后恢复 |
+
+E5 和 E6 是本方案最关键的测试，用来证明旧 KV 不会影响新结果。它们要在每个支持的模型上运行。
+
+### 10.2 框架（V / L）
+
+| 编号 | vLLM | llama.cpp |
+|---|---|---|
+| 1 | greedy 与 Engine 一致 | greedy 与 Engine 一致 |
+| 2 | 分多步下发的长 prompt | `n_batch` 小于 prompt 长度 |
+| 3 | 两个并发请求排队执行，结果互不影响 | 两个并发请求排队执行 |
+| 4 | 生成中途取消，下一个请求正常 | 多轮对话复用 KV，与全部重算一致 |
+| 5 | 流式输出、停止串、EOS、`max_tokens` | 重新生成、编辑历史消息 |
+| 6 | 固定 seed 的采样可重复 | grammar / JSON schema |
+| 7 | logprobs 与直接由 logits 计算的结果一致 | 上下文满时返回错误，服务不退出 |
+| 8 | 不支持的参数被明确拒绝 | 启动探测与 `--no-warmup` 开关两种情况 |
+
+其中 V2 将 `max_num_batched_tokens` 调小，L2 将 `n_batch` 调小，专门检查 prompt 被拆开时结果不变。
+
+### 10.3 远程（R）
+
+| 编号 | 内容 |
+|---|---|
+| R1 | E1–E7 通过远程客户端运行，结果与本地逐字节一致 |
+| R2 | 长 prefill 期间持续收到 `PROGRESS`，不误判超时 |
+| R3 | prefill 中途取消，之后的请求结果正确 |
+| R4 | 在 prefill 和 decode 中途断线，两端都能恢复，且不会重复执行 |
+| R5 | 协议版本或 `n_past` 不一致时拒绝执行 |
+| R6 | 第二个客户端被明确拒绝，不影响第一个 |
+| R7 | 板端 `DEVICE_LOST` 后服务退出并被重新拉起，HOST 端重连后恢复 |
+
+### 10.4 顺序
+
+每个阶段先用小模型在模拟器上检查，再上板。板上结果应与模拟器逐字节一致，方式 R 的结果应与方式 L 逐字节一致。框架测试不以性能为门槛，但记录每 token 的设备时间、网络时间和框架开销。
+
+## 11. 实施计划
+
+```text
+S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
+                                                  ↓
+                S6 RV32 step（可选） ← S5 vLLM 上板 ← S4 vLLM 在 HOST
+```
+
+| 阶段 | 内容 | 完成标准 | 粗估 |
+|---|---|---|---|
+| **S0** | `manifest.json` 与校验；第 13 节的小实验 | E9 通过；确认词表 GGUF 和共享库方案 | 3–5 天 |
+| **S1** | Engine（`arm` 后端）与 4.9 的首版修改；`sa-llm-run` 改用它 | E 组在模拟器和板上通过；现有测试无回归 | 1–2 周 |
+| **S2** | llama.cpp 补丁，**部署在板子** | L 组在板上通过；浏览器可以多轮对话 | 2–3 周 |
+| **S3** | `sa-llm-server` 与远程客户端；**llama.cpp 部署在 HOST** | R 组通过；L 组结果与 S2 一致 | 1–2 周 |
+| **S4** | vLLM 插件，**部署在 HOST** | V 组通过 | 1–2 周 |
+| **S5** | **vLLM 部署在板子** | V 组在板上通过，或给出不可行的证据 | 约 1 周，取决于环境 |
+| **S6**（可选） | `rv32` 后端 | 与 `arm` 后端的 logits 逐字节一致 | 单独立项 |
+
+工期是单人估计，没有实测依据。
+
+**为什么这样排序**：
+
+- S2 只有一块板、一个进程，出错时最容易定位，先证明“框架 → Engine → FPGA”走得通。
+- S3 只增加网络这一个变量，有 S2 的结果可以逐字节对照。
+- S4 复用 S3 已验证的远程通道，只增加 vLLM 插件这一个变量。
+- S5 的风险主要来自板上环境，放在最后，不阻塞其他工作。
+
+**停止条件**：
+
+- S1 中 E5 或 E6 不通过：先查清 KV 或编译器的问题，不进入 S2。
+- S3 与 S2 的结果不一致：先修复远程层，不进入 S4。
+
+### 拟议的代码位置
+
+```text
+compiler/runtime/llm/            # sa_llm.h；本地 Engine；远程客户端与 sa-llm-server；测试
+compiler/runtime/tools/sa_llm_run.c   # 改为调用 Engine
+compiler/tests/stage_manifest.py # 生成 manifest.json
+integrations/python/sa_llm.py    # ctypes 封装
+integrations/vllm_sa/            # vLLM 插件
+integrations/llama.cpp-sa/       # llama.cpp 补丁与 BASE_COMMIT
+integrations/llama.cpp/          # llama.cpp 源码（基线克隆，不提交）
+integrations/vllm/               # vLLM 源码（基线克隆，不提交）
+```
+
+## 12. 风险
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| 旧 KV 在截断或新请求中被读取 | 结果错误且不报错 | E5、E6 逐模型验证；不通过则重算 |
+| 框架内部接口变化 | 插件或补丁失效 | 固定基线；适配层保持很薄，逻辑放在 Engine |
+| vLLM 无法在 A53 或 4 GB 内存下运行 | S5 无法完成 | 以方式 R 作为 vLLM 的正式部署方式 |
+| 固件卡死 | 服务不可用 | 识别为 `DEVICE_LOST` 并退出，由外部重启固件和进程 |
+| 整个 prefill 耗时长 | 误判超时，或无法及时取消 | 按进度判断超时；在分块之间检查取消 |
+| 远程两端状态不一致 | 结果错误 | 每次请求核对 `n_past`；断线即丢弃会话 |
+| IREE 与框架的符号或线程冲突 | 崩溃或死锁 | 只导出 `sa_llm_*`；在独立进程中做加载测试 |
+| tokenizer 不一致 | 输出错误但程序正常 | 加载时比较探针字符串的编码结果 |
+| GGUF 词表大小与 logits 长度不同 | 越界或 token 错位 | 不相等时拒绝加载 |
+| 单序列导致请求排队 | 后续请求等待时间长 | 限制 `max_tokens`；文档写明不支持并发 |
+| Granite 没有分块 prefill | 长 prompt 很慢 | 首版接受，等待 MoE prefill |
+
+## 13. 待确认
+
+1. `--vocab-only` 生成的 GGUF 是否足以创建 llama.cpp 的 context？
+2. vLLM 在读取带 `quantization_config` 的 HuggingFace 配置时，会不会在 Worker 启动前就因量化格式报错？
+3. vLLM 自带的采样器能否脱离它的 GPU model runner 单独使用？
+4. vLLM 能否在 KV260 上安装和启动？实际占用多少内存？
+5. 截断后的短追加，用 decode 还是重叠 prefill 更快？阈值取多少？
+6. 现有 IREE 静态库能否直接以 `-fPIC` 链接成共享库？
+
+7. prefill 的命令列表在同一长度档位内是否与起始位置无关？（仅 S6 需要）
+
+第 1、6 项在 S0 完成，第 4 项在 S4 期间提前试装，各约半天到一天。
+
+## 参考
+
+**本项目**
+
+- [`sa_llm_run.c`](../compiler/runtime/tools/sa_llm_run.c)：现有的 prefill / decode 循环
+- [`hf_generic.py`](../compiler/frontend/hf_generic.py)：KV cache、attention mask 与导出函数
+- [`sa_context.h`](../compiler/runtime/sa/sa_context.h)：设备上下文
+- [`sa_sim_server.py`](../compiler/sim/sa_sim_server.py)：功能模拟器服务
+- [`board_launcher.py`](../compiler/runtime/test/board_launcher.py)：板上启动
+- [`results_v2.3.md`](../docs/results_v2.3.md)、[`results_v2.4.md`](../docs/results_v2.4.md)、[`iree_compiler_plan.md`](../docs/iree_compiler_plan.md) §8.24（IREE v3.14 上板实测）
+
+**框架**
+
+本地源码（基线）：
+
+- vLLM 插件文档：[`vllm/docs/design/plugin_system.md`](vllm/docs/design/plugin_system.md)
+- vLLM `WorkerBase`：[`vllm/vllm/v1/worker/worker_base.py`](vllm/vllm/v1/worker/worker_base.py)；executor 的调用：[`vllm/vllm/v1/executor/abstract.py`](vllm/vllm/v1/executor/abstract.py)
+- vLLM 调度输出：[`vllm/vllm/v1/core/sched/output.py`](vllm/vllm/v1/core/sched/output.py)
+- llama.cpp `llama_memory_i`：[`llama.cpp/src/llama-memory.h`](llama.cpp/src/llama-memory.h)
+- llama.cpp `llama_context`：[`llama.cpp/src/llama-context.cpp`](llama.cpp/src/llama-context.cpp)；`llama_process`：[`llama.cpp/include/llama.h`](llama.cpp/include/llama.h)
+- llama.cpp 启动探测：[`llama.cpp/common/common.cpp`](llama.cpp/common/common.cpp) 的 `common_context_can_seq_rm`
+
+GitHub 上对应的提交：[vLLM `9d96fcd576`](https://github.com/vllm-project/vllm/tree/9d96fcd5760a4a0074caddcc058838662ade2de9)、[llama.cpp `87a9305f0`](https://github.com/ggml-org/llama.cpp/tree/87a9305f08205364d0b1c3fcee77ef72f6477501)
