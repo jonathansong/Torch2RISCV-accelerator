@@ -39,6 +39,6 @@ case "$which" in
     ;;
   *) echo "usage: $0 host|aarch64" >&2; exit 2 ;;
 esac
-cmake --build "$B" -j "$SA_JOBS" --target sa_hal_test sa-llm-run iree-run-module 2>&1 | sed '/dlopen/d' | tail -n 30
+cmake --build "$B" -j "$SA_JOBS" --target sa_hal_test sa-llm-run sa_llm_shared iree-run-module 2>&1 | sed '/dlopen/d' | tail -n 30
 [ -x "$B/tools/iree-run-module" ] || { echo "iree-run-module was not produced" >&2; exit 1; }
 echo "built: $B/tools/iree-run-module"

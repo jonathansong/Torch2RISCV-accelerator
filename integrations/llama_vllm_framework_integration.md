@@ -2,13 +2,14 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 设计草案 v1.4。**S0 已完成**（2026-12-18，结果见 11 节）；S1 起尚未实现 |
+| 状态 | 设计草案 v1.5。**S0 已完成**；**S1 已实现，模拟器上验证通过**，板上验证待做（2026-12-18，结果见 11 节）；S2 起尚未实现 |
 | 日期 | 2026-12-18 |
 | 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
 | 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
 | 本项目基线 | `81ba666`（2026-12-11，IREE v3.14.0） |
 | llama.cpp 基线 | `87a9305f0`（2026-12-18，master，`b13465` 之后 3 个提交）；源码在 `integrations/llama.cpp` |
 | vLLM 基线 | `9d96fcd576`（2026-12-18，main，`v0.36.0rc0` 之后 379 个提交）；源码在 `integrations/vllm` |
+| v1.5 变更 | S1：Engine（`compiler/runtime/llm/`）与 `sa-llm-run` 的改造（4.1、4.8）；模拟器上的 E 组结果（11 节） |
 | v1.4 变更 | S0 完成：`manifest.json` 的实际格式与检查（5 节，E9 通过）；词表 GGUF 实验（13.1）和共享库实验（13.6）的结果，以及由此对 llama.cpp 补丁（7.1）和构建（4.8、4.9）的修改 |
 | v1.3 变更 | 基线改为 `integrations/` 下已下载的源码，并按其核对全文：llama.cpp 的入口改为 `llama_process` / `llama_batch_ext`（7.1、7.2），`llama_memory_i` 的完整接口（7.3）；vLLM Worker 实际被调用的函数（6.4）；补充 IREE v3.14 上的板上实测（2.1、4.6、4.9）及板子的系统、Python、内存与 CPU（8.3）；目录改为 `integrations/` |
 | v1.2 变更 | 新增 4.9 现有 runtime 的修改清单；4.5 区分命令出错与超时两种恢复方式；相应更新 API、测试、计划与风险 |
@@ -135,6 +136,7 @@ typedef enum {
     SA_LLM_DEVICE_LOST,       /* 超时，固件可能卡死；须重启固件和进程 */
     SA_LLM_DISCONNECTED,      /* 仅远程：连接中断，会话失效 */
     SA_LLM_CANCELLED,         /* 被取消；n_past 不变，会话仍可用 */
+    SA_LLM_BUSY,              /* 设备已被另一个 Engine 占用 */
 } sa_llm_status_t;
 
 typedef struct {
@@ -150,6 +152,7 @@ typedef struct {
     uint32_t n_vocab;         /* logits 的长度 */
     uint32_t n_ctx;           /* 编译上下文 */
     uint32_t prefill_chunk;   /* M；0 表示没有 prefill */
+    uint32_t attention_pad;   /* attention 长度按它向上取整；0 表示 n_ctx */
 } sa_llm_info_t;
 
 uint32_t        sa_llm_abi_version(void);
@@ -171,7 +174,10 @@ sa_llm_status_t sa_llm_truncate(sa_llm_session_t *s, uint32_t n_past);
 sa_llm_status_t sa_llm_reset(sa_llm_session_t *s);
 uint32_t        sa_llm_n_past(const sa_llm_session_t *s);
 const char     *sa_llm_last_error(const sa_llm_engine_t *e);
+const char     *sa_llm_status_name(sa_llm_status_t status);
 ```
+
+S1 的实现在 `compiler/runtime/llm/`：`sa_llm.h`（即上面的接口）、`sa_llm.c`（`arm` 后端）、`sa_llm_internal.h`（只给 `sa-llm-run` 用）。与上面的草案相比，实现增加了 `SA_LLM_BUSY`、`attention_pad` 和 `sa_llm_status_name`。
 
 一次 `sa_llm_eval` 就是一个 step：
 
@@ -276,6 +282,15 @@ Engine 内部把“执行一块或一步”抽象为一个接口，便于以后�
 ### 4.8 对 `sa-llm-run` 的改造
 
 `sa-llm-run` 改为调用 Engine，保留现有的命令行参数和输出格式，现有的板上测试和 profile 脚本继续可用。`--rvsched` 和 `--prefill_all_out` 先留在原程序中。
+
+S1 的做法：
+
+- `sa-llm-run` 用内部入口 `sa_llm_open_from_flags` 打开 Engine：模块、参数和设备仍由 IREE 的命令行参数给出，分块等参数由它自己的 `--abi`、`--valid_len`、`--pad`、`--prefill` 给出。prompt 是一次 `sa_llm_eval_ex`，decode 每步一次；结果留在 Engine 的 scratch 中，供它写 logits 文件和取 argmax。
+- `--prefill_all_out` 和 `--rvsched` 通过 `sa_llm_internal.h` 直接使用 Engine 的 IREE context 和函数，跑完后用 `sa_llm_session_assume` 同步会话。
+- prompt 不再限制为 4096 个 token。
+- 公共入口 `sa_llm_open` 从 bundle 目录打开：读取 `sa_args.txt`，核对 `manifest.json`（格式版本、`n_vocab`、三个分块参数、`sa.vmfb` 和 `sa_packed.irpa` 的大小），再以合成的命令行参数（`--device=sa --module=... --parameters=model=...`）调用 IREE 的 tooling 函数。IREE 的命令行参数是进程级的全局状态，这也是“一个进程只打开一次 Engine”的另一个原因；第二次打开返回 `INCOMPATIBLE`。
+- 设备锁：可能打开板子时（`SA_TRANSPORT` 不是 `sim`，且没有 `SA_SIM_SOCKET`），在创建设备前对 `/tmp/sa_llm_device.lock` 加 `flock`，失败返回 `BUSY`。
+- 短追加的阈值 `prefill_min` 默认取 M/4（M = 16 时为 4），可用环境变量 `SA_LLM_PREFILL_MIN` 修改；单个 token 总是走 decode。从 `n_past = 0` 开始时，分块与原来的 `sa-llm-run` 完全相同。
 
 构建上新增共享库目标。S0 的实验（13.6）表明：
 
@@ -748,6 +763,17 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 | 13.1 词表 GGUF | 可用，但补丁要在 `vocab_only` 的 context 中补上 memory 和 logits 缓冲（7.1）。实验程序：`integrations/llama.cpp-sa/vocab_probe.cpp`、`check_vocab.py` |
 | 13.6 共享库 | 可行。HOST 直接链接成功；aarch64 需要 glibc 兼容垫片，加上后在板上 `dlopen` 并调用成功（4.8）。尚未在板上通过共享库跑模型（需要加载 overlay，放到 S1） |
 
+**S1 结果**（2026-12-18，模拟器部分）：
+
+| 项目 | 结果 |
+|---|---|
+| 构建 | `sa_llm`（静态，`sa-llm-run` 链接它）和 `libsa_llm.so`（只导出 12 个 `sa_llm_*` 函数；aarch64 最高依赖 GLIBC_2.34）。`build_sa_runtime.sh` 的目标中加入 `sa_llm_shared` |
+| `sa-llm-run` 不变 | SmolLM2：20 个 token 的 prompt + 生成 3 个，token 与 logits 与改造前逐字节一致。Gemma 的 `--prefill_all_out`：逐行 logits 和最后一行逐字节一致。`run_tests.sh hfgen` 通过 |
+| E 组（`test_llm_engine.py`，SmolLM2，模拟器，712 s） | 参考为改造前的 `sa-llm-run` 逐 token decode 的 40 个位置的 logits。E1（prompt + greedy 生成）、E2（长度 1、15、16、17、32、33）、E3（分 4 次 eval）、E5（截断到 16、15、17、5、33 后继续，长短追加都有）、E6、E7（超出 `n_ctx`、超出词表）、取消（第一块后取消，再重做）、E10（8 次循环 RSS 不变）**全部逐字节一致** |
+| 未做 | E2 接近 `n_ctx`（模拟器太慢，在板上做：`board_llm_engine.sh`，`NEAR_CTX=1`）；E8 / E11 故障注入；其他 3 个模型；板上全部项目 |
+
+实现中遇到的两点：`iree_flags_parse` 会就地修改参数字符串，合成的参数必须放在可写缓冲区中；`sa_llm_close` 不释放设备上下文（进程级单例），与模拟器的连接要到进程退出才断开。
+
 **为什么这样排序**：
 
 - S2 只有一块板、一个进程，出错时最容易定位，先证明“框架 → Engine → FPGA”走得通。
@@ -763,10 +789,12 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 ### 拟议的代码位置
 
 ```text
-compiler/runtime/llm/            # sa_llm.h；本地 Engine；远程客户端与 sa-llm-server；测试；glibc_compat.c（S0 已有）
+compiler/runtime/llm/            # sa_llm.h、sa_llm.c、sa_llm_internal.h、CMakeLists.txt（S1 已实现）；glibc_compat.c；以后的远程客户端与 sa-llm-server
 compiler/runtime/tools/sa_llm_run.c   # 改为调用 Engine
 compiler/tests/stage_manifest.py # 生成和检查 manifest.json（S0 已实现）
 compiler/tests/test_manifest.py  # E9（S0 已实现）
+compiler/tests/test_llm_engine.py # E1–E7、E10（S1）
+compiler/scripts/board_llm_engine.sh # S1 上板
 integrations/python/sa_llm.py    # ctypes 封装
 integrations/vllm_sa/            # vLLM 插件
 integrations/llama.cpp-sa/       # llama.cpp 补丁与 BASE_COMMIT；S0 的 vocab_probe.cpp、check_vocab.py

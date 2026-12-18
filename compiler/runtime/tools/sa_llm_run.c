@@ -25,6 +25,7 @@
 #include "iree/tooling/context_util.h"
 #include "iree/vm/api.h"
 #include "sa_context.h"
+#include "sa_llm_internal.h"
 #include "sa_rvsched.h"
 
 IREE_FLAG(string, tokens, "1", "Comma-separated token ids fed in order.");
@@ -61,9 +62,8 @@ static double sa_device_hz(void) {
   return hz > 0.0 ? hz : 50e6;
 }
 
-// --abi=hf / hfv: ids and positions as [1, n]; hf: no valid
+// --abi=hf / hfv: ids and positions as [1, n] (--rvsched's recording; the engine has its own)
 static bool abi_hf_ids(void) { return strncmp(FLAG_abi, "hf", 2) == 0; }
-static bool abi_valid(void) { return strcmp(FLAG_abi, "hf") != 0; }
 
 static iree_status_t make_view(iree_hal_device_t* device, iree_hal_allocator_t* allocator, const void* data,
                                iree_host_size_t n, iree_hal_element_type_t type, iree_hal_buffer_view_t** out) {
@@ -77,46 +77,6 @@ static iree_status_t make_view(iree_hal_device_t* device, iree_hal_allocator_t* 
   return iree_hal_buffer_view_allocate_buffer_copy(
       device, allocator, rank, shape, type, IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, params,
       iree_make_const_byte_span(data, n * iree_hal_element_dense_byte_count(type)), out);
-}
-
-// f(a[na]: i64, b[nb]: i64, valid[nv]: f32) -> logits (f32, copied to *logits);
-// --abi=hf: f(a[1, na], b[1, nb]); hfv: f(a[1, na], b[1, nb], valid[nv])
-static iree_status_t call3(iree_vm_context_t* context, iree_vm_function_t function, iree_hal_device_t* device,
-                           iree_hal_allocator_t* allocator, iree_allocator_t host, const int64_t* a, int na,
-                           const int64_t* b, int nb, const float* valid, iree_host_size_t nv, float** logits,
-                           iree_host_size_t* vocab) {
-  iree_vm_list_t *inputs = NULL, *outputs = NULL;
-  iree_hal_buffer_view_t *ba = NULL, *bbv = NULL, *bv = NULL;
-  iree_status_t status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 3, host, &inputs);
-  bool hf = !abi_valid();
-  if (iree_status_is_ok(status)) status = make_view(device, allocator, a, na, IREE_HAL_ELEMENT_TYPE_INT_64, &ba);
-  if (iree_status_is_ok(status)) status = make_view(device, allocator, b, nb, IREE_HAL_ELEMENT_TYPE_INT_64, &bbv);
-  if (iree_status_is_ok(status) && !hf)
-    status = make_view(device, allocator, valid, nv, IREE_HAL_ELEMENT_TYPE_FLOAT_32, &bv);
-  iree_hal_buffer_view_t* views[3] = {ba, bbv, bv};
-  for (int i = 0; i < (hf ? 2 : 3) && iree_status_is_ok(status); ++i) {
-    iree_vm_ref_t r = iree_hal_buffer_view_move_ref(views[i]);
-    views[i] = NULL;
-    status = iree_vm_list_push_ref_move(inputs, &r);
-  }
-  for (int i = 0; i < 3; ++i) iree_hal_buffer_view_release(views[i]);
-  if (iree_status_is_ok(status)) status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 1, host, &outputs);
-  if (iree_status_is_ok(status))
-    status = iree_vm_invoke(context, function, IREE_VM_INVOCATION_FLAG_NONE, NULL, inputs, outputs, host);
-  iree_hal_buffer_view_t* out = NULL;
-  if (iree_status_is_ok(status)) {
-    out = iree_vm_list_get_buffer_view_assign(outputs, 0);
-    if (!out) status = iree_make_status(IREE_STATUS_INTERNAL, "no output");
-  }
-  if (iree_status_is_ok(status)) {
-    *vocab = iree_hal_buffer_view_element_count(out);
-    if (!*logits) *logits = malloc(*vocab * sizeof(float));
-    status = iree_hal_device_transfer_d2h(device, iree_hal_buffer_view_buffer(out), 0, *logits, *vocab * sizeof(float),
-                                          IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT, iree_infinite_timeout());
-  }
-  iree_vm_list_release(inputs);
-  iree_vm_list_release(outputs);
-  return status;
 }
 
 // The physical address of a buffer view's buffer in the device window.
@@ -208,34 +168,42 @@ static double now(void) {
   return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
 }
 
+// An engine failure as an IREE status (its message, the engine's last error).
+static iree_status_t engine_status(sa_llm_engine_t* e, sa_llm_status_t r) {
+  iree_status_code_t code = r == SA_LLM_INVALID_ARG    ? IREE_STATUS_INVALID_ARGUMENT
+                            : r == SA_LLM_CONTEXT_FULL ? IREE_STATUS_OUT_OF_RANGE
+                            : r == SA_LLM_BUSY         ? IREE_STATUS_UNAVAILABLE
+                            : r == SA_LLM_DEVICE_LOST  ? IREE_STATUS_DEADLINE_EXCEEDED
+                                                       : IREE_STATUS_INTERNAL;
+  return iree_make_status(code, "engine %s: %s", sa_llm_status_name(r), e ? sa_llm_last_error(e) : "");
+}
+
+// The engine calls this after each prefill chunk and decode step: the first
+// chunk includes loading, its profile is dropped.
+static void on_chunk(void* user, uint32_t index, bool prefill) {
+  (void)user;
+  if (prefill && index == 0) sa_context_profile_reset();
+}
+
 static iree_status_t run(iree_allocator_t host) {
-  iree_vm_instance_t* instance = NULL;
-  IREE_RETURN_IF_ERROR(iree_tooling_create_instance(host, &instance));
-  iree_tooling_module_list_t modules;
-  iree_tooling_module_list_initialize(&modules);
-  iree_status_t status = iree_tooling_load_modules_from_flags(instance, host, &modules);
-  iree_vm_context_t* context = NULL;
-  iree_hal_device_list_t* device_list = NULL;
-  iree_hal_device_t* device = NULL;  // (the first of the list, borrowed)
-  iree_hal_allocator_t* allocator = NULL;
-  iree_vm_module_t* main_module = NULL;
-  if (iree_status_is_ok(status)) {
-    main_module = iree_tooling_module_list_back(&modules);
-    if (!main_module) status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "no --module given");
-  }
-  if (iree_status_is_ok(status)) {
-    status = iree_tooling_create_context_from_flags(instance, modules.count, modules.values, IREE_SV("sa"), host,
-                                                    &context, &device_list, &allocator, /*out_replay_recorder=*/NULL);
-  }
-  if (iree_status_is_ok(status)) {
-    device = iree_hal_device_list_at(device_list, 0);
-    if (!device) status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION, "no device created");
-  }
-  iree_vm_function_t function;
-  if (iree_status_is_ok(status)) {
-    status = iree_vm_module_lookup_function_by_name(main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT, IREE_SV("main"),
-                                                    &function);
-  }
+  // the step interface from the flags; the module, parameters and device from IREE's
+  sa_llm_steps_t st = {
+      .abi = strcmp(FLAG_abi, "hf") == 0 ? SA_LLM_ABI_HF : strcmp(FLAG_abi, "hfv") == 0 ? SA_LLM_ABI_HFV : SA_LLM_ABI_SA,
+      .n_ctx = (uint32_t)FLAG_valid_len,
+      .pad = FLAG_pad > 0 ? (uint32_t)FLAG_pad : 0,
+      .prefill_chunk = FLAG_prefill > 0 ? (uint32_t)FLAG_prefill : 0,
+  };
+  sa_llm_engine_t* e = NULL;
+  sa_llm_session_t* sess = NULL;
+  sa_llm_status_t r = sa_llm_open_from_flags(&st, &e);
+  if (r != SA_LLM_OK) return engine_status(e, r);
+  r = sa_llm_session_create(e, &sess);
+  iree_status_t status = r == SA_LLM_OK ? iree_ok_status() : engine_status(e, r);
+  e->on_chunk = on_chunk;
+  iree_vm_context_t* context = e->context;
+  iree_hal_device_t* device = e->device;
+  iree_hal_allocator_t* allocator = e->allocator;
+  iree_vm_function_t function = e->fn_main;
   FILE* lf = NULL;
   if (iree_status_is_ok(status) && FLAG_logits_out[0]) {
     lf = fopen(FLAG_logits_out, "wb");
@@ -243,16 +211,22 @@ static iree_status_t run(iree_allocator_t host) {
   }
 
   // the prompt tokens
-  int64_t toks[4096];
+  int cap = 1;
+  for (const char* p = FLAG_tokens; *p; ++p) cap += *p == ',';
+  int64_t* toks = malloc((size_t)cap * sizeof(int64_t));
+  int32_t* toks32 = malloc((size_t)cap * sizeof(int32_t));
   int ntok = 0;
-  for (const char* p = FLAG_tokens; *p && ntok < 4096;) {
-    toks[ntok++] = strtoll(p, (char**)&p, 10);
+  for (const char* p = FLAG_tokens; *p && ntok < cap;) {
+    toks[ntok] = strtoll(p, (char**)&p, 10);
+    toks32[ntok] = (int32_t)toks[ntok];
+    ++ntok;
     while (*p == ',' || *p == ' ') ++p;
   }
   int steps = ntok + FLAG_generate;
   if (steps > FLAG_valid_len) steps = FLAG_valid_len;
-  float* valid = calloc((size_t)FLAG_valid_len, sizeof(float));
-  float* logits = NULL;
+  float* valid = calloc((size_t)FLAG_valid_len, sizeof(float));  // (--rvsched's recording)
+  float* logits = NULL;      // the last step's: the engine's scratch, or all_rows (--prefill_all_out)
+  float* all_rows = NULL;
   iree_host_size_t vocab = 0;
   double total = 0;
   int64_t token = toks[0];
@@ -263,61 +237,51 @@ static iree_status_t run(iree_allocator_t host) {
   double prefill_time = 0;
   int chunks = 0;
   if (iree_status_is_ok(status) && M > 0 && ntok >= M) {
-    iree_vm_function_t pf;
-    status = iree_vm_module_lookup_function_by_name(main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT, IREE_SV("prefill"),
-                                                    &pf);
-    // the chunks before the last through prefill_kv (no classifier) when the module has it
-    iree_vm_function_t pkv = pf;
-    if (iree_status_is_ok(status)) {
-      iree_status_t st = iree_vm_module_lookup_function_by_name(main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
-                                                                IREE_SV("prefill_kv"), &pkv);
-      if (!iree_status_is_ok(st)) {
-        iree_status_ignore(st);
-        pkv = pf;
-      }
-    }
-    // --prefill_all_out: prefill_all for every chunk, the new positions' rows written
-    FILE* af = NULL;
-    int written = 0;
-    if (iree_status_is_ok(status) && FLAG_prefill_all_out[0]) {
-      status = iree_vm_module_lookup_function_by_name(main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
+    if (FLAG_prefill_all_out[0]) {
+      // --prefill_all_out: prefill_all for every chunk, the new positions' rows written
+      iree_vm_function_t pf;
+      FILE* af = NULL;
+      int written = 0;
+      status = iree_vm_module_lookup_function_by_name(e->main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
                                                       IREE_SV("prefill_all"), &pf);
-      pkv = pf;
       if (iree_status_is_ok(status) && !(af = fopen(FLAG_prefill_all_out, "wb")))
         status = iree_make_status(IREE_STATUS_UNAVAILABLE, "cannot open %s", FLAG_prefill_all_out);
-    }
-    float* kv_out = NULL;
-    iree_host_size_t kv_n = 0;
-    int64_t* pos_buf = malloc((size_t)M * sizeof(int64_t));
-    for (int s0 = 0; iree_status_is_ok(status);) {
-      int s = s0 + M >= ntok ? ntok - M : s0;
-      for (int i = 0; i < M; ++i) pos_buf[i] = s + i;
-      for (int i = 0; i <= s + M - 1; ++i) valid[i] = 1.0f;
-      iree_host_size_t vlen = FLAG_pad > 0 ? (iree_host_size_t)(((s + M - 1) / FLAG_pad + 1) * FLAG_pad)
-                                           : (iree_host_size_t)FLAG_valid_len;
-      double t0 = now();
-      if (s + M >= ntok || af)
-        status = call3(context, pf, device, allocator, host, toks + s, M, pos_buf, M, valid, vlen, &logits, &vocab);
-      else
-        status = call3(context, pkv, device, allocator, host, toks + s, M, pos_buf, M, valid, vlen, &kv_out, &kv_n);
-      prefill_time += now() - t0;
-      if (af && iree_status_is_ok(status)) {     // [M, V]: the rows not written yet; the last row stays
-        iree_host_size_t V = vocab / (iree_host_size_t)M;
-        for (int i = written - s; i < M; ++i) fwrite(logits + (iree_host_size_t)i * V, sizeof(float), V, af);
-        written = s + M;
-        if (s + M >= ntok) {
-          memmove(logits, logits + (iree_host_size_t)(M - 1) * V, V * sizeof(float));
-          vocab = V;
+      int64_t* pos_buf = malloc((size_t)M * sizeof(int64_t));
+      for (int s0 = 0; iree_status_is_ok(status);) {
+        int s = s0 + M >= ntok ? ntok - M : s0;
+        for (int i = 0; i < M; ++i) pos_buf[i] = s + i;
+        double t0 = now();
+        status = sa_llm_call(e, pf, toks + s, pos_buf, (uint32_t)M, (uint32_t)(s + M - 1), &all_rows, &vocab);
+        prefill_time += now() - t0;
+        if (iree_status_is_ok(status)) {     // [M, V]: the rows not written yet; the last row stays
+          iree_host_size_t V = vocab / (iree_host_size_t)M;
+          for (int i = written - s; i < M; ++i) fwrite(all_rows + (iree_host_size_t)i * V, sizeof(float), V, af);
+          written = s + M;
+          if (s + M >= ntok) {
+            memmove(all_rows, all_rows + (iree_host_size_t)(M - 1) * V, V * sizeof(float));
+            vocab = V;
+          }
         }
+        ++chunks;
+        if (chunks == 1) sa_context_profile_reset();   // the first chunk includes loading
+        if (s + M >= ntok) break;
+        s0 += M;
       }
-      ++chunks;
-      if (chunks == 1) sa_context_profile_reset();   // the first chunk includes loading
-      if (s + M >= ntok) break;
-      s0 += M;
+      free(pos_buf);
+      if (af) fclose(af);
+      if (iree_status_is_ok(status)) {
+        sa_llm_session_assume(sess, toks, (uint32_t)ntok);
+        logits = all_rows;
+      }
+    } else {
+      double t0 = now();
+      r = sa_llm_eval_ex(sess, toks32, (uint32_t)ntok, true, NULL);
+      prefill_time = now() - t0;
+      chunks = (int)e->last_chunks;
+      if (r != SA_LLM_OK) status = engine_status(e, r);
+      logits = e->scratch;
+      vocab = e->n_vocab;
     }
-    free(pos_buf);
-    free(kv_out);
-    if (af) fclose(af);
     if (iree_status_is_ok(status) && chunks > 1 && getenv("SA_PROFILE")) {
       uint64_t nd, cyc, ns;
       sa_context_profile_totals(&nd, &cyc, &ns);
@@ -345,48 +309,15 @@ static iree_status_t run(iree_allocator_t host) {
   int host_end = FLAG_rvsched ? (steps < ntok ? steps : ntok) : steps;
   for (int pos = pos0; pos < host_end && iree_status_is_ok(status); ++pos) {
     if (pos < ntok) token = toks[pos];
-    valid[pos] = 1.0f;
-    int64_t pos64 = pos;
-    iree_vm_list_t *inputs = NULL, *outputs = NULL;
-    status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 3, host, &inputs);
-    iree_hal_buffer_view_t *bt = NULL, *bp = NULL, *bv = NULL;
-    if (iree_status_is_ok(status)) status = make_view(device, allocator, &token, 1, IREE_HAL_ELEMENT_TYPE_INT_64, &bt);
-    if (iree_status_is_ok(status)) status = make_view(device, allocator, &pos64, 1, IREE_HAL_ELEMENT_TYPE_INT_64, &bp);
-    iree_host_size_t vlen = FLAG_pad > 0 ? (iree_host_size_t)((pos / FLAG_pad + 1) * FLAG_pad) : (iree_host_size_t)FLAG_valid_len;
-    bool hf = !abi_valid();
-    if (iree_status_is_ok(status) && !hf)
-      status = make_view(device, allocator, valid, vlen, IREE_HAL_ELEMENT_TYPE_FLOAT_32, &bv);
-    if (iree_status_is_ok(status)) {
-      iree_vm_ref_t r = iree_hal_buffer_view_move_ref(bt);
-      status = iree_vm_list_push_ref_move(inputs, &r);
-    }
-    if (iree_status_is_ok(status)) {
-      iree_vm_ref_t r = iree_hal_buffer_view_move_ref(bp);
-      status = iree_vm_list_push_ref_move(inputs, &r);
-    }
-    if (iree_status_is_ok(status) && !hf) {
-      iree_vm_ref_t r = iree_hal_buffer_view_move_ref(bv);
-      status = iree_vm_list_push_ref_move(inputs, &r);
-    }
-    if (iree_status_is_ok(status)) status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 1, host, &outputs);
+    int32_t t32 = (int32_t)token;
     double t0 = now();
-    if (iree_status_is_ok(status))
-      status = iree_vm_invoke(context, function, IREE_VM_INVOCATION_FLAG_NONE, NULL, inputs, outputs, host);
+    r = sa_llm_eval_ex(sess, &t32, 1, true, NULL);
     double dt = now() - t0;
     if (pos == 0) sa_context_profile_reset();      // the first step includes loading
-    iree_hal_buffer_view_t* out = NULL;
+    if (r != SA_LLM_OK) status = engine_status(e, r);
     if (iree_status_is_ok(status)) {
-      out = iree_vm_list_get_buffer_view_assign(outputs, 0);
-      if (!out) status = iree_make_status(IREE_STATUS_INTERNAL, "no output");
-    }
-    if (iree_status_is_ok(status)) {
-      vocab = iree_hal_buffer_view_element_count(out);
-      if (!logits) logits = malloc(vocab * sizeof(float));
-      status = iree_hal_device_transfer_d2h(device, iree_hal_buffer_view_buffer(out), 0, logits,
-                                            vocab * sizeof(float), IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
-                                            iree_infinite_timeout());
-    }
-    if (iree_status_is_ok(status)) {
+      logits = e->scratch;
+      vocab = e->n_vocab;
       if (lf) fwrite(logits, sizeof(float), vocab, lf);
       iree_host_size_t best = 0;
       for (iree_host_size_t i = 1; i < vocab; ++i)
@@ -397,8 +328,6 @@ static iree_status_t run(iree_allocator_t host) {
       token = (int64_t)best;                 // next input when generating
       if (pos + 1 >= ntok && FLAG_stop_token >= 0 && token == FLAG_stop_token) steps = pos + 1;
     }
-    iree_vm_list_release(inputs);
-    iree_vm_list_release(outputs);
   }
   int start = pos0 > host_end ? pos0 : host_end;
   double rvs_wall = 0, rvs_core = 0, rvs_dev = 0;
@@ -510,14 +439,14 @@ static iree_status_t run(iree_allocator_t host) {
   }
   if (lf) fclose(lf);
   free(valid);
-  free(logits);
-  iree_vm_context_release(context);
-  iree_hal_allocator_release(allocator);
-  iree_hal_device_list_free(device_list);
-  iree_tooling_module_list_reset(&modules);
-  iree_vm_instance_release(instance);
+  free(all_rows);
+  free(toks);
+  free(toks32);
+  sa_llm_session_destroy(sess);
+  sa_llm_close(e);
   return status;
 }
+
 
 int main(int argc, char** argv) {
   iree_flags_set_usage("sa-llm-run", "Decode loop of an IREE-compiled llama (qllama.py).\n");
