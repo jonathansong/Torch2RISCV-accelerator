@@ -128,4 +128,16 @@ Built on [IREE](https://github.com/iree-org/iree), [MLIR](https://mlir.llvm.org/
 
 ## License
 
-Apache-2.0 WITH LLVM-exception. See [LICENSE](LICENSE) and [NOTICE](NOTICE); third-party parts keep their own licenses.
+This project is licensed under the [Apache License 2.0 with LLVM Exceptions](LICENSE) (`Apache-2.0 WITH LLVM-exception`), the same license as LLVM and IREE.
+
+Some parts are third-party work, or derived from it, and keep their own licenses:
+
+| Part | Origin | License |
+|---|---|---|
+| [`rtl/picorv32`](rtl/picorv32) | PicoRV32 | ISC |
+| [`rtl/ip`](rtl/ip), PicoRV32 subsystem script | RISCV-on-PYNQ-Z2 | MIT (`nobuild.mk`: BSD 3-Clause) |
+| HAL driver skeleton, [IREE patches](compiler/patches/iree) | IREE | Apache-2.0 WITH LLVM-exception |
+| [llama.cpp patch](integrations/llama.cpp-sa) | llama.cpp | MIT |
+| Tokenizer, checkpoint and reference model in [`llm`](llm) | llama2.c | MIT |
+
+[NOTICE](NOTICE) has the exact files and copyright holders. Model weights, llama.cpp and vLLM are not included in this repository; they are downloaded separately under their own licenses.

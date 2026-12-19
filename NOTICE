@@ -32,7 +32,20 @@ which remains under its own license:
   Python ports of the tokenizer, checkpoint format, forward pass and Q8_0
   export of llama2.c (https://github.com/karpathy/llama2.c)
   Copyright (c) 2023 Andrej Karpathy
-  MIT License
+  MIT License, see LICENSES/llama2.c-MIT.txt
+
+* compiler/patches/iree/ (patches to IREE, with excerpts of its source)
+  Copyright The IREE Authors
+  Apache License v2.0 with LLVM Exceptions
+
+* integrations/llama.cpp-sa/llama.cpp-sa.patch (a patch to llama.cpp, with
+  excerpts of its source; https://github.com/ggml-org/llama.cpp)
+  Copyright (c) 2023-2026 The ggml authors
+  MIT License, see LICENSES/llama.cpp-MIT.txt
+
+integrations/vllm_sa is a plugin that imports vLLM
+(https://github.com/vllm-project/vllm, Apache License v2.0); it contains no
+vLLM source. llama.cpp and vLLM themselves are not part of this repository.
 
 Model weights (stories15M, SmolLM2, Qwen3, ...) are not part of this
 repository. They are downloaded separately and are subject to their own
