@@ -2,8 +2,10 @@
 
 **An MLIR/IREE compiler backend that runs unmodified HuggingFace LLMs on a custom FPGA accelerator: compiler, runtime, firmware and RTL in one repository.**
 
-<!-- TODO: replace with a 10-20 s GIF of the on-board chat, linked to the full demo video -->
-<!-- [![Demo](docs/images/demo.gif)](VIDEO_URL) -->
+<p align="center">
+  <img src="docs/images/demo.gif" width="720"
+       alt="Chat in llama.cpp's web UI: Llama-3.2-1B, running on the KV260, answers what an FPGA is at about 4.4 tokens per second, shown in real time">
+</p>
 
 - **Whole models, no host fallback.** Four dense LLMs and one mixture-of-experts model compile from their HuggingFace code. Every executable of their prefill and decode graphs runs on the accelerator.
 - **A real compiler, not a kernel library.** An out-of-tree IREE target backend with two custom MLIR dialects, tiling, local memory planning, scheduling and code generation.
