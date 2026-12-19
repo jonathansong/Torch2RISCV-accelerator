@@ -866,7 +866,7 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 - 板上每个模型 44–252 s（含 6 次参考生成）；server 启动 2–5 s（打开 Engine 含加载权重）。
 - `llama-server` 报告的每 token decode 时间：SmolLM2 42.0、Qwen3 135.1、Llama 222.7、Gemma 70.1 ms；`sa-llm-run` 只计模型调用，分别为 37.7、126.8、216.0、57.3 ms。差值 4–13 ms 是 logits 读回与 llama.cpp 在 A53 上的采样，随词表增大（Gemma 262144）。
 - **prompt 缓存**：`llama-server` 默认开启内存中的 prompt 缓存，换用缓存中的会话时调用 `state_read`，本实现会重新 eval 其中的 token，这部分时间不计入请求的计时。恢复过程中设备出错时，server 记录 “failed to load prompt from cache” 后从头处理 prompt，请求仍然成功（模拟器上观察到）。
-- **交互使用**：`serve_llama_sa.sh <model>`（板上，root）在 launcher 下启动 `llama-server`。Llama 上实测：启动 51 s（含加载 overlay 和分配 1259 MB 窗口），web UI 返回 200，`/v1/chat/completions` 回答 “The capital of France is Paris.”，每 token 223 ms。浏览器中的多轮对话尚待人工确认（`ssh -L 8080:127.0.0.1:8080`）。
+- **交互使用**：`serve_llama_sa.sh <model>`（板上，root）在 launcher 下启动 `llama-server`。Llama 上实测：启动 51 s（含加载 overlay 和分配 1259 MB 窗口），web UI 返回 200，`/v1/chat/completions` 回答 “The capital of France is Paris.”，每 token 223 ms。浏览器经 `ssh -L 8080:127.0.0.1:8080` 访问，多轮对话已确认（见下）。
 - 测试中遇到的问题都在测试一侧：`sa-llm-run` 的 `tokens:` 行包含 `generate + 1` 个生成 token；`ignore_eos` 会屏蔽结束 token 而改变贪心结果，并且与 grammar 冲突，不能用于比较。
 
 **S2 浏览器多轮对话**（2026-12-19，用户试用）：板上的 `llama-server`（Llama-3.2-1B-Instruct，`serve_llama_sa.sh llama`）经 SSH 隧道，用自带网页界面连续对话 6 轮，上下文增长到 430 个 token。日志没有错误；每轮只计算新增的 9–23 个 token，其余复用 KV；decode 每 token 223–238 ms。日志中没有看到重新生成、编辑历史和中途停止，重新生成与编辑历史由 L5 覆盖。
