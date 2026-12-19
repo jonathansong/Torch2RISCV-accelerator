@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-sa"
+version = "0.1.0"
+description = "vLLM platform plugin: a compiled model bundle on the sa systolic-array accelerator (libsa_llm)"
+requires-python = ">=3.11,<3.15"
+dependencies = ["numpy"]  # and vLLM at BASE_COMMIT (internal interfaces: see install_vllm_sa.sh)
+
+[project.entry-points."vllm.platform_plugins"]
+sa = "vllm_sa:register"
+
+[tool.setuptools]
+packages = ["vllm_sa"]

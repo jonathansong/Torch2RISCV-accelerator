@@ -1,6 +1,7 @@
 # local build output (bitstreams, deploy staging)
 /build/
 __pycache__/
+*.egg-info/
 
 # Chinese copies of the docs: local only (the English docs/*.md are authoritative)
 /docs/*.zh.md

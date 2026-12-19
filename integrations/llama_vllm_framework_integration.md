@@ -2,13 +2,14 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 设计草案 v1.7。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E 组除 E4 外均已逐项测试，E4 由其他测试间接覆盖）；**S2 已实现，L 组在模拟器和板上（4 个模型）通过**（2026-12-19，7.6、11 节；浏览器多轮对话待人工确认）；**S3 已实现，R 组在模拟器和板上通过**（2026-12-19，8.2、11 节）；S4 起尚未实现 |
+| 状态 | 设计草案 v1.8。**S0 已完成**；**S1 已实现，模拟器和板上验证通过**（2026-12-18，结果见 11 节；E 组除 E4 外均已逐项测试，E4 由其他测试间接覆盖）；**S2 已实现，L 组在模拟器和板上（4 个模型）通过**（2026-12-19，7.6、11 节；浏览器多轮对话待人工确认）；**S3 已实现，R 组在模拟器和板上通过**（2026-12-19，8.2、11 节）；**S4 已实现，V 组在模拟器和板上（4 个模型）通过**（2026-12-19，6.8、11 节）；S5 起尚未实现 |
 | 日期 | 2026-12-19 |
 | 目标 | 让 llama.cpp 与 vLLM 通过本项目的 Runtime 完成 LLM 推理 |
 | 范围 | 单板、单序列；框架可运行在板子 ARM 或 x86 HOST；以功能正确为目标，不设性能目标 |
 | 本项目基线 | `81ba666`（2026-12-11，IREE v3.14.0） |
 | llama.cpp 基线 | `87a9305f0`（2026-12-18，master，`b13465` 之后 3 个提交）；源码在 `integrations/llama.cpp` |
 | vLLM 基线 | `9d96fcd576`（2026-12-18，main，`v0.36.0rc0` 之后 379 个提交）；源码在 `integrations/vllm` |
+| v1.8 变更 | S4：vLLM 插件 `integrations/vllm_sa`（6.8）、V 组结果（11 节），13 节第 2、3 项的结论 |
 | v1.7 变更 | S3：`sa-llm-server`、`libsa_llm_remote`、协议（8.2 实现）、llama.cpp 的 `--sa-endpoint`，R 组结果（11 节） |
 | v1.6 变更 | S2：llama.cpp 补丁的实现（7.6）、驱动的 `SA_FAULT_FILE`（4.9）、L 组结果（11 节） |
 | v1.5 变更 | S1：Engine（`compiler/runtime/llm/`）与 `sa-llm-run` 的改造（4.1、4.8）；模拟器上的 E 组结果（11 节） |
@@ -510,6 +511,32 @@ def sample_tokens(self, grammar_output):
 
 上述接口是 vLLM 的内部接口，不保证稳定。插件声明精确的 vLLM 版本，升级时重跑 V 组测试。基线要求 Python ≥ 3.11、< 3.15。
 
+### 6.8 实现（S4）
+
+代码在 `integrations/vllm_sa/`，vLLM 源码没有修改。安装：`install_vllm_sa.sh` 建立独立环境 `build/vllm-venv`（Python 3.12、CPU 版 PyTorch 2.14.0），vLLM 以 `VLLM_TARGET_DEVICE=empty` 安装，即纯 Python，不编译内核，也不需要 CUDA。
+
+```bash
+# HOST：SSH 隧道和 sa-llm-server 见 8.2
+SA_ENDPOINT=tcp://127.0.0.1:7070 build/vllm-venv/bin/vllm serve <HF 目录>
+# 进程内的 Engine（S5 在板子上的形式；HOST 上配合模拟器）
+SA_BUNDLE=<bundle> build/vllm-venv/bin/vllm serve <HF 目录>
+```
+
+与 6.1–6.6 的设计相比，实际情况如下：
+
+| 内容 | 实现 |
+|---|---|
+| 启用条件 | 设置了 `SA_ENDPOINT` 或 `SA_BUNDLE`；否则 `register()` 返回 `None`，vLLM 照常选择平台 |
+| 配置来源 | 启动时读取模型的 `manifest.json`：本地读 bundle，远程做一次短的 `HELLO`（`HELLO_OK` 带有 manifest 全文）。据此检查词表大小、`max_model_len`；未指定 `--max-model-len` 时取 `n_ctx`。`load_model` 用 `tokenizer_probes` 检查 tokenizer |
+| `SaPlatform` | 继承 `CpuPlatform`，但不调用它的 `check_and_update_config`：它在 x86 上要求 Triton，并改用多进程 executor。executor 固定为 `uni`，Engine 就在 EngineCore 进程中 |
+| `max_num_batched_tokens` | 不强制。默认值 2048 不小于现有模型的 `n_ctx`，整个 prompt 一步下发；设得更小时分多步，结果不变（V2） |
+| KV 记账 | 一个虚拟层 `sa.virtual`，每块 16 token，共 ⌈`max_model_len` / 16⌉ + 1 块 |
+| 采样 | vLLM 自带的采样器需要编译的内核（Triton 或 `vllm._C`），不能单独使用；`sampling.py` 按它的顺序自行实现，top-k / top-p 复用它的纯 PyTorch 函数。6.6 的两步都已完成，另有 min-p、`bad_words`、`min_tokens`、`allowed_token_ids`。随机噪声只取决于 seed 和位置，同一 seed 可重复，但与 GPU 上的 vLLM 结果不同 |
+| 设备错误 | Worker 抛出异常会使整个 EngineCore 退出。因此 `DEVICE_ERROR`（远程时还有 `DISCONNECTED`、`DEVICE_LOST`）之后先 `reset`，再用 Worker 保存的 token 从头重算一次，请求照常完成；第二次失败才抛出。远程重连最多等待 `SA_RECONNECT_S`（默认 300 s） |
+| 拒绝的请求 | `prompt_logprobs`、`thinking_token_budget`、`trace_decode_token_ids`、水印、多模态和 embedding 输入。必须抛出 `VLLMValidationError`：该版本把普通 `ValueError` 映射为 HTTP 500 |
+| 取消 | vLLM 在两步之间处理取消，prefill 中途断开的请求要等这次 prefill 结束 |
+| `/health_generate` | `probe_forward` 在空闲时执行一次单 token 的 eval；有请求在用会话时直接返回正常 |
+
 ## 7. llama.cpp 集成
 
 ### 7.1 原理
@@ -851,6 +878,35 @@ S0 准备 → S1 Engine → S2 llama.cpp 上板 → S3 llama.cpp 在 HOST
 - 板上 `sa-llm-server` 启动 29 s（SmolLM2，含 launcher 加载 overlay）。测试脚本：`compiler/tests/test_remote.py`（R2–R7）、`compiler/scripts/board_remote.sh`（板上 R1–R7）；L 组远程模式为 `test_llama_sa.py --serve`（模拟器）或 `--endpoint ... --fault-cmd ...`（板子）。
 - 板上测试之前须确认没有其他进程在使用设备：launcher 每次启动都会重新加载 overlay，正在运行的 server 会因此失去设备状态（一次实测中，一个正在运行的 `llama-server` 因此卡住，只能用 KILL 结束）。
 
+**S4 结果**（2026-12-19，vLLM 在 HOST）：
+
+| 编号 | 内容 | 模拟器（SmolLM2） | 板上（4 个模型，经 SSH 隧道） |
+|---|---|---|---|
+| V1 | greedy 与直接调用 Engine 一致（token 也与 S2、S3 相同） | 通过；进程内的 Engine 也通过 | 通过 |
+| V2 | `--max-num-batched-tokens 24`，40 个 token 的 prompt 分两步 | 通过 | 通过 |
+| V3 | 两个并发请求排队 | 通过 | 通过 |
+| V4 | 生成中和 prefill 中断开连接，下一个请求正确 | 通过 | 通过 |
+| V5 | 流式、停止串、EOS、`max_tokens`（EOS 由 `logit_bias` 强制产生） | 通过 | 通过 |
+| V6 | 固定 seed 可重复，不同 seed 结果不同 | 通过 | 通过 |
+| V7 | logprobs 与由 Engine 的 logits 直接计算的结果一致（误差 < 1e-5） | 通过 | 通过 |
+| V8 | `prompt_logprobs`、超长 prompt、越界 token 返回 4xx，服务继续 | 通过 | 通过 |
+| V9 | 注入命令错误：自动重算，结果正确；server 重启（模拟器）或设备卡死后重新启动（板上）：重连并重算，结果正确 | 通过 | 通过 |
+| 其他 | JSON schema；chat（四个模型中只有 Llama 的 tokenizer 带 chat template） | JSON schema 通过 | 通过 |
+
+- V4 的第二次断开在请求发出 1 s 后：模拟器和较大的模型上还在 prefill 中，板上的 SmolLM2 此时已进入 decode。
+- 板上每 token 的 decode 时间（40 个 token 的中位数，HOST 经 SSH 隧道）：
+
+  | 模型 | 直接调用 Engine | vLLM greedy | vLLM top-p 0.9 |
+  |---|---|---|---|
+  | SmolLM2 | 44.8 ms | 45.5 ms | 52.1 ms |
+  | Qwen3 | 144.7 ms | 145.1 ms | 156.4 ms |
+  | Llama | 227.9 ms | 228.1 ms | 242.0 ms |
+  | Gemma | 79.9 ms | 80.2 ms | 115.2 ms |
+
+  greedy 时 vLLM 的开销为 0.2–0.7 ms；top-p 要对整个词表排序并产生噪声，随词表大小增加（Gemma 词表 262144）。
+- 设备卡死后的恢复（`DEVICE_LOST` → `LOOP=1` 重新启动 → 重连并重算）用时 23–53 s；Llama 在文件缓存冷时为 125 s，`SA_RECONNECT_S` 的默认值因此取 300 s。
+- 采样的单元测试：`test_sampling.py`（9 项，不需要设备）。V 组：`test_vllm_sa.py`；板上由 `board_vllm_sa.sh` 启动 server、隧道和测试。
+
 实现中遇到的两点：`iree_flags_parse` 会就地修改参数字符串，合成的参数必须放在可写缓冲区中；`sa_llm_close` 不释放设备上下文（进程级单例），与模拟器的连接要到进程退出才断开。
 
 **为什么这样排序**：
@@ -877,8 +933,8 @@ compiler/tests/stage_manifest.py # 生成和检查 manifest.json（S0 已实现�
 compiler/tests/test_manifest.py  # E9（S0 已实现）
 compiler/tests/test_llm_engine.py # E1–E7、E10（S1）
 compiler/scripts/board_llm_engine.sh # S1 上板
-integrations/python/sa_llm.py    # ctypes 封装
-integrations/vllm_sa/            # vLLM 插件
+integrations/vllm_sa/            # S4：vLLM 插件 vllm_sa/{platform,worker,sampling,engine}.py、BASE_COMMIT、install_vllm_sa.sh、
+                                 #     test_vllm_sa.py（V 组）、test_sampling.py、board_vllm_sa.sh
 integrations/llama.cpp-sa/       # S2：llama.cpp-sa.patch、BASE_COMMIT、build_llama_sa.sh、kv260-toolchain.cmake、
                                  #     test_llama_sa.py（L 组）、board_llama_sa.sh；S0 的 vocab_probe.cpp、check_vocab.py
 integrations/llama.cpp/          # llama.cpp 源码（基线克隆，不提交）
@@ -904,15 +960,15 @@ integrations/vllm/               # vLLM 源码（基线克隆，不提交）
 ## 13. 待确认
 
 1. ~~`--vocab-only` 生成的 GGUF 是否足以创建 llama.cpp 的 context？~~ 已确认：可以创建，但没有 memory 和 logits 缓冲，由补丁补上（7.1）。
-2. vLLM 在读取带 `quantization_config` 的 HuggingFace 配置时，会不会在 Worker 启动前就因量化格式报错？
-3. vLLM 自带的采样器能否脱离它的 GPU model runner 单独使用？
+2. ~~vLLM 在读取带 `quantization_config` 的 HuggingFace 配置时，会不会在 Worker 启动前就因量化格式报错？~~ 已确认：不会，三个 W8A8 模型识别为 `compressed-tensors`，正常启动。
+3. ~~vLLM 自带的采样器能否脱离它的 GPU model runner 单独使用？~~ 已确认：纯 Python 安装中不能，需要编译的内核；改为自行实现（6.8）。
 4. vLLM 能否在 KV260 上安装和启动？实际占用多少内存？
 5. 截断后的短追加，用 decode 还是重叠 prefill 更快？阈值取多少？
 6. ~~现有 IREE 静态库能否直接以 `-fPIC` 链接成共享库？~~ 已确认：可以；aarch64 需要 glibc 兼容垫片（4.8）。
 
 7. prefill 的命令列表在同一长度档位内是否与起始位置无关？（仅 S6 需要）
 
-第 1、6 项已在 S0 完成；第 4 项在 S4 期间提前试装，约半天到一天。
+第 1、6 项已在 S0 完成，第 2、3 项已在 S4 完成；第 4 项留到 S5（S4 期间没有提前试装）。
 
 ## 参考
 
