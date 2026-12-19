@@ -90,6 +90,10 @@ The vocabularies, from the bundles of the 4 dense models in S0 (`build/deploy_hf
 
 ## 3. Architecture
 
+![llama.cpp and vLLM on an x86 host connect over TCP to a KV260 board; on the board, llama.cpp or a small server calls one engine, which runs the model through the IREE runtime on the PicoRV32 and the systolic array](figures/architecture.png)
+
+The two modes side by side:
+
 ```text
    Mode L: framework on the board         Mode R: framework on the host
 

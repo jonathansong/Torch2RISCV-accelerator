@@ -90,6 +90,10 @@ S0 中从 4 个稠密模型的 bundle 得到的词表情况（`build/deploy_hfge
 
 ## 3. 总体架构
 
+![总体架构：x86 HOST 上的 llama.cpp 和 vLLM 经 TCP 连接 KV260；板上的 llama.cpp 或 sa-llm-server 调用同一个 Engine，经 IREE runtime 在 PicoRV32 和脉动阵列上执行模型](figures/architecture.png)
+
+两种部署方式对照：
+
 ```text
         方式 L：框架在板子                    方式 R：框架在 HOST
 

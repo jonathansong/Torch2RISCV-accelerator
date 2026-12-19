@@ -124,6 +124,28 @@ architect role:
 
 ---
 
+## llama.cpp and vLLM
+
+The compiled models also run from llama.cpp and vLLM, which keep their
+tokenizer, chat template, sampling and OpenAI-compatible API, while one engine
+on the board (`libsa_llm`) holds the weights and the KV cache and runs the
+prefill and decode steps:
+
+- **llama.cpp**, with a small patch: on the board, with its web UI, or on an
+  x86 host with the board behind it
+- **vLLM**, with an out-of-tree plugin: on an x86 host with the board behind it
+
+<p align="center">
+  <img src="integrations/figures/architecture.png" width="640"
+       alt="llama.cpp and vLLM on an x86 host connect over TCP to a KV260 board; on the board, llama.cpp or a small server calls one engine, which runs the model through the IREE runtime on the PicoRV32 and the systolic array">
+</p>
+
+One sequence at a time, and only models compiled ahead of time. Design, usage
+and board results:
+[`integrations/llama_vllm_framework_integration.en.md`](integrations/llama_vllm_framework_integration.en.md).
+
+---
+
 ## Architecture
 
 ```
@@ -227,6 +249,7 @@ MLIR lowering pass (as an LLVM `InlineAsm` node).
 │   ├── matmul/, matmul_insn/#   Phase 3 (CSR) / Phase 4 (custom-instruction) job firmware
 │   └── sim/tb_system.v      #   firmware on PicoRV32 + the accelerator RTL (make sim)
 ├── compiler/                # the IREE compiler (sa backend), the sa HAL runtime, tests, deploy scripts
+├── integrations/            # llama.cpp (patch) and vLLM (plugin) on the engine in compiler/runtime/llm
 ├── llm/                     # the hand-written LLM path (export, compile_model, runtime, funcsim)
 ├── driver/pynq_matmul.py    # PYNQ driver: MatmulOverlay (reads board, D, addresses, clock from the .hwh)
 ├── notebooks/               # board scripts per milestone (phase3/4, m1-m5, llm/)
@@ -246,6 +269,9 @@ milestone: phase3, phase4, m1-m5, l0-l2) is on the `pynq-z1` branch (tag
 
 ## Documentation
 
+- [llama.cpp and vLLM](integrations/llama_vllm_framework_integration.en.md) -
+  the engine, the llama.cpp patch, the vLLM plugin, the remote protocol, and
+  the test results on the board
 - [Results v2.4](docs/results_v2.4.md) - a trained MoE on the board (tag
   `v2.4-kv260`): Granite-3.1-1B-A400M's speed, quality and bit-exactness, the
   dense models with this release's runtime
