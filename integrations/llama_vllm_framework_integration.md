@@ -18,7 +18,7 @@
 | v1.3 变更 | 基线改为 `integrations/` 下已下载的源码，并按其核对全文：llama.cpp 的入口改为 `llama_process` / `llama_batch_ext`（7.1、7.2），`llama_memory_i` 的完整接口（7.3）；vLLM Worker 实际被调用的函数（6.4）；补充 IREE v3.14 上的板上实测（2.1、4.6、4.9）及板子的系统、Python、内存与 CPU（8.3）；目录改为 `integrations/` |
 | v1.2 变更 | 新增 4.9 现有 runtime 的修改清单；4.5 区分命令出错与超时两种恢复方式；相应更新 API、测试、计划与风险 |
 | v1.1 变更 | step 定义为“整个 prefill”或“一次 decode”；HOST 部署改为正式目标，新增远程 Engine；实施顺序改为先 llama.cpp（板子 → HOST），再 vLLM；新增 RV32 执行 step 的后续方案 |
-| 存放位置 | `integrations/llama_vllm_framework_integration.md`（未提交）。若移入 `docs/`，按 CLAUDE.md 须改写为英文 |
+| 存放位置 | `integrations/llama_vllm_framework_integration.md`（中文）；英文版为 `llama_vllm_framework_integration.en.md`，章节编号相同，内容修改时两份一起更新 |
 
 标注说明：**[已有]** 表示仓库中已存在；**[拟议]** 表示本方案新增。文中的框架行为来自阅读上述基线的源码（v1.3 逐项核对过文中引用的函数、字段和命令行参数），未注明“实测”的均未运行验证。
 
