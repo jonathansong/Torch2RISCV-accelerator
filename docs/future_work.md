@@ -1,11 +1,13 @@
 # Future work
 
-Status (2026-11-29): plan, nothing here is started unless noted.
+Status (2026-12-21): plan, nothing here is started unless noted.
 
 Where the project stands:
-- Release `v2.4-kv260` ([`results_v2.4.md`](results_v2.4.md)): four dense models and one
+- Release `v3.0-kv260` ([`results_v3.0.md`](results_v3.0.md)): four dense models and one
   MoE model on the KV260, all executables on the accelerator, bit-exact with the
-  functional simulator.
+  functional simulator, compiled with IREE v3.14.0, served through llama.cpp's
+  `llama-server` and vLLM by the engine `libsa_llm` (on the board, or from a host over
+  TCP).
 - Decode runs at about 91% of the 6.4 GB/s weight-streaming peak (Llama-3.2-1B,
   [`results_v2.3.md`](results_v2.3.md)).
 - Cross-operator fusion is closed ([`fusion_design.md`](fusion_design.md) §7): what
@@ -97,7 +99,8 @@ only with byte-identical results; the order within a reduction stays fixed.
 | **FP16 GEMV** ([`fp16_gemv_design.md`](fp16_gemv_design.md)) | unquantized FP16 checkpoints in decode (Qwen2.5-0.5B prototype, 50 MHz, two ports) | 3–4 weeks (stages F1–F6) |
 | Shared experts and sigmoid routers (Qwen2-MoE, DeepSeek-style) | today `moe_rewrite` raises `NotImplementedError` | 1–2 weeks |
 | New model families (Phi, Mistral, …) | the most direct measure of generality: count the frontend and compiler changes each needs | days each |
-| Contexts beyond 2048, batch > 1 | long-document use; serving several requests | medium to large |
+| Contexts beyond 2048, batch > 1 | long-document use; serving several requests (today one sequence at a time: llama.cpp queues, a second remote client gets `BUSY`) | medium to large |
+| Sampling without the full logits row | sampled decoding costs 6.5–26.5 ms per token over greedy when the host samples ([`results_v3.0.md`](results_v3.0.md) §3); a Top-k on the device or the board's ARM would send k values instead of 49k–262k | days to 1 week |
 
 **MoE prefill.** Today a prefill chunk's rows each run their own k experts, one
 row at a time. Grouping a chunk's rows by expert means:
@@ -226,7 +229,7 @@ the board; decode within 0.3–0.6 ms per step of the 3.11 build (Granite 24:
 |---|---|
 | ARM A53 baseline on the KV260 | a like-for-like comparison point (the same models with an int8 CPU runtime); the only one so far is from the PYNQ-Z1 |
 | Power and energy per token | the board has power monitors; energy per token is the natural figure for an edge accelerator |
-| Release `v2.5-kv260` | after the next result lands (W4A8, MoE prefill or FP16): a frozen `results_v2.5.md` and a tag, as for v2.2–v2.4 |
+| Release `v3.1-kv260` | after the next result lands (W4A8, MoE prefill or FP16): a frozen `results_v3.1.md` and a tag, as for v2.2–v3.0 |
 
 ## 5. Proposed order
 
@@ -240,10 +243,10 @@ the board; decode within 0.3–0.6 ms per step of the 3.11 build (Granite 24:
    - **FP16 workloads**: the FP16 GEMV stages F1–F3, then F4–F5.
 5. **MoE prefill (M6).**
 6. **Instruction memory** for the control core, then device-side control flow.
-7. **Release v2.5** once 4 and 5 are on the board.
+7. **Release v3.1** once 4 and 5 are on the board.
 
 Running alongside, as the opportunities come:
-- the IREE rebase and the upstreaming of 0003 / 0004;
+- the next IREE rebase (once per release) and the upstreaming of 0003 / 0004;
 - new model families as generality tests;
 - the ARM and power measurements.
 

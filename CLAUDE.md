@@ -35,8 +35,8 @@ PicoRV32 control core). Start with `README.md`, then
   `jonathansong/iree`, clone `/home/jon/Projects/iree-pr-work`): the DCO
   `Signed-off-by` is the user's own (`! git commit --amend -s`); you push after.
 - **Docs**: `docs/*.md` in English are canonical and committed; the `*.zh.md`
-  copies are local and not updated. `docs/results_v2.2.md`,
-  `docs/results_v2.3.md` and `docs/results_v2.4.md` are frozen release records.
+  copies are local and not updated. `docs/results_v2.2.md`, `docs/results_v2.3.md`,
+  `docs/results_v2.4.md` and `docs/results_v3.0.md` are frozen release records.
 - **Leave alone**: `.vscode/`, the untracked `compiler/patches/iree-pr1/2/3`,
   `Hummingbird.pdf`; the sibling repo `../triton-kv260` (another session's project).
 - **Before deleting or overwriting** anything under `build/`, check that no build
@@ -85,12 +85,22 @@ PicoRV32 control core). Start with `README.md`, then
 ## Where the work stands
 
 - Releases (frozen records): `v2.2.1-kv260` (`docs/results_v2.2.md`), `v2.3-kv260`
-  (`docs/results_v2.3.md`, fusions on), `v2.4-kv260` (`docs/results_v2.4.md`, Granite MoE);
-  branches `kv260-v2.x`. Board bundles of record: `build/deploy_hfgen_*c_pcpi`,
-  `build/deploy_moe_granite24{,q}`; the board's u-dma-buf pool is 1536 MiB.
+  (`docs/results_v2.3.md`, fusions on), `v2.4-kv260` (`docs/results_v2.4.md`, Granite MoE),
+  `v3.0-kv260` (`docs/results_v3.0.md`, llama.cpp / vLLM serving, IREE v3.14);
+  branches `kv260-v2.x`, `kv260-v3.0`. Board bundles of record (v3.0):
+  `build/deploy_hfgen_*c_v314`, `build/deploy_moe_granite24q_v314` (on the board as
+  `*_v30`, with the engine's `sa-llm-run`); up to v2.4: `build/deploy_hfgen_*c_pcpi`,
+  `build/deploy_moe_granite24{,q}`. The board's u-dma-buf pool is 1536 MiB.
+- Serving: the engine `libsa_llm` (`compiler/runtime`), `sa-llm-server` /
+  `libsa_llm_remote.so`, `integrations/llama.cpp-sa`, `integrations/vllm_sa`; design in
+  `integrations/llama_vllm_framework_integration.en.md`. Its tests: E
+  (`compiler/tests/test_llm_engine.py`), R (`test_remote.py`), L
+  (`integrations/llama.cpp-sa/test_llama_sa.py`), V (`integrations/vllm_sa/test_vllm_sa.py`),
+  the sampler (`pytest integrations/vllm_sa/test_sampling.py`); the board scripts
+  `board_llm_engine.sh`, `board_remote.sh`, `board_llama_sa.sh`, `board_vllm_sa.sh`.
 - Design records: `docs/fusion_design.md` (fusion, closed), `docs/moe_native_lowering_design.md`
   (MoE), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
 - MoE on the sim needs `SA_RV=<dir with rvcode_host.so> SA_RV_ONLY=rv_only` (the Top-k is
   embedded RISC-V code, run whatever `SA_RV` says on the board).
-- Next: `docs/future_work.md` (W4A8, MoE k-expert kernel and prefill, FP16 GEMV, CI;
-  gains, effort and the proposed order).
+- Next: `docs/future_work.md` (CI, MoE k-expert kernel and prefill, W4A8, FP16 GEMV,
+  serving beyond one sequence; gains, effort and the proposed order).
