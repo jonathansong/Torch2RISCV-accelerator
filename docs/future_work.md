@@ -160,11 +160,20 @@ noted):
   slower HP1 / HP2 lower the total a little instead of slowing one lane.
   - The data comes back in request order through a reorder buffer.
   - Today each port feeds its own GEMV lane (`k2b_gemv_design.md` §8.1).
-- **Which ports.** openTARS measured HP0–3. Ours are HP1–3 and HPC0 (through the CCI),
-  because HP0 serves the PicoRV32's DDR reads.
-  - Either the PicoRV32 moves to HPC1 (or shares a port through a SmartConnect: it
-    reads little), freeing HP0 for the bridge;
-  - or HPC0 at 250 MHz is measured first (stage 1).
+- **Ports: the PicoRV32 moves to HPC1** (decided 2026-12-21). Today m0–m3 are on HP1,
+  HP3, HP2 and HPC0, and HP0 serves the PicoRV32. The bridge takes HP0–3, the ports
+  openTARS measured, and the PicoRV32 moves to HPC1, the one high-performance port
+  (HP0–3, HPC0–1) free today.
+  - HPC0 at 250 MHz (through the CCI) has no measurement, while HP0–3 do.
+  - The PicoRV32 reads little: the descriptor ring and, for plan A and the MoE Top-k,
+    its code. It stays at 100 MHz on HPC1, with the same non-coherent AXI attributes
+    as on HP0, so the runtime's handling of the ring does not change.
+  - The CCI adds latency to each of its reads, and its code is fetched from DDR (about
+    27 cycles per instruction today, §1.3). The cost shows in Granite's Top-k (24 calls,
+    9.1 ms per decode step in v2.4) and in `rvsched`, so both are measured before and
+    after the move.
+  - `kv260_bd.tcl` already places the PicoRV32 and m0–m3 from a port list
+    (`k2b_gemv_design.md` §8.1, G5-1).
 - **Bursts and depth.**
   - Bursts up to 1 KB, never across a 1 KB block.
   - Enough bursts in flight per port for about 1 µs of loaded latency (openTARS: about
@@ -193,26 +202,30 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
 
 **Stages**, each on the board before the next. Vivado builds are run by the user.
 
-1. **The DDR on our board:** openTARS's `tgen250` overlay and `ddrbw.py`, for HP0–3
-   together at 250 MHz. HPC0 is not in its test; if the PicoRV32 is to stay on HP0,
-   HPC0's bandwidth at 250 MHz must be measured, which needs a build of our own.
-2. **The bridge, GEMV unchanged.** 250 MHz ports and address-interleaved ports at
+1. **The DDR on our board** (optional): openTARS's `tgen250` overlay and `ddrbw.py`,
+   for HP0–3 together at 250 MHz.
+2. **The ports moved, nothing else changed:** the PicoRV32 to HPC1, m3 from HPC0 to
+   HP0, everything at 100 MHz.
+   - Acceptance: every model's logits byte-equal with v3.0's;
+   - decode within noise of v3.0;
+   - Granite's Top-k time and the `rvsched` decode against v3.0's.
+3. **The bridge, GEMV unchanged.** 250 MHz ports and address-interleaved ports at
    64 B per cycle.
    - Acceptance: timing closed; `bwtest` reaches at least today's 58 B per cycle;
      every model's logits byte-equal with v3.0's (E, L and `board_run.py llm`).
-3. **GEMV at 128 B per cycle.**
+4. **GEMV at 128 B per cycle.**
    - Functional simulator and `perf_model.py` with the port count as a parameter
      (`--gemv-ports 8` models it), the compiler's GEMV target, and the packing if it
      changes.
    - Acceptance: `bwtest` GEMV at least 110 B per cycle; logits byte-equal with v3.0's;
      decode against the table above.
-4. **(Optional) a page table** (openTARS v4.0: 2 MB hugepages, 2,048 entries in BRAM,
+5. **(Optional) a page table** (openTARS v4.0: 2 MB hugepages, 2,048 entries in BRAM,
    4 GB of address space). It removes the boot-time 1536 MiB pool (Granite uses
    1330 / 1362 MB) and the change to the boot configuration it needs. It lives in the
-   same read path, so it goes in with stage 2 or 3 if BRAM allows (2–4 more).
+   same read path, so it goes in with stage 3 or 4 if BRAM allows (2–4 more).
 
 **With W4A8.** The GEMV's MACs per cycle equal the weights delivered per cycle.
-- W4A8 on today's 64 B per cycle also needs 128 MACs, so stage 3's GEMV is the common
+- W4A8 on today's 64 B per cycle also needs 128 MACs, so stage 4's GEMV is the common
   base of both.
 - Stacked, 128 B of int4 per cycle needs 256 MACs; with only 128 the two give no more
   than either alone.
