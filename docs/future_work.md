@@ -222,6 +222,30 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
    - Acceptance: every model's logits byte-equal with v3.0's;
    - decode within noise of v3.0;
    - Granite's Top-k time and the `rvsched` decode against v3.0's.
+
+   **Done 2026-12-21.** Overlay `d16_100mhz_w128_p6_gemv_np4_m3hp0_rvhpc1_pcpi`
+   (`build_bitstream.sh ... -nports 4 -m3_port hp0 -pico_port hpc1 -tag pcpi`, commit
+   `f9e205f`): WNS +0.021 ns (`_pcpi`: +0.286), 102,008 LUTs (+13), BRAM and DSP
+   unchanged. The same runs on both overlays the same day, the v3.0 bundles
+   (`_v30` against copies `_s2` with only the bitstream changed):
+
+   | | `_pcpi` (PicoRV32 on HP0) | `_rvhpc1` (on HPC1) |
+   |---|---:|---:|
+   | Logits vs the simulator (`llm`) | 17 / 17 for each dense model, Granite 28 / 28 | the same |
+   | Device cycles per decode step: SmolLM2 / Gemma / Qwen3 / Llama | 3,287,993 / 5,341,860 / 12,186,763 / 21,312,886 | 3,287,206 / 5,341,051 / 12,184,937 / 21,311,598 |
+   | Granite: device per step / Top-k (24 calls) | 10,308,428 / 890,293 cycles | 10,344,400 / 924,727 (+0.35% / +3.9%) |
+   | `rvsched`, 16 steps: SmolLM2 / Qwen3, ms per step | 34.2 / 126.1 | 34.3 / 126.2 |
+   | `rvsched`, 256 tokens on the core: SmolLM2 / Qwen3 | 37.2 / 135.5 | 37.3 / 135.6 |
+
+   - The dense models' device time is the same within 0.02%: the GEMV ports' move
+     from HPC0 to HP0 changes nothing at 64 B per cycle.
+   - The PicoRV32's code fetch through the CCI costs 0.34 ms per Granite step (its
+     Top-k, RISC-V code run from DDR) and 0.1 ms per `rvsched` step. This is the
+     price of freeing HP0; §1.3's instruction memory would remove it.
+   - Logs: `build/stage2/{v30,s2}/`; results: `build/deploy_*_v314/results/` and
+     `build/stage2/results/`. `rvsched` needed `argmax.vmfb` in the v3.0 bundles
+     (`compiler/frontend/argmax_module.py`, as `deploy_rvsched.sh` makes it), copied in
+     on the board.
 3. **The bridge, GEMV unchanged.** 250 MHz ports and address-interleaved ports at
    64 B per cycle.
    - Acceptance: timing closed; `bwtest` reaches at least today's 58 B per cycle;
