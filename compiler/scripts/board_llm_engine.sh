@@ -35,7 +35,7 @@ for name, exe in (("bundle", f"{b}/sa-llm-run"), ("engine", f"{e}/sa-llm-run.eng
     if r.returncode:
         print(f"{name}: failed\n{r.stderr[-2000:]}")
         sys.exit(1)
-    print(f"{name}: {[ln for ln in r.stdout.splitlines() if ln.startswith('prefill:')][0]}")
+    print(f"{name}: {next((ln for ln in r.stdout.splitlines() if ln.startswith(('prefill:', 'sa device'))), '')}")
     out[name] = (open(lf, "rb").read(), [ln for ln in r.stdout.splitlines() if ln.startswith("tokens:")][0])
     os.unlink(lf)
 same = out["bundle"] == out["engine"]
@@ -47,6 +47,7 @@ EOF
 
 for m in "${@:-smollm2}"; do
   B=/home/ubuntu/deploy_hfgen_${m}c_v314
+  [ "$m" = granite ] && B=/home/ubuntu/deploy_moe_granite24q_v314     # (decode only)
   MB=$(awk '{print $NF}' "$B/board.txt")
   LOG=$E/results_${m}.log
   cd "$B" || exit 1

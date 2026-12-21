@@ -235,6 +235,8 @@ def main():
     import json
     man = json.load(open(os.path.join(args.bundle, "manifest.json")))
     V, M, n_ctx = man["n_vocab"], man["prefill_chunk"], man["n_ctx"]
+    chunk = M                        # (a decode-only module, M = 0: the test lengths around its attention pad)
+    M = M or man["attention_pad"]
     if args.fault_hang:
         return fault_hang(args, V, M)
     L = max(args.len, 2 * M + 8)
@@ -245,7 +247,7 @@ def main():
     Y = [int(t) for t in rng.integers(1000, min(V, 20000), size=L)]       # (E6's B)
     P, G = X[:M + 4], 3
     Rg, gen = reference(args, P, generate=G, prefill=True)
-    Rg = Rg.reshape(-1, V)
+    Rg = Rg.reshape(-1, V)[-(G + 1):]       # (decode only: sa-llm-run writes every prompt row too)
     print(f"references: decode-only over {L} tokens, prefill + {G} generated ({time.time() - t0:.0f} s)")
 
     sim = served = None
@@ -278,7 +280,7 @@ def main():
 
     i = eng.info
     print(f"engine: n_vocab {i.n_vocab}, n_ctx {i.n_ctx}, M {i.prefill_chunk}, pad {i.attention_pad}")
-    if (i.n_vocab, i.n_ctx, i.prefill_chunk) != (V, n_ctx, M):
+    if (i.n_vocab, i.n_ctx, i.prefill_chunk) != (V, n_ctx, chunk):
         fails.append("info")
 
     # E1: one prompt, greedy generation, as sa-llm-run

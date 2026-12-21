@@ -9,7 +9,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BOARD=${BOARD:-ubuntu@10.42.0.2}
 PORT=${PORT:-7071}
 IFS= read -r PW
-declare -A HF=([smollm2]=SmolLM2-135M-W8A8 [qwen3]=Qwen3-0.6B-W8A8 [llama]=Llama-3.2-1B-Instruct-W8A8 [gemma]=gemma-3-270m)
+declare -A HF=([smollm2]=SmolLM2-135M-W8A8 [qwen3]=Qwen3-0.6B-W8A8 [llama]=Llama-3.2-1B-Instruct-W8A8 [gemma]=gemma-3-270m [granite]=granite-3.1-1b-a400m-base)
 on() { ssh -o BatchMode=yes "$BOARD" "$@"; }
 root() { printf '%s\n' "$PW" | on "sudo -S -p '' $1"; }
 busy() { on "pgrep -x llama-server || pgrep -x sa-llm-server || pgrep -f '^python3 [^ ]*board_launcher[.]py'" > /dev/null; }
@@ -36,6 +36,7 @@ for NAME in "$@"; do
   # (not by connecting: the server would take that for its one client)
   for _ in $(seq 40); do ss -Hltn "sport = :$PORT" | grep -q . && break; sleep 0.5; done
   export NAME ENDPOINT=tcp://127.0.0.1:$PORT BUNDLE=$ROOT/build/deploy_hfgen_${NAME}c_v314 MODEL=$ROOT/build/llm_cache/${HF[$NAME]}
+  [ "$NAME" = granite ] && BUNDLE=$ROOT/build/deploy_moe_granite24q_v314
   if [ -n "${CMD:-}" ]; then
     bash -c "$CMD" < /dev/null || rc=1
   else

@@ -13,6 +13,7 @@ source /etc/profile.d/xrt_setup.sh 2>/dev/null
 E=${REMOTE_DIR:-/home/ubuntu/remote}
 m=${1:-llama}
 B=/home/ubuntu/deploy_hfgen_${m}c_v314
+[ "$m" = granite ] && B=/home/ubuntu/deploy_moe_granite24q_v314     # (decode only)
 MB=$(awk '{print $NF}' "$B/board.txt")
 export SA_FAULT_FILE=${SA_FAULT_FILE:-/tmp/sa_remote_fault}
 cd "$B" || exit 1

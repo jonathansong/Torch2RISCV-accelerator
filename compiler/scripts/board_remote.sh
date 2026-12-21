@@ -16,6 +16,7 @@ FIRST=${1:-smollm2}
 rc=0
 for m in "${@:-smollm2}"; do
   B=/home/ubuntu/deploy_hfgen_${m}c_v314
+  [ "$m" = granite ] && B=/home/ubuntu/deploy_moe_granite24q_v314     # (decode only)
   MB=$(awk '{print $NF}' "$B/board.txt")
   LOG=$E/results_${m}.log
   cd "$B" || exit 1

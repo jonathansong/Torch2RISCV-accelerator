@@ -12,10 +12,11 @@ source /etc/profile.d/pynq_venv.sh
 source /etc/profile.d/xrt_setup.sh 2>/dev/null
 E=${LLAMA_SA_DIR:-/home/ubuntu/llama_sa}
 declare -A GGUF=([smollm2]=SmolLM2-135M-W8A8 [qwen3]=Qwen3-0.6B-W8A8 [llama]=Llama-3.2-1B-Instruct-W8A8
-                 [gemma]=gemma-3-270m)
+                 [gemma]=gemma-3-270m [granite]=granite-3.1-1b-a400m-base)
 rc=0
 for m in "${@:-smollm2}"; do
   B=/home/ubuntu/deploy_hfgen_${m}c_v314
+  [ "$m" = granite ] && B=/home/ubuntu/deploy_moe_granite24q_v314     # (decode only)
   MB=$(awk '{print $NF}' "$B/board.txt")
   LOG=$E/results_${m}.log
   cd "$B" || exit 1

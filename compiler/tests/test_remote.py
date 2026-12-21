@@ -202,6 +202,9 @@ def main():
     os.makedirs(args.logs, exist_ok=True)
     man = json.load(open(os.path.join(args.bundle, "manifest.json")))
     V, M = man["n_vocab"], man["prefill_chunk"]
+    decode_only = M == 0                        # (no prefill: LONG runs token by token, a PROGRESS per step)
+    M = M or man["attention_pad"]
+    steps = args.chunks * (M if decode_only else 1)
     port = args.port or 17500 + os.getpid() % 2000
     t_start = time.time()
 
@@ -232,7 +235,7 @@ def main():
     ev(SHORT, logits=False)
     st2, ref_dec = ev([X[20]])
     eng.reset()
-    print(f"references: a prefill of {len(LONG)} ({args.chunks} chunks) in {t_long:.2f} s, a decode step: "
+    print(f"references: a prefill of {len(LONG)} ({steps} {'steps' if decode_only else 'chunks'}) in {t_long:.2f} s, a decode step: "
           f"{st}, {st2}", flush=True)
     if (st, st2) != ("OK", "OK"):
         fails.append("references")
@@ -244,7 +247,7 @@ def main():
     check(f"R2 a prefill of {t_long:.2f} s with a timeout of {tmo} ms (no frame for that long)",
           st == "OK" and np.array_equal(got, ref_long), st)
     eng.reset()
-    tmo = max(1, int(t_long * 1000 / (4 * args.chunks)))
+    tmo = max(1, int(t_long * 1000 / (4 * steps)))
     os.environ["SA_LLM_REMOTE_TIMEOUT_MS"] = str(tmo)
     st, _ = ev(LONG)
     os.environ.pop("SA_LLM_REMOTE_TIMEOUT_MS")
