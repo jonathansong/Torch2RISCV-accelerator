@@ -4,6 +4,9 @@
 #   make test                 run all unit testbenches (D = 8); make test16: D = 16;
 #                             make test128: the 128-bit DMA (K2a, DMA_W=128) and the
 #                             GEMV unit (K2b; tb_sa_dma at D = 16 tests it on its own)
+#   make testhp               the DMA ports on their own clock (future_work.md §1.5 stage 3):
+#                             sa_axi_cdc alone, then the unit with HP_ASYNC = 1; GEMV = 2
+#                             (stage 4: two beats per port and cycle; FAST=1 prints its rate)
 #   make synth                out-of-context synth/place/route (CLOCK_NS, SYNTH_GEN)
 #   make clean
 
@@ -68,7 +71,22 @@ test128:                  # the 128-bit DMA (K2a): the DMA engines and the unit
 	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=1 NP=4"
 	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=8 DMA_W=128"
 
+testhp:                   # sa_axi_cdc (3.7 ns: no ratio of 10; 13.3: slower than aclk) and the unit
+	@$(MAKE) -s sim TB=tb_sa_axi_cdc
+	@$(MAKE) -s sim TB=tb_sa_axi_cdc GEN=MNS=13.3
+	@$(MAKE) -s sim TB=tb_sa_axi_cdc GEN="MNS=4.0 BP=0"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=1 NP=4 HPA=1"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=1 NP=4 HPA=1 HPNS=4.0"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=1 NP=4 HPA=1 HPNS=13.3"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=1 NP=2 HPA=1"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 HPA=1"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=8 HPA=1"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=4 HPA=1"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=4 HPA=1 HPNS=13.3"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=4 HPA=1 HPNS=4.0 FAST=1"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=2 HPA=1 HPNS=4.0"
+
 clean:
 	rm -rf build
 
-.PHONY: sim test test16 test128 clean
+.PHONY: sim test test16 test128 testhp clean

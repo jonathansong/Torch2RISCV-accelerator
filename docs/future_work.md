@@ -250,7 +250,77 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
    64 B per cycle.
    - Acceptance: timing closed; `bwtest` reaches at least today's 58 B per cycle;
      every model's logits byte-equal with v3.0's (E, L and `board_run.py llm`).
-4. **GEMV at 128 B per cycle.**
+
+   **Done 2026-12-22**, simpler than planned:
+   - **No reorder buffer, no ports by address.** `sa_ld` writes each beat by the
+     local address its burst remembers, and `sa_gemv`'s lanes keep per-strip partial
+     sums added at writeback, so any beat may arrive on any port in any order. The
+     round-robin dealing already skips a port whose AR is busy or whose queue is
+     full, so the slower HP1 / HP2 take fewer bursts.
+   - **All five channels cross**, not only the reads: a PS slave port has one clock.
+     `sa_axi_cdc` per port (`rtl/sysarray`), five `sa_afifo`s (Gray pointers, two-flop
+     synchronizers, LUTRAM): AR 16, R 32, AW 16, W 32, B 16 entries; the 250 MHz side's
+     reset follows `aresetn`, and while it is held R and B beats are taken and dropped.
+   - `sa_unit` `HP_ASYNC` with the pin `hp_aclk` (the m0–m3 interfaces' clock);
+     `build_bitstream.sh -hp_mhz 250` (suffix `_hp250`): `pl_clk1` for the DMA ports,
+     the CDC constraints set after synthesis (`set_max_delay -datapath_only` and a bus
+     skew per FIFO's Gray pointers, one `pl_clk1` period), `report_cdc` in the output.
+   - Simulation: `make testhp` (`tb_sa_axi_cdc`: random back-pressure on every channel,
+     data and order checked, 1.000 beat per 100 MHz cycle without back-pressure up to
+     400 ns of latency; `tb_sa_unit HPA=1` at port clocks of 3.7, 4.0 and 13.3 ns).
+   - Overlay `d16_100mhz_w128_p6_gemv_np4_m3hp0_rvhpc1_hp250_pcpi`: WNS +0.714 ns
+     (`pl_clk1` +1.100, crossings +1.886 / +2.253), 103,153 LUTs (+1,145), BRAM and
+     DSP unchanged; `report_cdc` no critical (CDC-15 RAM reads, CDC-6 Gray buses,
+     CDC-9 the reset synchronizer). PYNQ sets `pl_clk1` from the hwh (250.0 MHz read
+     back on the board).
+   - Board, against stage 2 the same day: `bwtest` the same (GEMV 64 KB 57.84 B per
+     cycle, 57.95 on stage 2; LD / ST 15.6–15.8); logits 17 / 17 for each dense model,
+     Granite 28 / 28; device cycles per decode step +0.02% to +0.15% (the FIFOs'
+     latency), decode ms per step unchanged (SmolLM2 37.7, Gemma 57.3, Qwen3 126.8,
+     Llama 216.0, Granite 112.2); `rvsched` 34.3 / 126.2 ms per step, PASS. Logs in
+     `build/stage3/`.
+   - `bwtest`'s 90% of 64 B per cycle is per command, not the ports: 64 KB is 1024
+     cycles at the peak, about 110 more are the command's start and writeback.
+4. **GEMV at 128 B per cycle.** RTL (2026-12-22), `GEMV = 2` (`-gemv 2`, needs
+   `-hp_mhz`; suffix `_gemv2`, CAPS bit 27):
+   - each port's R FIFO shows two beats (`sa_afifo` `R2`), and `sa_ld` hands a lane two
+     beats of one burst per cycle (k and k + 1 of one strip, k % 16 != 15 so that
+     x[k + 1] is in the same x word; otherwise one);
+   - a lane multiplies both (32 int8 products), adds the pairs and accumulates once
+     per cycle as before: no new x buffers, the writeback unchanged, the same int32
+     sums;
+   - `sa_ld` queues 16 bursts per port (8 before), and port 0's owner FIFO (LD or
+     the descriptor fetch) grows to 32 entries for it;
+   - simulation: `tb_sa_unit GEMV=2` passes at port clocks of 2.0 to 13.3 ns; with a
+     memory without gaps at 250 MHz (`FAST=1`) a 32 KB GEMV streams at 110 B per cycle
+     (59.4 with `GEMV = 1`), the rest its start and writeback.
+
+   **Done 2026-12-22.** Overlay `d16_100mhz_w128_p6_gemv2_np4_m3hp0_rvhpc1_hp250_pcpi`
+   (`... -gemv 2 -hp_mhz 250 -tag pcpi`): WNS +0.142 ns (`pl_clk1` +0.440), 109,986 LUTs
+   (93.9%, +6,833: the 64 new multipliers and their adders are in LUTs, as the 64 of
+   `GEMV = 1` were; DSP 349 unchanged), BRAM 138. It placed above openTARS's 108k.
+   `report_cdc`: besides stage 3's kinds, 3 CDC-11 (one replica of the reset flop
+   drives two ports' reset synchronizers, harmless: each port's bridge is on its own).
+   Board, the same runs as stage 3 the same day (logs `build/stage4/`):
+
+   | Decode | stage 3 (64 B / cycle) | stage 4 (128 B / cycle) | ×, ms per step (device) | predicted (device) | tok/s (v3.0) |
+   |---|---:|---:|---:|---:|---:|
+   | SmolLM2-135M | 37.7 ms | 27.7 ms | ×1.36 (×1.44) | ×1.39 | 36.1 (26.5) |
+   | Gemma-3-270M | 57.3 | 36.9 | ×1.55 (×1.62) | ×1.57 | 27.1 (17.4) |
+   | Qwen3-0.6B | 126.8 | 80.5 | ×1.58 (×1.61) | ×1.53 | 12.4 (7.89) |
+   | Llama-3.2-1B | 216.0 | 119.9 | ×1.80 (×1.82) | ×1.75 | 8.34 (4.63) |
+   | Granite-3.0-1B-A400M | 112.2 | 79.2 | ×1.42 (×1.47) | ≈ ×1.46 | 12.6 |
+
+   - Logits: 17 / 17 for each dense model, Granite 28 / 28, the same as v3.0's; `rvsched`
+     PASS (SmolLM2 24.2, Qwen3 79.9 ms per step, from 34.3 / 126.2).
+   - `bwtest` GEMV 64 KB: 631 cycles, 103.86 B per cycle (stage 3: 1131, 57.84); about
+     512 of them stream at 128 B per cycle, the rest is the command's start and
+     writeback. LD / ST unchanged.
+   - Granite's Top-k is unchanged (912k cycles per step); the rest of the runtime on the
+     ARM too (2.8–6.5 ms).
+   - Next on this path: the GEMV multipliers into DSPs (about 6k LUTs back, room for
+     the page table or W4A8), then the per-command overhead and H2 (§1, §1.4), now a
+     larger share of a step.
    - Functional simulator and `perf_model.py` with the port count as a parameter
      (`--gemv-ports 8` models it), the compiler's GEMV target, and the packing if it
      changes.

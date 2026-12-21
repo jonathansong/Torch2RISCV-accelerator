@@ -27,13 +27,21 @@
 // its beats to its own sa_gemv lane in the same cycle (g_valid / g_s / g_k),
 // as long as the x buffer is loaded (g_xready). The command is done when all
 // beats are taken and sa_gemv has written the results (!g_busy).
+//
+// RB = 2 (GEMV = 2, future_work.md §1.5 stage 4; the ports behind sa_axi_cdc
+// with R2): each port's R input also shows its next beat (m_rvalid1 ...), and
+// in mode GEMV a port hands two beats of one burst in a cycle (g_two: the
+// beats of k and k + 1 of one strip, with k not the last byte of an x word,
+// k % 16 != 15) when both are there. QD bursts outstanding per port.
 `timescale 1ns / 1ps
 `include "sa_macros.vh"
 
 module sa_ld #(
     parameter integer D      = 8,
     parameter integer NPORTS = 1,
-    parameter integer DMA_W  = 64                    // AXI data width: 64 or 128
+    parameter integer DMA_W  = 64,                   // AXI data width: 64 or 128
+    parameter integer RB     = 1,                    // GEMV beats per port and cycle: 1 or 2
+    parameter integer QD     = 8                     // outstanding bursts per port (power of 2)
 ) (
     input  wire                 clk,
     input  wire                 resetn,
@@ -68,6 +76,8 @@ module sa_ld #(
     output wire [NPORTS*DMA_W-1:0] g_data,
     output wire [NPORTS*3-1:0]  g_s,
     output wire [NPORTS*12-1:0] g_k,
+    output wire [NPORTS-1:0]    g_two,               // RB = 2: also the beat of k + 1
+    output wire [NPORTS*DMA_W-1:0] g_data1,
 
     output reg  [NPORTS*32-1:0] m_araddr,
     output reg  [NPORTS*8-1:0]  m_arlen,
@@ -78,16 +88,22 @@ module sa_ld #(
     input  wire [NPORTS-1:0]    m_rlast,
     input  wire [NPORTS-1:0]    m_rvalid,
     output wire [NPORTS-1:0]    m_rready,
+    // RB = 2: each port's second beat; m_rtake2 (with m_rready) takes both
+    input  wire [NPORTS*DMA_W-1:0] m_rdata1,
+    input  wire [NPORTS*2-1:0]  m_rresp1,
+    input  wire [NPORTS-1:0]    m_rlast1,
+    input  wire [NPORTS-1:0]    m_rvalid1,
+    output wire [NPORTS-1:0]    m_rtake2,
 
     // performance events: {AR stalled by the port, local write, command active};
     // perf_lanes: 8-byte lanes moved this cycle (LD_BEATS units)
     output wire [2:0]           perf_ev,
-    output wire [3:0]           perf_lanes
+    output wire [4:0]           perf_lanes            // up to 16 (RB = 2: 8 beats of 4 ports)
 );
     `include "sa_defs.vh"
     localparam integer LOGD = $clog2(D);
     localparam integer PB   = NPORTS > 1 ? $clog2(NPORTS) : 1;
-    localparam integer QD   = 8;                      // outstanding bursts per port
+    localparam integer QB   = $clog2(QD) + 1;         // queue pointer bits (modulo 2 QD)
     localparam integer BL   = DMA_W / 64;             // lanes per beat (1 or 2)
     localparam integer W2   = BL == 2;
 
@@ -100,7 +116,13 @@ module sa_ld #(
     wire [NPORTS*2-1:0]     i_rresp;
     genvar gs;
     generate
-        if (NPORTS > 1) begin : rsl
+        if (RB == 2) begin : rfifo                  // sa_axi_cdc's registered FIFO outputs
+            assign i_rvalid = m_rvalid;
+            assign i_rlast  = m_rlast;
+            assign i_rresp  = m_rresp;
+            assign i_rdata  = m_rdata;
+            assign m_rready = i_rready;
+        end else if (NPORTS > 1) begin : rsl
             for (gs = 0; gs < NPORTS; gs = gs + 1) begin : port
                 localparam integer RW = DMA_W + 3;
                 reg [RW-1:0] d0, d1;                // output, skid
@@ -159,6 +181,7 @@ module sa_ld #(
     reg         rerr;
     reg         gmode;            // the command is a GEMV
     wire [NPORTS-1:0] g_take;     // GEMV: beats taken this cycle, by port
+    wire [NPORTS-1:0] g_end;      // GEMV: ... the last of their burst among them
 
     assign cmd_ready = !active && resetn;
 
@@ -188,8 +211,8 @@ module sa_ld #(
     reg         q_tf    [0:NPORTS-1][0:QD-1];
     reg  [2:0]  q_s     [0:NPORTS-1][0:QD-1];    // GEMV: strip, first k
     reg  [11:0] q_k     [0:NPORTS-1][0:QD-1];
-    reg  [3:0]  q_wp    [0:NPORTS-1];
-    reg  [3:0]  q_rp    [0:NPORTS-1];
+    reg  [QB-1:0] q_wp  [0:NPORTS-1];
+    reg  [QB-1:0] q_rp  [0:NPORTS-1];
     wire [NPORTS-1:0] q_full, q_empty;
 
     reg  [PB-1:0] ar_rr;          // next port to issue on
@@ -201,8 +224,8 @@ module sa_ld #(
     genvar gp;
     generate
         for (gp = 0; gp < NPORTS; gp = gp + 1) begin : qst
-            // 4-bit difference: modulo-16 pointers (a 32-bit compare breaks on wrap)
-            wire [3:0] used = q_wp[gp] - q_rp[gp];
+            // QB-bit difference: modulo-2QD pointers (a 32-bit compare breaks on wrap)
+            wire [QB-1:0] used = q_wp[gp] - q_rp[gp];
             assign q_full[gp]  = used == QD;
             assign q_empty[gp] = used == 0;
         end
@@ -253,12 +276,12 @@ module sa_ld #(
                 m_arvalid[ar_rr]            <= 1;
                 m_araddr[32*ar_rr +: 32]    <= W2 ? {addr[31:4], 4'd0} : addr;
                 m_arlen[8*ar_rr +: 8]       <= nbeat - 1;
-                q_word[ar_rr][q_wp[ar_rr][2:0]] <= cur_word;
-                q_lane[ar_rr][q_wp[ar_rr][2:0]] <= cur_lane;
-                q_s0[ar_rr][q_wp[ar_rr][2:0]]   <= s0;
-                q_tf[ar_rr][q_wp[ar_rr][2:0]]   <= tfull;
-                q_s[ar_rr][q_wp[ar_rr][2:0]]    <= r[2:0];
-                q_k[ar_rr][q_wp[ar_rr][2:0]]    <= off[15:4];
+                q_word[ar_rr][q_wp[ar_rr][QB-2:0]] <= cur_word;
+                q_lane[ar_rr][q_wp[ar_rr][QB-2:0]] <= cur_lane;
+                q_s0[ar_rr][q_wp[ar_rr][QB-2:0]]   <= s0;
+                q_tf[ar_rr][q_wp[ar_rr][QB-2:0]]   <= tfull;
+                q_s[ar_rr][q_wp[ar_rr][QB-2:0]]    <= r[2:0];
+                q_k[ar_rr][q_wp[ar_rr][QB-2:0]]    <= off[15:4];
                 q_wp[ar_rr]                 <= q_wp[ar_rr] + 1;
                 issued                      <= issued + 1;
                 ar_rr <= ar_rr == NPORTS - 1 ? 0 : ar_rr + 1;
@@ -291,7 +314,7 @@ module sa_ld #(
             end
             if (r_take && i_rresp[2*r_sel +: 2] != 2'b00) rerr <= 1;
             for (p = 0; p < NPORTS; p = p + 1)
-                if (g_take[p] && i_rresp[2*p +: 2] != 2'b00) rerr <= 1;
+                if (g_take[p] && i_rresp[2*p +: 2] != 2'b00 || g_two[p] && m_rresp1[2*p +: 2] != 2'b00) rerr <= 1;
         end
     end
 
@@ -322,18 +345,24 @@ module sa_ld #(
     // mode GEMV: every port with a beat hands it to its lane, all in one cycle
     generate
         for (gp = 0; gp < NPORTS; gp = gp + 1) begin : gq
-            wire [2:0] hp = q_rp[gp][2:0];
+            wire [QB-2:0] hp = q_rp[gp][QB-2:0];
+            wire [11:0]   kh = q_k[gp][hp] + beat_idx[gp];
             assign g_take[gp] = gmode && active && g_xready && i_rvalid[gp] && !q_empty[gp];
             assign g_s[3*gp +: 3]    = q_s[gp][hp];
-            assign g_k[12*gp +: 12]  = q_k[gp][hp] + beat_idx[gp];
+            assign g_k[12*gp +: 12]  = kh;
+            // RB = 2: the burst's next beat too (same strip, k + 1 in the same x word)
+            assign g_two[gp]    = RB == 2 && g_take[gp] && m_rvalid1[gp] && !i_rlast[gp] && kh[3:0] != 4'hF;
+            assign m_rtake2[gp] = g_two[gp];
+            assign g_end[gp]    = g_two[gp] ? m_rlast1[gp] : i_rlast[gp];   // the burst's last beat taken
         end
     endgenerate
+    assign g_data1 = m_rdata1;
     assign g_valid = g_take;
     assign g_data  = i_rdata;
-    wire [15:0] h_word = q_word[r_sel][q_rp[r_sel][2:0]];
-    wire [7:0]  h_lane = q_lane[r_sel][q_rp[r_sel][2:0]];
-    wire        h_s0   = q_s0[r_sel][q_rp[r_sel][2:0]];
-    wire        h_tf   = q_tf[r_sel][q_rp[r_sel][2:0]];
+    wire [15:0] h_word = q_word[r_sel][q_rp[r_sel][QB-2:0]];
+    wire [7:0]  h_lane = q_lane[r_sel][q_rp[r_sel][QB-2:0]];
+    wire        h_s0   = q_s0[r_sel][q_rp[r_sel][QB-2:0]];
+    wire        h_tf   = q_tf[r_sel][q_rp[r_sel][QB-2:0]];
     wire        h_first = beat_idx[r_sel] == 0;
     wire        v0     = !(h_first && h_s0);                       // lower lane ours
     wire        v1     = W2 && !(i_rlast[r_sel] && !h_tf);         // upper lane ours
@@ -388,7 +417,7 @@ module sa_ld #(
     integer g_last, gl;           // GEMV: bursts finished this cycle
     always @* begin
         g_last = 0;
-        for (gl = 0; gl < NPORTS; gl = gl + 1) g_last = g_last + (g_take[gl] && i_rlast[gl]);
+        for (gl = 0; gl < NPORTS; gl = gl + 1) g_last = g_last + (g_take[gl] && g_end[gl]);
     end
 
     always @(posedge clk) begin
@@ -405,11 +434,11 @@ module sa_ld #(
             else if (gmode) completed <= completed + g_last;
             for (p = 0; p < NPORTS; p = p + 1)
                 if (g_take[p]) begin
-                    if (i_rlast[p]) begin
+                    if (g_end[p]) begin
                         beat_idx[p] <= 0;
                         q_rp[p]     <= q_rp[p] + 1;
                     end else
-                        beat_idx[p] <= beat_idx[p] + 1;
+                        beat_idx[p] <= beat_idx[p] + 1 + g_two[p];
                 end
             if (r_any && !r_take) begin
                 r_hold  <= 1;
@@ -432,8 +461,8 @@ module sa_ld #(
     integer g_n, gc;
     always @* begin
         g_n = 0;
-        for (gc = 0; gc < NPORTS; gc = gc + 1) g_n = g_n + g_take[gc];
+        for (gc = 0; gc < NPORTS; gc = gc + 1) g_n = g_n + g_take[gc] + g_two[gc];
     end
     assign perf_ev    = {|(m_arvalid & ~m_arready), lw_en || |g_take, active};
-    assign perf_lanes = (lw_en ? (lw_two ? 4'd2 : 4'd1) : 4'd0) + BL * g_n;
+    assign perf_lanes = (lw_en ? (lw_two ? 5'd2 : 5'd1) : 5'd0) + BL * g_n;
 endmodule

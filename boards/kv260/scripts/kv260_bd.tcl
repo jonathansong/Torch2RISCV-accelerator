@@ -5,7 +5,7 @@
 #
 # Sourced by build_bitstream.tcl (project already created, IP repository
 # registered; variables ::sa_d, ::sa_mhz, ::dma_w, ::vefp_nb, ::gemv, ::nports, ::m1_hp,
-# ::pico_port, ::dma_ports: the PS slave port of PicoRV32 and of m0, m1, ...).
+# ::pico_port, ::dma_ports, ::hp_mhz: the PS slave port of PicoRV32 and of m0, m1, ...).
 #
 #   zynq_ultra_ps_e_0   board preset (DDR4, MIO), then:
 #     M_AXI_HPM0_FPD    32-bit, ARM -> psAxiInterconnect -> program BRAM, interrupt controller
@@ -18,7 +18,10 @@
 #                       controller's S1 / S2; used non-coherently) or, -m3_port hp0, on HP0
 #                       with PicoRV32 moved to HPC0; -pico_port hpc1 puts PicoRV32 on HPC1
 #                       (with -m3_port hp0: the DMA on HP0-3, future_work.md §1.5)
-#     pl_clk0           ::sa_mhz MHz, the only PL clock (PicoRV32, accelerator, AXI)
+#     pl_clk0           ::sa_mhz MHz: PicoRV32, the accelerator, the ARM's AXI and, unless
+#                       ::hp_mhz, the DMA ports
+#     pl_clk1           ::hp_mhz MHz (-hp_mhz, future_work.md §1.5 stage 3): the DMA ports
+#                       (their PS slave ports and matmul_0/hp_aclk; sa_unit HP_ASYNC = 1)
 #     pl_ps_irq0[0]     the interrupt controller (PicoRV32 trap, matmul_0/notify_irq)
 #     emio_gpio_o[0]    RISC-V reset (1 = hold), as EMIO[0] on the Z1 (2 EMIO pins: xlslice needs >= 2)
 #   pico_processor_0    the Z1 hierarchy as is (pico_processor.tcl)
@@ -73,11 +76,15 @@ set_property -dict [list \
     CONFIG.PSU__FPGA_PL0_ENABLE {1} \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__SRCSEL {IOPLL} \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ $::sa_mhz \
-    CONFIG.PSU__FPGA_PL1_ENABLE {0} \
+    CONFIG.PSU__FPGA_PL1_ENABLE [expr {$::hp_mhz ? 1 : 0}] \
     CONFIG.PSU__USE__IRQ0 {1} \
     CONFIG.PSU__GPIO_EMIO__PERIPHERAL__ENABLE {1} \
     CONFIG.PSU__GPIO_EMIO__PERIPHERAL__IO {2} \
 ] $ps
+if {$::hp_mhz} {
+    set_property -dict [list CONFIG.PSU__CRL_APB__PL1_REF_CTRL__SRCSEL {IOPLL} \
+                             CONFIG.PSU__CRL_APB__PL1_REF_CTRL__FREQMHZ $::hp_mhz] $ps
+}
 
 # ---------------------------------------------------------------- PL cells
 set psAxiInterconnect [create_bd_cell -type ip -vlnv [ipdef axi_interconnect] psAxiInterconnect]
@@ -115,6 +122,7 @@ set_property -dict [list CONFIG.D $::sa_d \
                          CONFIG.VEFP_NB $::vefp_nb \
                          CONFIG.GEMV $::gemv \
                          CONFIG.NPORTS $::nports \
+                         CONFIG.HP_ASYNC [expr {$::hp_mhz ? 1 : 0}] \
                          CONFIG.SPAD_WORDS [expr {131072 / $::sa_d}] \
                          CONFIG.ACC_WORDS [expr {262144 / (4 * $::sa_d)}]] $matmul_0
 
@@ -132,15 +140,18 @@ foreach p $::dma_ports i [lsearch -all $::dma_ports *] {
     connect_bd_intf_net [get_bd_intf_pins matmul_0/m${i}_axi] [get_bd_intf_pins $ps/[ps_port $p intf]]
 }
 
-# the one PL clock
+# clocks: pl_clk0 for everything but, with ::hp_mhz, the DMA ports (pl_clk1)
+set dma_clks [concat [lmap p $::dma_ports {get_bd_pins $ps/[ps_port $p clk]}] [list [get_bd_pins matmul_0/hp_aclk]]]
 connect_bd_net [get_bd_pins $ps/pl_clk0] \
     [get_bd_pins $ps/maxihpm0_fpd_aclk] \
-    {*}[lmap p [concat [list $::pico_port] $::dma_ports] {get_bd_pins $ps/[ps_port $p clk]}] \
+    [get_bd_pins $ps/[ps_port $::pico_port clk]] \
+    {*}[if {$::hp_mhz} {list} else {set dma_clks}] \
     [get_bd_pins psAxiInterconnect/ACLK] [get_bd_pins psAxiInterconnect/S00_ACLK] \
     [get_bd_pins psAxiInterconnect/M00_ACLK] [get_bd_pins psAxiInterconnect/M01_ACLK] \
     [get_bd_pins psInterruptController/s_axi_aclk] [get_bd_pins porReset/slowest_sync_clk] \
     [get_bd_pins pico_processor_0/s_axi_aclk] [get_bd_pins pico_processor_0/riscv_clk] \
     [get_bd_pins matmul_0/aclk]
+if {$::hp_mhz} { connect_bd_net [get_bd_pins $ps/pl_clk1] {*}$dma_clks }
 
 # resets: power-on (PS pl_resetn0) for the ARM side; the RISC-V side's reset
 # also follows EMIO[0] (pico_processor's riscvReset, aux reset active high)

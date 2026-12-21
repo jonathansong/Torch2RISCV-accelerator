@@ -12,6 +12,11 @@
 //              flag is cleared by any write to SPAD_A (x_inval), conservative.
 //              Beats are held off (xready = 0) while it loads.
 //   lanes      beat -> x word read (1) -> 16 products (2) -> accumulate (3);
+//              TWO = 1 (GEMV = 2, future_work.md §1.5 stage 4): a lane also takes
+//              the beat of k + 1 of the same strip (b_two, b_data1; k % 16 != 15,
+//              so x[k + 1] is in the same x word): 32 products, the pairs summed
+//              (2b), one accumulation per cycle as before; int32 sums, exact in
+//              any order, so the results are those of one beat at a time;
 //              per lane acc[s] (S_MAX x D x int32); a strip's first beat on a
 //              lane overwrites instead of adding (touched mask), so no clear.
 //   writeback  after all S * K beats: per strip, the lanes' acc[s] summed
@@ -28,7 +33,8 @@ module sa_gemv #(
     parameter integer D   = 16,
     parameter integer NL  = 1,                       // lanes (= AXI read ports)
     parameter integer SAW = 13,
-    parameter integer CAW = 12
+    parameter integer CAW = 12,
+    parameter integer TWO = 0                        // 1: up to two beats per lane and cycle
 ) (
     input  wire                 clk,
     input  wire                 resetn,
@@ -49,6 +55,8 @@ module sa_gemv #(
     input  wire [NL*8*D-1:0]    b_data,
     input  wire [NL*3-1:0]      b_s,
     input  wire [NL*12-1:0]     b_k,
+    input  wire [NL-1:0]        b_two,               // TWO: b_data1 is the beat of k + 1
+    input  wire [NL*8*D-1:0]    b_data1,
 
     input  wire                 x_inval,             // a write to SPAD_A this cycle
 
@@ -115,6 +123,7 @@ module sa_gemv #(
 
     // ------------------------------------------------------------- lanes
     wire [NL-1:0]   l_done;                         // a beat accumulated this cycle
+    wire [NL-1:0]   l_done2;                        // ... and a second (TWO)
     wire [32*D-1:0] l_acc [0:NL-1];                 // acc[wb_s] of each lane (writeback)
     wire [NL-1:0]   l_tch;
     reg  [2:0]      wb_s;
@@ -127,29 +136,56 @@ module sa_gemv #(
             always @(posedge clk) if (ld_rv) xb[ld_wi] <= xr_data;
 
             // stage 1: x word read
-            reg           s1_v;
+            reg           s1_v, s1_two;
             reg [2:0]     s1_s;
             reg [3:0]     s1_b;
-            reg [8*D-1:0] s1_w, s1_x;
+            reg [8*D-1:0] s1_w, s1_w1, s1_x;
             always @(posedge clk) begin
-                s1_v <= resetn && b_valid[l] && xready;
-                s1_s <= b_s[3*l +: 3];
-                s1_b <= b_k[12*l +: 4];
-                s1_w <= b_data[8*D*l +: 8*D];
-                s1_x <= xb[b_k[12*l + 4 +: 8]];
+                s1_v   <= resetn && b_valid[l] && xready;
+                s1_two <= TWO != 0 && b_two[l];
+                s1_s   <= b_s[3*l +: 3];
+                s1_b   <= b_k[12*l +: 4];
+                s1_w   <= b_data[8*D*l +: 8*D];
+                s1_w1  <= TWO != 0 ? b_data1[8*D*l +: 8*D] : {8*D{1'b0}};
+                s1_x   <= xb[b_k[12*l + 4 +: 8]];
             end
             // stage 2: products
             wire signed [7:0] xk = s1_x[8*s1_b +: 8];
-            reg           s2_v;
+            reg           s2_v, s2_two;
             reg [2:0]     s2_s;
-            reg [16*D-1:0] s2_p;
-            for (j = 0; j < D; j = j + 1) begin : mul
-                wire signed [7:0] w8 = s1_w[8*j +: 8];
-                always @(posedge clk) s2_p[16*j +: 16] <= xk * w8;
-            end
-            always @(posedge clk) begin
-                s2_v <= resetn && s1_v;
-                s2_s <= s1_s;
+            reg [17*D-1:0] s2_p;                      // products (TWO: sums of two), 17 bits
+            if (TWO == 0) begin : one
+                for (j = 0; j < D; j = j + 1) begin : mul
+                    wire signed [7:0]  w8 = s1_w[8*j +: 8];
+                    wire signed [15:0] pr = xk * w8;
+                    always @(posedge clk) s2_p[17*j +: 17] <= {pr[15], pr};
+                end
+                always @(posedge clk) begin
+                    s2_v <= resetn && s1_v;
+                    s2_s <= s1_s;
+                    s2_two <= 0;
+                end
+            end else begin : two
+                // x[k + 1]: the next byte of the same word (zero when not two)
+                wire signed [7:0] xk1 = s1_two ? s1_x[8*(s1_b + 4'd1) +: 8] : 8'sd0;
+                reg           s2a_v, s2a_two;
+                reg [2:0]     s2a_s;
+                reg [32*D-1:0] s2a_p;                 // stage 2a: the two products
+                for (j = 0; j < D; j = j + 1) begin : mul
+                    wire signed [7:0] w8  = s1_w[8*j +: 8];
+                    wire signed [7:0] w81 = s1_w1[8*j +: 8];
+                    always @(posedge clk) begin
+                        s2a_p[32*j +: 16]      <= xk * w8;
+                        s2a_p[32*j + 16 +: 16] <= xk1 * w81;
+                    end
+                    // stage 2b: their sum
+                    wire signed [15:0] pa = s2a_p[32*j +: 16], pb = s2a_p[32*j + 16 +: 16];
+                    always @(posedge clk) s2_p[17*j +: 17] <= {pa[15], pa} + {pb[15], pb};
+                end
+                always @(posedge clk) begin
+                    s2a_v <= resetn && s1_v;  s2a_two <= s1_two;  s2a_s <= s1_s;
+                    s2_v  <= resetn && s2a_v; s2_two  <= s2a_two; s2_s  <= s2a_s;
+                end
             end
             // stage 3: accumulate (first beat of a strip on this lane: overwrite)
             reg [32*D-1:0] am [0:SMAX-1];
@@ -159,14 +195,15 @@ module sa_gemv #(
             wire [32*D-1:0] nxt;
             for (j = 0; j < D; j = j + 1) begin : add
                 assign nxt[32*j +: 32] = (tch[s2_s] ? cur[32*j +: 32] : 32'd0) +
-                                         {{16{s2_p[16*j + 15]}}, s2_p[16*j +: 16]};
+                                         {{15{s2_p[17*j + 16]}}, s2_p[17*j +: 17]};
             end
             always @(posedge clk) begin
                 if (s2_v) am[s2_s] <= nxt;
                 if (start) tch <= 0;
                 else if (s2_v) tch[s2_s] <= 1;
             end
-            assign l_done[l] = s2_v;
+            assign l_done[l]  = s2_v;
+            assign l_done2[l] = s2_v && s2_two;
             assign l_acc[l]  = cur;
             assign l_tch[l]  = tch[wb_s];
         end
@@ -201,7 +238,7 @@ module sa_gemv #(
     integer cnt;
     always @* begin
         cnt = 0;
-        for (n = 0; n < NL; n = n + 1) cnt = cnt + l_done[n];
+        for (n = 0; n < NL; n = n + 1) cnt = cnt + l_done[n] + l_done2[n];
     end
 
     always @(posedge clk) begin

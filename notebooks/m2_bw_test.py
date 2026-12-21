@@ -33,7 +33,8 @@ def main():
     for name, nbytes, cyc, bpc in res:
         if not cyc:
             continue                                   # (GEMV: the overlay has no GEMV unit)
-        peak = bw * (mm.nports if "GEMV" in name else 1)
+        # GEMV = 2 (future_work.md §1.5 stage 4): two beats per port and cycle
+        peak = bw * (mm.nports * (2 if mm.info.gemv == 2 else 1) if "GEMV" in name else 1)
         print(f"{name:44} {cyc:8d} {bpc:8.2f} {bpc * mm.riscv_hz / 1e6:8.1f} {100 * bpc / peak:9.1f}%"
               + (f" of {peak} B/c" if peak != bw else ""))
     print("stored data matches source" if copies_ok else "STORED DATA MISMATCH")

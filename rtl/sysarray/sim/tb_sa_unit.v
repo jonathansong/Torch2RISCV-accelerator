@@ -17,6 +17,9 @@ module tb_sa_unit;
     parameter  integer DMA_W = 64;                // GEN="D=16 DMA_W=128" (K2a)
     parameter  integer GEMV = 0;                  // GEN="D=16 DMA_W=128 GEMV=1" (K2b): LD mode GEMV
     parameter  integer NP = 1;                    // DMA ports (m0..m3): GEN="... NP=2" (K2b G3), NP=4 (G5)
+    parameter  integer HPA = 0;                   // GEN="... HPA=1": DMA ports on their own clock (sa_axi_cdc)
+    parameter  real    HPNS = 3.7;                // its period (ns): 3.7 is not a ratio of 10
+    parameter  integer FAST = 0;                  // 1: memory slaves without gaps (GEMV throughput)
     localparam integer BB = DMA_W / 8;            // bytes per beat
     localparam integer AW = 32 * D;               // widest local word (ACC)
 
@@ -30,6 +33,10 @@ module tb_sa_unit;
 
     reg aclk = 0, aresetn = 0;
     always #5 aclk = ~aclk;   // 100 MHz
+    // the DMA ports' clock (HPA = 1; the memory slaves run on it): HPNS ns
+    reg hclk = 0;
+    always #(HPNS / 2.0) hclk = ~hclk;
+    wire mclk = HPA ? hclk : aclk;
 
     // ------------------------------------------------------------- DUT
     reg  [7:0]  s_awaddr = 0, s_araddr = 0;
@@ -65,8 +72,8 @@ module tb_sa_unit;
     wire        pcpi_wr, pcpi_wait, pcpi_ready;
     wire [31:0] pcpi_rd;
 
-    sa_unit #(.D(D), .NPORTS(NP), .PERF(PERF), .DMA_W(DMA_W), .GEMV(GEMV)) dut (
-        .aclk(aclk), .aresetn(aresetn),
+    sa_unit #(.D(D), .NPORTS(NP), .PERF(PERF), .DMA_W(DMA_W), .GEMV(GEMV), .HP_ASYNC(HPA)) dut (
+        .aclk(aclk), .aresetn(aresetn), .hp_aclk(mclk),
         .s_axi_awaddr(s_awaddr), .s_axi_awvalid(s_awvalid), .s_axi_awready(s_awready),
         .s_axi_wdata(s_wdata), .s_axi_wstrb(4'hF), .s_axi_wvalid(s_wvalid), .s_axi_wready(s_wready),
         .s_axi_bresp(s_bresp), .s_axi_bvalid(s_bvalid), .s_axi_bready(s_bready),
@@ -170,7 +177,7 @@ module tb_sa_unit;
             // read channel
             initial begin : rd_slave
                 forever begin
-                    @(posedge aclk);
+                    @(posedge mclk);
                     if (m_arvalid[gp] && m_arready[gp]) begin
                         r_addr = m_araddr[32*gp +: 32];
                         r_len  = m_arlen[8*gp +: 8];
@@ -178,7 +185,7 @@ module tb_sa_unit;
                         rd_bursts = rd_bursts + 1;
                         #1 m_arready[gp] = 0;
                         for (rb = 0; rb <= r_len; rb = rb + 1) begin
-                            repeat (rnd(3)) @(posedge aclk);
+                            if (!FAST) repeat (rnd(3)) @(posedge mclk);
                             #1;
                             for (k = 0; k < BB; k = k + 1)
                                 m_rdata[DMA_W*gp + 8*k +: 8] = in_mem(r_addr + BB*rb + k, 1) ? mem[r_addr + BB*rb + k - MEM_BASE] : 8'hXX;
@@ -186,13 +193,13 @@ module tb_sa_unit;
                             m_rresp[2*gp +: 2]  = (inject_rresp && rb == (r_len < 3 ? r_len : 3)) ? 2'b10 : 2'b00;
                             m_rlast[gp]  = rb == r_len;
                             m_rvalid[gp] = 1;
-                            @(posedge aclk);
-                            while (!m_rready[gp]) @(posedge aclk);
+                            @(posedge mclk);
+                            while (!m_rready[gp]) @(posedge mclk);
                             #1 m_rvalid[gp] = 0;
                             m_rlast[gp] = 0;
                         end
                     end else begin
-                        #1 m_arready[gp] = rnd(3) != 0;
+                        #1 m_arready[gp] = FAST || rnd(3) != 0;
                     end
                 end
             end
@@ -200,7 +207,7 @@ module tb_sa_unit;
             // write channels
             initial begin : wr_slave
                 forever begin
-                    @(posedge aclk);
+                    @(posedge mclk);
                     if (m_wvalid[gp] && !m_awvalid[gp] && w_len === 8'hxx)
                         fail("W beat before any AW");
                     if (m_awvalid[gp] && m_awready[gp]) begin
@@ -210,10 +217,10 @@ module tb_sa_unit;
                         wr_bursts = wr_bursts + 1;
                         #1 m_awready[gp] = 0;
                         for (wb = 0; wb <= w_len; wb = wb + 1) begin
-                            repeat (rnd(3)) @(posedge aclk);
+                            repeat (rnd(3)) @(posedge mclk);
                             #1 m_wready[gp] = 1;
-                            @(posedge aclk);
-                            while (!m_wvalid[gp]) @(posedge aclk);
+                            @(posedge mclk);
+                            while (!m_wvalid[gp]) @(posedge mclk);
                             // 64-bit bus: every beat full; 128-bit: a first / last beat may be half
                             if (DMA_W == 64 ? m_wstrb[BB*gp +: BB] != 8'hFF : m_wstrb[BB*gp +: BB] == 0) fail("bad WSTRB");
                             if (m_wlast[gp] != (wb == w_len))    fail("WLAST on wrong beat");
@@ -221,11 +228,11 @@ module tb_sa_unit;
                                 if (m_wstrb[BB*gp + k]) mem[w_addr + BB*wb + k - MEM_BASE] = m_wdata[DMA_W*gp + 8*k +: 8];
                             #1 m_wready[gp] = 0;
                         end
-                        repeat (rnd(4)) @(posedge aclk);
+                        repeat (rnd(4)) @(posedge mclk);
                         #1 m_bresp[2*gp +: 2] = inject_bresp ? 2'b10 : 2'b00;
                         m_bvalid[gp] = 1;
-                        @(posedge aclk);
-                        while (!m_bready[gp]) @(posedge aclk);
+                        @(posedge mclk);
+                        while (!m_bready[gp]) @(posedge mclk);
                         #1 m_bvalid[gp] = 0;
                     end else begin
                         #1 m_awready[gp] = rnd(3) != 0;
@@ -1415,6 +1422,15 @@ module tb_sa_unit;
     // (docs/k2b_gemv_design.md §4). Without the unit, mode 2 is a SHAPE error.
     integer gemv_checks = 0, gx_reads = 0;
     always @(posedge aclk) if (dut.gx_en) gx_reads = gx_reads + 1;
+    // GEMV streaming: cycles the LD engine runs a GEMV, beats taken, two-beat takes (GEMV = 2)
+    integer g_cyc = 0, g_beats = 0, g_twos = 0, gb;
+    always @(posedge aclk) if (GEMV != 0 && dut.ld.gmode && dut.ld.active) begin
+        g_cyc = g_cyc + 1;
+        for (gb = 0; gb < NP; gb = gb + 1) begin
+            g_beats = g_beats + dut.ld.g_take[gb] + dut.ld.g_two[gb];
+            g_twos  = g_twos + dut.ld.g_two[gb];
+        end
+    end
     localparam [31:0] GW = MEM_BASE + 32'h34000, GX = MEM_BASE + 32'h3A000;
     task d_gemv(input [31:0] ddr, input integer c, input integer strips, input integer k,
                 input [31:0] pitch, input integer xw, input integer cs, input acc);
@@ -1500,8 +1516,10 @@ module tb_sa_unit;
                 d_end(0);
                 for (i = 0; i < 8 * 4112; i = i + 1)
                     if (i >= 8 * 1040) mem[GW - MEM_BASE + i] = $random(seed);
-                r0 = gx_reads;
+                r0 = gx_reads; r1 = g_cyc; r2 = g_beats;
                 submit(DL, 0); fence(0);
+                $display("TB   GEMV 8 strips x K = 256 (32 KB): %0d cycles, %.1f B/cycle (%0d two-beat takes so far)",
+                         g_cyc - r1, 16.0 * (g_beats - r2) / (g_cyc - r1), g_twos);
                 gemv_ref(GW, 64, 8, 256, 4096 + 16, 0);
                 gemv_check(CW/2 - 4, 8, 1, "GEMV: 8 strips, K = 256, across banks");
                 gemv_checks = gemv_checks + 1;
@@ -1978,8 +1996,8 @@ module tb_sa_unit;
         mat_op(F_RESET, 0, 0);
         // (funct7 = 1 uses all funct3 values: 5 mat_perf, 6 mat_submit, 7 mat_notify)
         expect_csr(8'h24, 32'h01E0_0000 + (PERF != 0 ? 32'h0010_0000 : 32'd0) + (GEMV ? 32'h0600_0000 : 32'd0) +
-                   NP * 32'h0001_0000 + D * 256 + D,
-                   "CAPS");     // [26] GEMV over PCPI, [25] GEMV, [24] command ext., [23] fp32 VE, [22] notify, [21] desc, [20] perf, 1 port, VL = D, D
+                   (GEMV == 2 ? 32'h0800_0000 : 32'd0) + NP * 32'h0001_0000 + D * 256 + D,
+                   "CAPS");     // [27] GEMV two beats per port, [26] GEMV over PCPI, [25] GEMV, [24] command ext., [23] fp32 VE, [22] notify, [21] desc, [20] perf, 1 port, VL = D, D
         csr_read(8'h28, ext_rd);
         if (ext_rd[0] !== 1'b1 || ext_rd[1] !== 1'b0) fail("EXT_STATUS not idle/ok at the end");
 

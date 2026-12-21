@@ -2,7 +2,8 @@
 // (docs/double_buffer_design.md). M1 configuration: D = 8, one DMA port.
 //
 //   s_axi       legacy CSRs (Phase 2 map + CAPS / EXT_STATUS)
-//   m0..3_axi   DMA masters (NPORTS used, the rest tied off) -> the PS's HP / HPC ports
+//   m0..3_axi   DMA masters (NPORTS used, the rest tied off) -> the PS's HP / HPC ports;
+//               HP_ASYNC: on their own clock hp_aclk, through sa_axi_cdc
 //   pcpi        custom-0 instructions: funct7 = 0 legacy, funct7 = 1 new ISA
 //
 // Engines: LD (DDR -> SPAD/ACC), ST (SPAD/ACC -> DDR), EX (array),
@@ -21,10 +22,15 @@ module sa_unit #(
     parameter integer PERF       = 1,                 // performance counters (0: removed)
     parameter integer DMA_W      = 64,                // DMA masters' data width: 64 or 128 (K2a)
     parameter integer VEFP_NB    = 8,                 // fp VE: batched special functions (P6; 0: off)
-    parameter integer GEMV       = 0                  // LD mode GEMV, sa_gemv (K2b; D = 16, DMA_W = 128)
+    parameter integer GEMV       = 0,                 // LD mode GEMV, sa_gemv (K2b; D = 16, DMA_W = 128);
+                                                      // 2: two beats per port and cycle (needs HP_ASYNC)
+    parameter integer HP_ASYNC   = 0                  // 1: m0..m3 on hp_aclk through sa_axi_cdc (future_work.md §1.5)
 ) (
-    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK", X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m0_axi:m1_axi:m2_axi:m3_axi, ASSOCIATED_RESET aresetn" *)
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK", X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi, ASSOCIATED_RESET aresetn" *)
     input  wire        aclk,
+    // the DMA ports' clock: aclk itself (HP_ASYNC = 0) or the PS HP ports' own (pl_clk1)
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 hp_aclk CLK", X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m0_axi:m1_axi:m2_axi:m3_axi" *)
+    input  wire        hp_aclk,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 aresetn RST", X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
     input  wire        aresetn,
 
@@ -333,6 +339,31 @@ module sa_unit #(
     localparam integer CAW = $clog2(ACC_WORDS);
     wire resetn = aresetn;
 
+    // DMA port i as the engines see it (aclk); the m<i>_axi pins are these
+    // directly or, HP_ASYNC, through sa_axi_cdc on hp_aclk (end of the module)
+    wire [31:0] c0_araddr, c0_awaddr;  wire [7:0] c0_arlen, c0_awlen;
+    wire c0_arvalid, c0_arready, c0_rlast, c0_rvalid, c0_rready, c0_awvalid, c0_awready;
+    wire c0_wlast, c0_wvalid, c0_wready, c0_bvalid, c0_bready;  wire [1:0] c0_rresp, c0_bresp;
+    wire [DMA_W-1:0] c0_rdata, c0_wdata;  wire [DMA_W/8-1:0] c0_wstrb;
+    wire [31:0] c1_araddr, c1_awaddr;  wire [7:0] c1_arlen, c1_awlen;
+    wire c1_arvalid, c1_arready, c1_rlast, c1_rvalid, c1_rready, c1_awvalid, c1_awready;
+    wire c1_wlast, c1_wvalid, c1_wready, c1_bvalid, c1_bready;  wire [1:0] c1_rresp, c1_bresp;
+    wire [DMA_W-1:0] c1_rdata, c1_wdata;  wire [DMA_W/8-1:0] c1_wstrb;
+    wire [31:0] c2_araddr, c2_awaddr;  wire [7:0] c2_arlen, c2_awlen;
+    wire c2_arvalid, c2_arready, c2_rlast, c2_rvalid, c2_rready, c2_awvalid, c2_awready;
+    wire c2_wlast, c2_wvalid, c2_wready, c2_bvalid, c2_bready;  wire [1:0] c2_rresp, c2_bresp;
+    wire [DMA_W-1:0] c2_rdata, c2_wdata;  wire [DMA_W/8-1:0] c2_wstrb;
+    wire [31:0] c3_araddr, c3_awaddr;  wire [7:0] c3_arlen, c3_awlen;
+    wire c3_arvalid, c3_arready, c3_rlast, c3_rvalid, c3_rready, c3_awvalid, c3_awready;
+    wire c3_wlast, c3_wvalid, c3_wready, c3_bvalid, c3_bready;  wire [1:0] c3_rresp, c3_bresp;
+    wire [DMA_W-1:0] c3_rdata, c3_wdata;  wire [DMA_W/8-1:0] c3_wstrb;
+    // GEMV = 2: each port's second R beat (sa_axi_cdc R2)
+    wire [DMA_W-1:0] c0_rdata1;  wire [1:0] c0_rresp1;  wire c0_rlast1, c0_rvalid1, c0_rtake2;
+    wire [DMA_W-1:0] c1_rdata1;  wire [1:0] c1_rresp1;  wire c1_rlast1, c1_rvalid1, c1_rtake2;
+    wire [DMA_W-1:0] c2_rdata1;  wire [1:0] c2_rresp1;  wire c2_rlast1, c2_rvalid1, c2_rtake2;
+    wire [DMA_W-1:0] c3_rdata1;  wire [1:0] c3_rresp1;  wire c3_rlast1, c3_rvalid1, c3_rtake2;
+    localparam integer G2 = GEMV == 2;
+
     // --------------------------------------------------- command sources
     wire                 p_valid, p_ready, l_valid, f_valid, f_ready;
     wire [PKT_W-1:0]     p_pkt, l_pkt, f_pkt;
@@ -363,7 +394,8 @@ module sa_unit #(
     wire [1:0]  pcpi_ev;
     wire [3:0]  ex_ev, ve_ev;
     wire [2:0]  ld_ev, st_ev;
-    wire [3:0]  ld_lanes, st_lanes;            // 8-byte lanes moved per cycle (128-bit beats, ports)
+    wire [4:0]  ld_lanes;                      // (up to 16: GEMV = 2)
+    wire [3:0]  st_lanes;            // 8-byte lanes moved per cycle (128-bit beats, ports)
     wire        perf_pctl_we, perf_cctl_we, perf_en;
     wire [1:0]  perf_pctl, perf_cctl;
     wire [4:0]  perf_prsel, perf_crsel;
@@ -421,7 +453,7 @@ module sa_unit #(
         .st_addr(desc_addr), .st_done(desc_done), .st_status(desc_status),
         .st_err_idx(desc_err_idx), .st_exec(desc_exec),
         .ar_addr(f_araddr), .ar_valid(f_arvalid), .ar_ready(f_arready),
-        .r_data(m0_axi_rdata), .r_resp(m0_axi_rresp), .r_last(m0_axi_rlast),
+        .r_data(c0_rdata), .r_resp(c0_rresp), .r_last(c0_rlast),
         .r_valid(f_rvalid), .r_ready(f_rready),
         .perf_ev(fetch_ev));
 
@@ -464,7 +496,7 @@ module sa_unit #(
              sched_ev[3:0],                      // 1..4 CMD_LD/ST/EX/VE
              1'b1}),                             // 0 CYCLES
         // LD_BEATS (19) / ST_BEATS (22) count 8-byte lanes (two per 128-bit beat, all ports)
-        .evx({{4*(PERF_NCNT-23){1'b0}}, st_lanes - 4'd1, 8'd0, ld_lanes - 4'd1, {4*19{1'b0}}}),
+        .evx({{4*(PERF_NCNT-23){1'b0}}, st_lanes - 4'd1, 8'd0, ld_lanes[3:0] - 4'd1, {4*19{1'b0}}}),
         .ctl_we_a(perf_pctl_we), .ctl_a(perf_pctl), .ctl_we_b(perf_cctl_we), .ctl_b(perf_cctl),
         .en(perf_en),
         .rsel_a(perf_prsel), .rdata_a(perf_prdata), .rsel_b(perf_crsel), .rdata_b(perf_crdata));
@@ -477,6 +509,9 @@ module sa_unit #(
     wire [NPORTS*DMA_W-1:0] rdata, wdata;
     wire [NPORTS*DMA_W/8-1:0] wstrb;
     wire [NPORTS*2-1:0]  rresp, bresp;
+    wire [NPORTS*DMA_W-1:0] rdata1;                  // GEMV = 2: the second beat of each port
+    wire [NPORTS*2-1:0]  rresp1;
+    wire [NPORTS-1:0]    rlast1, rvalid1, rtake2;
 
     // LD mode GEMV: the weight beats go to sa_gemv (below)
     wire                 g_xready, g_busy;
@@ -484,14 +519,18 @@ module sa_unit #(
     wire [NPORTS*DMA_W-1:0] g_data;
     wire [NPORTS*3-1:0]  g_s;
     wire [NPORTS*12-1:0] g_k;
+    wire [NPORTS-1:0]    g_two;
+    wire [NPORTS*DMA_W-1:0] g_data1;
 
-    sa_ld #(.D(D), .NPORTS(NPORTS), .DMA_W(DMA_W)) ld (
+    sa_ld #(.D(D), .NPORTS(NPORTS), .DMA_W(DMA_W), .RB(G2 ? 2 : 1), .QD(G2 ? 16 : 8)) ld (
         .clk(aclk), .resetn(resetn), .cmd_valid(ld_v), .cmd_ready(ld_r),
         .cmd_ddr(ld_pkt[33:2]), .cmd_mem(ld_pkt[65:62]), .cmd_word(ld_pkt[49:34]),
         .cmd_rows(ld_pkt[81:66]), .cmd_row_bytes(ld_pkt[97:82]), .cmd_pitch(ld_pkt[129:98]),
         .cmd_mode(ld_pkt[131:130]), .done(ld_done), .err(ld_err), .busy(),
         .lw_en(lw_en), .lw_mem(lw_mem), .lw_word(lw_word), .lw_lane(lw_lane), .lw_two(lw_two), .lw_data(lw_data),
         .g_xready(g_xready), .g_busy(g_busy), .g_valid(g_valid), .g_data(g_data), .g_s(g_s), .g_k(g_k),
+        .g_two(g_two), .g_data1(g_data1),
+        .m_rdata1(rdata1), .m_rresp1(rresp1), .m_rlast1(rlast1), .m_rvalid1(rvalid1), .m_rtake2(rtake2),
         .m_araddr(araddr), .m_arlen(arlen), .m_arvalid(arvalid), .m_arready(arready),
         .m_rdata(rdata), .m_rresp(rresp), .m_rlast(rlast), .m_rvalid(rvalid), .m_rready(rready),
         .perf_ev(ld_ev), .perf_lanes(ld_lanes));
@@ -606,13 +645,16 @@ module sa_unit #(
         if (D != 16 || DMA_W != 128) begin : bad
             initial $fatal(1, "sa_unit: GEMV needs D = 16 and DMA_W = 128");
         end
-        sa_gemv #(.D(D), .NL(NPORTS), .SAW(SAW), .CAW(CAW)) gemv (
+        if (G2 && !HP_ASYNC) begin : bad2
+            initial $fatal(1, "sa_unit: GEMV = 2 needs HP_ASYNC = 1");
+        end
+        sa_gemv #(.D(D), .NL(NPORTS), .SAW(SAW), .CAW(CAW), .TWO(G2)) gemv (
             .clk(aclk), .resetn(resetn),
             .start(ld_v && ld_r && ld_pkt[131:130] == MODE_GEMV),
             .cmd_xword(ld_pkt[148:133]), .cmd_c(ld_pkt[49:34]), .cmd_strips(ld_pkt[81:66]),
             .cmd_rb(ld_pkt[97:82]), .cmd_cstep(ld_pkt[156:149]), .cmd_acc(ld_pkt[157]),
             .busy(g_busy), .xready(g_xready),
-            .b_valid(g_valid), .b_data(g_data), .b_s(g_s), .b_k(g_k),
+            .b_valid(g_valid), .b_data(g_data), .b_s(g_s), .b_k(g_k), .b_two(g_two), .b_data1(g_data1),
             .x_inval(g_xinval),
             .xr_en(gx_en), .xr_addr(gx_addr), .xr_data(spad_a_r0),
             .c_en(gc_en), .c_we(gc_we), .c_addr(gc_addr), .c_din(gc_din), .c_dout(acc_r0));
@@ -672,52 +714,56 @@ module sa_unit #(
     // (no AXI IDs, so bursts return in order).
     reg        ar_lock, ar_lock_f;
     wire       ar_f = ar_lock ? ar_lock_f : f_arvalid;     // grant to the fetch unit
-    reg  [15:0] own;                                       // owner of each burst in flight (1 = fetch)
-    reg  [4:0]  own_wp, own_rp;
-    wire        own_f = own[own_rp[3:0]];
+    // (32 entries: up to QD = 16 LD bursts (GEMV = 2) and 4 of the fetch unit in flight)
+    reg  [31:0] own;                                       // owner of each burst in flight (1 = fetch)
+    reg  [5:0]  own_wp, own_rp;
+    wire        own_f = own[own_rp[4:0]];
     always @(posedge aclk) begin
         if (!resetn) begin
             ar_lock <= 0; own_wp <= 0; own_rp <= 0;
         end else begin
-            if (m0_axi_arvalid && !m0_axi_arready) begin ar_lock <= 1; ar_lock_f <= ar_f; end
+            if (c0_arvalid && !c0_arready) begin ar_lock <= 1; ar_lock_f <= ar_f; end
             else                                         ar_lock <= 0;
-            if (m0_axi_arvalid && m0_axi_arready) begin
-                own[own_wp[3:0]] <= ar_f;
+            if (c0_arvalid && c0_arready) begin
+                own[own_wp[4:0]] <= ar_f;
                 own_wp <= own_wp + 1;
             end
-            if (m0_axi_rvalid && m0_axi_rready && m0_axi_rlast) own_rp <= own_rp + 1;
+            if (c0_rvalid && c0_rready && (c0_rtake2 ? c0_rlast1 : c0_rlast)) own_rp <= own_rp + 1;
         end
     end
-    assign f_arready = ar_f && m0_axi_arready;
-    assign f_rvalid  = m0_axi_rvalid && own_f;
+    assign f_arready = ar_f && c0_arready;
+    assign f_rvalid  = c0_rvalid && own_f;
 
     generate if (NPORTS > 0) begin : port0
-        assign m0_axi_araddr  = ar_f ? f_araddr : araddr[32*0 +: 32];
-        assign m0_axi_arlen   = ar_f ? 512 / DMA_W - 1 : arlen[8*0 +: 8];   // a descriptor: 64 bytes
-        assign m0_axi_arvalid = ar_f ? f_arvalid : arvalid[0];
-        assign arready[0]     = !ar_f && m0_axi_arready;
-        assign rdata[DMA_W*0 +: DMA_W] = m0_axi_rdata;
-        assign rresp[2*0 +: 2]   = m0_axi_rresp;
-        assign rlast[0]       = m0_axi_rlast;
-        assign rvalid[0]      = m0_axi_rvalid && !own_f;
-        assign m0_axi_rready  = own_f ? f_rready : rready[0];
-        assign m0_axi_awaddr  = awaddr[32*0 +: 32];
-        assign m0_axi_awlen   = awlen[8*0 +: 8];
-        assign m0_axi_awvalid = awvalid[0];
-        assign awready[0]     = m0_axi_awready;
-        assign m0_axi_wdata   = wdata[DMA_W*0 +: DMA_W];
-        assign m0_axi_wstrb   = wstrb[DMA_W/8*0 +: DMA_W/8];
-        assign m0_axi_wlast   = wlast[0];
-        assign m0_axi_wvalid  = wvalid[0];
-        assign wready[0]      = m0_axi_wready;
-        assign bresp[2*0 +: 2]   = m0_axi_bresp;
-        assign bvalid[0]      = m0_axi_bvalid;
-        assign m0_axi_bready  = bready[0];
+        assign c0_araddr  = ar_f ? f_araddr : araddr[32*0 +: 32];
+        assign c0_arlen   = ar_f ? 512 / DMA_W - 1 : arlen[8*0 +: 8];   // a descriptor: 64 bytes
+        assign c0_arvalid = ar_f ? f_arvalid : arvalid[0];
+        assign arready[0]     = !ar_f && c0_arready;
+        assign rdata[DMA_W*0 +: DMA_W] = c0_rdata;
+        assign rresp[2*0 +: 2]   = c0_rresp;
+        assign rlast[0]       = c0_rlast;
+        assign rvalid[0]      = c0_rvalid && !own_f;
+        assign c0_rready  = own_f ? f_rready : rready[0];
+        assign rdata1[DMA_W*0 +: DMA_W] = c0_rdata1;  assign rresp1[2*0 +: 2] = c0_rresp1;
+        assign rlast1[0] = c0_rlast1;  assign rvalid1[0] = c0_rvalid1 && !own_f;
+        assign c0_rtake2 = !own_f && rtake2[0];
+        assign c0_awaddr  = awaddr[32*0 +: 32];
+        assign c0_awlen   = awlen[8*0 +: 8];
+        assign c0_awvalid = awvalid[0];
+        assign awready[0]     = c0_awready;
+        assign c0_wdata   = wdata[DMA_W*0 +: DMA_W];
+        assign c0_wstrb   = wstrb[DMA_W/8*0 +: DMA_W/8];
+        assign c0_wlast   = wlast[0];
+        assign c0_wvalid  = wvalid[0];
+        assign wready[0]      = c0_wready;
+        assign bresp[2*0 +: 2]   = c0_bresp;
+        assign bvalid[0]      = c0_bvalid;
+        assign c0_bready  = bready[0];
     end else begin : tie0
-        assign m0_axi_araddr = 0; assign m0_axi_arlen = 0; assign m0_axi_arvalid = 0;
-        assign m0_axi_rready = 0; assign m0_axi_awaddr = 0; assign m0_axi_awlen = 0;
-        assign m0_axi_awvalid = 0; assign m0_axi_wdata = 0; assign m0_axi_wlast = 0; assign m0_axi_wstrb = 0;
-        assign m0_axi_wvalid = 0; assign m0_axi_bready = 0;
+        assign c0_araddr = 0; assign c0_arlen = 0; assign c0_arvalid = 0;
+        assign c0_rready = 0; assign c0_awaddr = 0; assign c0_awlen = 0;
+        assign c0_awvalid = 0; assign c0_wdata = 0; assign c0_wlast = 0; assign c0_wstrb = 0;
+        assign c0_wvalid = 0; assign c0_bready = 0; assign c0_rtake2 = 0;
     end endgenerate
     assign m0_axi_arsize  = DMA_W == 128 ? 3'd4 : 3'd3;                  // DMA_W-bit beats
     assign m0_axi_awsize  = DMA_W == 128 ? 3'd4 : 3'd3;
@@ -726,32 +772,35 @@ module sa_unit #(
     assign m0_axi_arprot  = 3'b000;  assign m0_axi_awprot  = 3'b000;
 
     generate if (NPORTS > 1) begin : port1
-        assign m1_axi_araddr  = araddr[32*1 +: 32];
-        assign m1_axi_arlen   = arlen[8*1 +: 8];
-        assign m1_axi_arvalid = arvalid[1];
-        assign arready[1]     = m1_axi_arready;
-        assign rdata[DMA_W*1 +: DMA_W] = m1_axi_rdata;
-        assign rresp[2*1 +: 2]   = m1_axi_rresp;
-        assign rlast[1]       = m1_axi_rlast;
-        assign rvalid[1]      = m1_axi_rvalid;
-        assign m1_axi_rready  = rready[1];
-        assign m1_axi_awaddr  = awaddr[32*1 +: 32];
-        assign m1_axi_awlen   = awlen[8*1 +: 8];
-        assign m1_axi_awvalid = awvalid[1];
-        assign awready[1]     = m1_axi_awready;
-        assign m1_axi_wdata   = wdata[DMA_W*1 +: DMA_W];
-        assign m1_axi_wstrb   = wstrb[DMA_W/8*1 +: DMA_W/8];
-        assign m1_axi_wlast   = wlast[1];
-        assign m1_axi_wvalid  = wvalid[1];
-        assign wready[1]      = m1_axi_wready;
-        assign bresp[2*1 +: 2]   = m1_axi_bresp;
-        assign bvalid[1]      = m1_axi_bvalid;
-        assign m1_axi_bready  = bready[1];
+        assign c1_araddr  = araddr[32*1 +: 32];
+        assign c1_arlen   = arlen[8*1 +: 8];
+        assign c1_arvalid = arvalid[1];
+        assign arready[1]     = c1_arready;
+        assign rdata[DMA_W*1 +: DMA_W] = c1_rdata;
+        assign rresp[2*1 +: 2]   = c1_rresp;
+        assign rlast[1]       = c1_rlast;
+        assign rvalid[1]      = c1_rvalid;
+        assign c1_rready  = rready[1];
+        assign rdata1[DMA_W*1 +: DMA_W] = c1_rdata1;  assign rresp1[2*1 +: 2] = c1_rresp1;
+        assign rlast1[1] = c1_rlast1;  assign rvalid1[1] = c1_rvalid1;
+        assign c1_rtake2 = rtake2[1];
+        assign c1_awaddr  = awaddr[32*1 +: 32];
+        assign c1_awlen   = awlen[8*1 +: 8];
+        assign c1_awvalid = awvalid[1];
+        assign awready[1]     = c1_awready;
+        assign c1_wdata   = wdata[DMA_W*1 +: DMA_W];
+        assign c1_wstrb   = wstrb[DMA_W/8*1 +: DMA_W/8];
+        assign c1_wlast   = wlast[1];
+        assign c1_wvalid  = wvalid[1];
+        assign wready[1]      = c1_wready;
+        assign bresp[2*1 +: 2]   = c1_bresp;
+        assign bvalid[1]      = c1_bvalid;
+        assign c1_bready  = bready[1];
     end else begin : tie1
-        assign m1_axi_araddr = 0; assign m1_axi_arlen = 0; assign m1_axi_arvalid = 0;
-        assign m1_axi_rready = 0; assign m1_axi_awaddr = 0; assign m1_axi_awlen = 0;
-        assign m1_axi_awvalid = 0; assign m1_axi_wdata = 0; assign m1_axi_wlast = 0; assign m1_axi_wstrb = 0;
-        assign m1_axi_wvalid = 0; assign m1_axi_bready = 0;
+        assign c1_araddr = 0; assign c1_arlen = 0; assign c1_arvalid = 0;
+        assign c1_rready = 0; assign c1_awaddr = 0; assign c1_awlen = 0;
+        assign c1_awvalid = 0; assign c1_wdata = 0; assign c1_wlast = 0; assign c1_wstrb = 0;
+        assign c1_wvalid = 0; assign c1_bready = 0; assign c1_rtake2 = 0;
     end endgenerate
     assign m1_axi_arsize  = DMA_W == 128 ? 3'd4 : 3'd3;                  // DMA_W-bit beats
     assign m1_axi_awsize  = DMA_W == 128 ? 3'd4 : 3'd3;
@@ -760,32 +809,35 @@ module sa_unit #(
     assign m1_axi_arprot  = 3'b000;  assign m1_axi_awprot  = 3'b000;
 
     generate if (NPORTS > 2) begin : port2
-        assign m2_axi_araddr  = araddr[32*2 +: 32];
-        assign m2_axi_arlen   = arlen[8*2 +: 8];
-        assign m2_axi_arvalid = arvalid[2];
-        assign arready[2]     = m2_axi_arready;
-        assign rdata[DMA_W*2 +: DMA_W] = m2_axi_rdata;
-        assign rresp[2*2 +: 2]   = m2_axi_rresp;
-        assign rlast[2]       = m2_axi_rlast;
-        assign rvalid[2]      = m2_axi_rvalid;
-        assign m2_axi_rready  = rready[2];
-        assign m2_axi_awaddr  = awaddr[32*2 +: 32];
-        assign m2_axi_awlen   = awlen[8*2 +: 8];
-        assign m2_axi_awvalid = awvalid[2];
-        assign awready[2]     = m2_axi_awready;
-        assign m2_axi_wdata   = wdata[DMA_W*2 +: DMA_W];
-        assign m2_axi_wstrb   = wstrb[DMA_W/8*2 +: DMA_W/8];
-        assign m2_axi_wlast   = wlast[2];
-        assign m2_axi_wvalid  = wvalid[2];
-        assign wready[2]      = m2_axi_wready;
-        assign bresp[2*2 +: 2]   = m2_axi_bresp;
-        assign bvalid[2]      = m2_axi_bvalid;
-        assign m2_axi_bready  = bready[2];
+        assign c2_araddr  = araddr[32*2 +: 32];
+        assign c2_arlen   = arlen[8*2 +: 8];
+        assign c2_arvalid = arvalid[2];
+        assign arready[2]     = c2_arready;
+        assign rdata[DMA_W*2 +: DMA_W] = c2_rdata;
+        assign rresp[2*2 +: 2]   = c2_rresp;
+        assign rlast[2]       = c2_rlast;
+        assign rvalid[2]      = c2_rvalid;
+        assign c2_rready  = rready[2];
+        assign rdata1[DMA_W*2 +: DMA_W] = c2_rdata1;  assign rresp1[2*2 +: 2] = c2_rresp1;
+        assign rlast1[2] = c2_rlast1;  assign rvalid1[2] = c2_rvalid1;
+        assign c2_rtake2 = rtake2[2];
+        assign c2_awaddr  = awaddr[32*2 +: 32];
+        assign c2_awlen   = awlen[8*2 +: 8];
+        assign c2_awvalid = awvalid[2];
+        assign awready[2]     = c2_awready;
+        assign c2_wdata   = wdata[DMA_W*2 +: DMA_W];
+        assign c2_wstrb   = wstrb[DMA_W/8*2 +: DMA_W/8];
+        assign c2_wlast   = wlast[2];
+        assign c2_wvalid  = wvalid[2];
+        assign wready[2]      = c2_wready;
+        assign bresp[2*2 +: 2]   = c2_bresp;
+        assign bvalid[2]      = c2_bvalid;
+        assign c2_bready  = bready[2];
     end else begin : tie2
-        assign m2_axi_araddr = 0; assign m2_axi_arlen = 0; assign m2_axi_arvalid = 0;
-        assign m2_axi_rready = 0; assign m2_axi_awaddr = 0; assign m2_axi_awlen = 0;
-        assign m2_axi_awvalid = 0; assign m2_axi_wdata = 0; assign m2_axi_wlast = 0; assign m2_axi_wstrb = 0;
-        assign m2_axi_wvalid = 0; assign m2_axi_bready = 0;
+        assign c2_araddr = 0; assign c2_arlen = 0; assign c2_arvalid = 0;
+        assign c2_rready = 0; assign c2_awaddr = 0; assign c2_awlen = 0;
+        assign c2_awvalid = 0; assign c2_wdata = 0; assign c2_wlast = 0; assign c2_wstrb = 0;
+        assign c2_wvalid = 0; assign c2_bready = 0; assign c2_rtake2 = 0;
     end endgenerate
     assign m2_axi_arsize  = DMA_W == 128 ? 3'd4 : 3'd3;                  // DMA_W-bit beats
     assign m2_axi_awsize  = DMA_W == 128 ? 3'd4 : 3'd3;
@@ -794,36 +846,204 @@ module sa_unit #(
     assign m2_axi_arprot  = 3'b000;  assign m2_axi_awprot  = 3'b000;
 
     generate if (NPORTS > 3) begin : port3
-        assign m3_axi_araddr  = araddr[32*3 +: 32];
-        assign m3_axi_arlen   = arlen[8*3 +: 8];
-        assign m3_axi_arvalid = arvalid[3];
-        assign arready[3]     = m3_axi_arready;
-        assign rdata[DMA_W*3 +: DMA_W] = m3_axi_rdata;
-        assign rresp[2*3 +: 2]   = m3_axi_rresp;
-        assign rlast[3]       = m3_axi_rlast;
-        assign rvalid[3]      = m3_axi_rvalid;
-        assign m3_axi_rready  = rready[3];
-        assign m3_axi_awaddr  = awaddr[32*3 +: 32];
-        assign m3_axi_awlen   = awlen[8*3 +: 8];
-        assign m3_axi_awvalid = awvalid[3];
-        assign awready[3]     = m3_axi_awready;
-        assign m3_axi_wdata   = wdata[DMA_W*3 +: DMA_W];
-        assign m3_axi_wstrb   = wstrb[DMA_W/8*3 +: DMA_W/8];
-        assign m3_axi_wlast   = wlast[3];
-        assign m3_axi_wvalid  = wvalid[3];
-        assign wready[3]      = m3_axi_wready;
-        assign bresp[2*3 +: 2]   = m3_axi_bresp;
-        assign bvalid[3]      = m3_axi_bvalid;
-        assign m3_axi_bready  = bready[3];
+        assign c3_araddr  = araddr[32*3 +: 32];
+        assign c3_arlen   = arlen[8*3 +: 8];
+        assign c3_arvalid = arvalid[3];
+        assign arready[3]     = c3_arready;
+        assign rdata[DMA_W*3 +: DMA_W] = c3_rdata;
+        assign rresp[2*3 +: 2]   = c3_rresp;
+        assign rlast[3]       = c3_rlast;
+        assign rvalid[3]      = c3_rvalid;
+        assign c3_rready  = rready[3];
+        assign rdata1[DMA_W*3 +: DMA_W] = c3_rdata1;  assign rresp1[2*3 +: 2] = c3_rresp1;
+        assign rlast1[3] = c3_rlast1;  assign rvalid1[3] = c3_rvalid1;
+        assign c3_rtake2 = rtake2[3];
+        assign c3_awaddr  = awaddr[32*3 +: 32];
+        assign c3_awlen   = awlen[8*3 +: 8];
+        assign c3_awvalid = awvalid[3];
+        assign awready[3]     = c3_awready;
+        assign c3_wdata   = wdata[DMA_W*3 +: DMA_W];
+        assign c3_wstrb   = wstrb[DMA_W/8*3 +: DMA_W/8];
+        assign c3_wlast   = wlast[3];
+        assign c3_wvalid  = wvalid[3];
+        assign wready[3]      = c3_wready;
+        assign bresp[2*3 +: 2]   = c3_bresp;
+        assign bvalid[3]      = c3_bvalid;
+        assign c3_bready  = bready[3];
     end else begin : tie3
-        assign m3_axi_araddr = 0; assign m3_axi_arlen = 0; assign m3_axi_arvalid = 0;
-        assign m3_axi_rready = 0; assign m3_axi_awaddr = 0; assign m3_axi_awlen = 0;
-        assign m3_axi_awvalid = 0; assign m3_axi_wdata = 0; assign m3_axi_wlast = 0; assign m3_axi_wstrb = 0;
-        assign m3_axi_wvalid = 0; assign m3_axi_bready = 0;
+        assign c3_araddr = 0; assign c3_arlen = 0; assign c3_arvalid = 0;
+        assign c3_rready = 0; assign c3_awaddr = 0; assign c3_awlen = 0;
+        assign c3_awvalid = 0; assign c3_wdata = 0; assign c3_wlast = 0; assign c3_wstrb = 0;
+        assign c3_wvalid = 0; assign c3_bready = 0; assign c3_rtake2 = 0;
     end endgenerate
     assign m3_axi_arsize  = DMA_W == 128 ? 3'd4 : 3'd3;                  // DMA_W-bit beats
     assign m3_axi_awsize  = DMA_W == 128 ? 3'd4 : 3'd3;
     assign m3_axi_arburst = 2'b01;   assign m3_axi_awburst = 2'b01;     // INCR
     assign m3_axi_arcache = 4'b0011; assign m3_axi_awcache = 4'b0011;
     assign m3_axi_arprot  = 3'b000;  assign m3_axi_awprot  = 3'b000;
+
+    // ------------------------------------------------- DMA ports to the pins
+    // HP_ASYNC = 0: the pins are the engines' signals (hp_aclk unused, the
+    // block design ties it to aclk); 1: each used port crosses to hp_aclk
+    // through sa_axi_cdc (future_work.md §1.5 stage 3)
+    generate if (HP_ASYNC && NPORTS > 0) begin : cdc0
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+            .s_rdata1(c0_rdata1), .s_rresp1(c0_rresp1), .s_rlast1(c0_rlast1), .s_rvalid1(c0_rvalid1), .s_rtake2(c0_rtake2),
+            .s_araddr(c0_araddr), .s_arlen(c0_arlen), .s_arvalid(c0_arvalid), .s_rready(c0_rready),
+            .s_awaddr(c0_awaddr), .s_awlen(c0_awlen), .s_awvalid(c0_awvalid), .s_wdata(c0_wdata),
+            .s_wstrb(c0_wstrb), .s_wlast(c0_wlast), .s_wvalid(c0_wvalid), .s_bready(c0_bready),
+            .s_arready(c0_arready), .s_rdata(c0_rdata), .s_rresp(c0_rresp), .s_rlast(c0_rlast),
+            .s_rvalid(c0_rvalid), .s_awready(c0_awready), .s_wready(c0_wready), .s_bresp(c0_bresp),
+            .s_bvalid(c0_bvalid), .m_araddr(m0_axi_araddr), .m_arlen(m0_axi_arlen),
+            .m_arvalid(m0_axi_arvalid), .m_rready(m0_axi_rready), .m_awaddr(m0_axi_awaddr),
+            .m_awlen(m0_axi_awlen), .m_awvalid(m0_axi_awvalid), .m_wdata(m0_axi_wdata),
+            .m_wstrb(m0_axi_wstrb), .m_wlast(m0_axi_wlast), .m_wvalid(m0_axi_wvalid),
+            .m_bready(m0_axi_bready), .m_arready(m0_axi_arready), .m_rdata(m0_axi_rdata),
+            .m_rresp(m0_axi_rresp), .m_rlast(m0_axi_rlast), .m_rvalid(m0_axi_rvalid),
+            .m_awready(m0_axi_awready), .m_wready(m0_axi_wready), .m_bresp(m0_axi_bresp),
+            .m_bvalid(m0_axi_bvalid));
+    end else begin : pin0
+        assign c0_rdata1 = 0; assign c0_rresp1 = 0; assign c0_rlast1 = 0; assign c0_rvalid1 = 0;
+        assign m0_axi_araddr = c0_araddr;
+        assign m0_axi_arlen = c0_arlen;
+        assign m0_axi_arvalid = c0_arvalid;
+        assign m0_axi_rready = c0_rready;
+        assign m0_axi_awaddr = c0_awaddr;
+        assign m0_axi_awlen = c0_awlen;
+        assign m0_axi_awvalid = c0_awvalid;
+        assign m0_axi_wdata = c0_wdata;
+        assign m0_axi_wstrb = c0_wstrb;
+        assign m0_axi_wlast = c0_wlast;
+        assign m0_axi_wvalid = c0_wvalid;
+        assign m0_axi_bready = c0_bready;
+        assign c0_arready = m0_axi_arready;
+        assign c0_rdata = m0_axi_rdata;
+        assign c0_rresp = m0_axi_rresp;
+        assign c0_rlast = m0_axi_rlast;
+        assign c0_rvalid = m0_axi_rvalid;
+        assign c0_awready = m0_axi_awready;
+        assign c0_wready = m0_axi_wready;
+        assign c0_bresp = m0_axi_bresp;
+        assign c0_bvalid = m0_axi_bvalid;
+    end endgenerate
+    generate if (HP_ASYNC && NPORTS > 1) begin : cdc1
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+            .s_rdata1(c1_rdata1), .s_rresp1(c1_rresp1), .s_rlast1(c1_rlast1), .s_rvalid1(c1_rvalid1), .s_rtake2(c1_rtake2),
+            .s_araddr(c1_araddr), .s_arlen(c1_arlen), .s_arvalid(c1_arvalid), .s_rready(c1_rready),
+            .s_awaddr(c1_awaddr), .s_awlen(c1_awlen), .s_awvalid(c1_awvalid), .s_wdata(c1_wdata),
+            .s_wstrb(c1_wstrb), .s_wlast(c1_wlast), .s_wvalid(c1_wvalid), .s_bready(c1_bready),
+            .s_arready(c1_arready), .s_rdata(c1_rdata), .s_rresp(c1_rresp), .s_rlast(c1_rlast),
+            .s_rvalid(c1_rvalid), .s_awready(c1_awready), .s_wready(c1_wready), .s_bresp(c1_bresp),
+            .s_bvalid(c1_bvalid), .m_araddr(m1_axi_araddr), .m_arlen(m1_axi_arlen),
+            .m_arvalid(m1_axi_arvalid), .m_rready(m1_axi_rready), .m_awaddr(m1_axi_awaddr),
+            .m_awlen(m1_axi_awlen), .m_awvalid(m1_axi_awvalid), .m_wdata(m1_axi_wdata),
+            .m_wstrb(m1_axi_wstrb), .m_wlast(m1_axi_wlast), .m_wvalid(m1_axi_wvalid),
+            .m_bready(m1_axi_bready), .m_arready(m1_axi_arready), .m_rdata(m1_axi_rdata),
+            .m_rresp(m1_axi_rresp), .m_rlast(m1_axi_rlast), .m_rvalid(m1_axi_rvalid),
+            .m_awready(m1_axi_awready), .m_wready(m1_axi_wready), .m_bresp(m1_axi_bresp),
+            .m_bvalid(m1_axi_bvalid));
+    end else begin : pin1
+        assign c1_rdata1 = 0; assign c1_rresp1 = 0; assign c1_rlast1 = 0; assign c1_rvalid1 = 0;
+        assign m1_axi_araddr = c1_araddr;
+        assign m1_axi_arlen = c1_arlen;
+        assign m1_axi_arvalid = c1_arvalid;
+        assign m1_axi_rready = c1_rready;
+        assign m1_axi_awaddr = c1_awaddr;
+        assign m1_axi_awlen = c1_awlen;
+        assign m1_axi_awvalid = c1_awvalid;
+        assign m1_axi_wdata = c1_wdata;
+        assign m1_axi_wstrb = c1_wstrb;
+        assign m1_axi_wlast = c1_wlast;
+        assign m1_axi_wvalid = c1_wvalid;
+        assign m1_axi_bready = c1_bready;
+        assign c1_arready = m1_axi_arready;
+        assign c1_rdata = m1_axi_rdata;
+        assign c1_rresp = m1_axi_rresp;
+        assign c1_rlast = m1_axi_rlast;
+        assign c1_rvalid = m1_axi_rvalid;
+        assign c1_awready = m1_axi_awready;
+        assign c1_wready = m1_axi_wready;
+        assign c1_bresp = m1_axi_bresp;
+        assign c1_bvalid = m1_axi_bvalid;
+    end endgenerate
+    generate if (HP_ASYNC && NPORTS > 2) begin : cdc2
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+            .s_rdata1(c2_rdata1), .s_rresp1(c2_rresp1), .s_rlast1(c2_rlast1), .s_rvalid1(c2_rvalid1), .s_rtake2(c2_rtake2),
+            .s_araddr(c2_araddr), .s_arlen(c2_arlen), .s_arvalid(c2_arvalid), .s_rready(c2_rready),
+            .s_awaddr(c2_awaddr), .s_awlen(c2_awlen), .s_awvalid(c2_awvalid), .s_wdata(c2_wdata),
+            .s_wstrb(c2_wstrb), .s_wlast(c2_wlast), .s_wvalid(c2_wvalid), .s_bready(c2_bready),
+            .s_arready(c2_arready), .s_rdata(c2_rdata), .s_rresp(c2_rresp), .s_rlast(c2_rlast),
+            .s_rvalid(c2_rvalid), .s_awready(c2_awready), .s_wready(c2_wready), .s_bresp(c2_bresp),
+            .s_bvalid(c2_bvalid), .m_araddr(m2_axi_araddr), .m_arlen(m2_axi_arlen),
+            .m_arvalid(m2_axi_arvalid), .m_rready(m2_axi_rready), .m_awaddr(m2_axi_awaddr),
+            .m_awlen(m2_axi_awlen), .m_awvalid(m2_axi_awvalid), .m_wdata(m2_axi_wdata),
+            .m_wstrb(m2_axi_wstrb), .m_wlast(m2_axi_wlast), .m_wvalid(m2_axi_wvalid),
+            .m_bready(m2_axi_bready), .m_arready(m2_axi_arready), .m_rdata(m2_axi_rdata),
+            .m_rresp(m2_axi_rresp), .m_rlast(m2_axi_rlast), .m_rvalid(m2_axi_rvalid),
+            .m_awready(m2_axi_awready), .m_wready(m2_axi_wready), .m_bresp(m2_axi_bresp),
+            .m_bvalid(m2_axi_bvalid));
+    end else begin : pin2
+        assign c2_rdata1 = 0; assign c2_rresp1 = 0; assign c2_rlast1 = 0; assign c2_rvalid1 = 0;
+        assign m2_axi_araddr = c2_araddr;
+        assign m2_axi_arlen = c2_arlen;
+        assign m2_axi_arvalid = c2_arvalid;
+        assign m2_axi_rready = c2_rready;
+        assign m2_axi_awaddr = c2_awaddr;
+        assign m2_axi_awlen = c2_awlen;
+        assign m2_axi_awvalid = c2_awvalid;
+        assign m2_axi_wdata = c2_wdata;
+        assign m2_axi_wstrb = c2_wstrb;
+        assign m2_axi_wlast = c2_wlast;
+        assign m2_axi_wvalid = c2_wvalid;
+        assign m2_axi_bready = c2_bready;
+        assign c2_arready = m2_axi_arready;
+        assign c2_rdata = m2_axi_rdata;
+        assign c2_rresp = m2_axi_rresp;
+        assign c2_rlast = m2_axi_rlast;
+        assign c2_rvalid = m2_axi_rvalid;
+        assign c2_awready = m2_axi_awready;
+        assign c2_wready = m2_axi_wready;
+        assign c2_bresp = m2_axi_bresp;
+        assign c2_bvalid = m2_axi_bvalid;
+    end endgenerate
+    generate if (HP_ASYNC && NPORTS > 3) begin : cdc3
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+            .s_rdata1(c3_rdata1), .s_rresp1(c3_rresp1), .s_rlast1(c3_rlast1), .s_rvalid1(c3_rvalid1), .s_rtake2(c3_rtake2),
+            .s_araddr(c3_araddr), .s_arlen(c3_arlen), .s_arvalid(c3_arvalid), .s_rready(c3_rready),
+            .s_awaddr(c3_awaddr), .s_awlen(c3_awlen), .s_awvalid(c3_awvalid), .s_wdata(c3_wdata),
+            .s_wstrb(c3_wstrb), .s_wlast(c3_wlast), .s_wvalid(c3_wvalid), .s_bready(c3_bready),
+            .s_arready(c3_arready), .s_rdata(c3_rdata), .s_rresp(c3_rresp), .s_rlast(c3_rlast),
+            .s_rvalid(c3_rvalid), .s_awready(c3_awready), .s_wready(c3_wready), .s_bresp(c3_bresp),
+            .s_bvalid(c3_bvalid), .m_araddr(m3_axi_araddr), .m_arlen(m3_axi_arlen),
+            .m_arvalid(m3_axi_arvalid), .m_rready(m3_axi_rready), .m_awaddr(m3_axi_awaddr),
+            .m_awlen(m3_axi_awlen), .m_awvalid(m3_axi_awvalid), .m_wdata(m3_axi_wdata),
+            .m_wstrb(m3_axi_wstrb), .m_wlast(m3_axi_wlast), .m_wvalid(m3_axi_wvalid),
+            .m_bready(m3_axi_bready), .m_arready(m3_axi_arready), .m_rdata(m3_axi_rdata),
+            .m_rresp(m3_axi_rresp), .m_rlast(m3_axi_rlast), .m_rvalid(m3_axi_rvalid),
+            .m_awready(m3_axi_awready), .m_wready(m3_axi_wready), .m_bresp(m3_axi_bresp),
+            .m_bvalid(m3_axi_bvalid));
+    end else begin : pin3
+        assign c3_rdata1 = 0; assign c3_rresp1 = 0; assign c3_rlast1 = 0; assign c3_rvalid1 = 0;
+        assign m3_axi_araddr = c3_araddr;
+        assign m3_axi_arlen = c3_arlen;
+        assign m3_axi_arvalid = c3_arvalid;
+        assign m3_axi_rready = c3_rready;
+        assign m3_axi_awaddr = c3_awaddr;
+        assign m3_axi_awlen = c3_awlen;
+        assign m3_axi_awvalid = c3_awvalid;
+        assign m3_axi_wdata = c3_wdata;
+        assign m3_axi_wstrb = c3_wstrb;
+        assign m3_axi_wlast = c3_wlast;
+        assign m3_axi_wvalid = c3_wvalid;
+        assign m3_axi_bready = c3_bready;
+        assign c3_arready = m3_axi_arready;
+        assign c3_rdata = m3_axi_rdata;
+        assign c3_rresp = m3_axi_rresp;
+        assign c3_rlast = m3_axi_rlast;
+        assign c3_rvalid = m3_axi_rvalid;
+        assign c3_awready = m3_axi_awready;
+        assign c3_wready = m3_axi_wready;
+        assign c3_bresp = m3_axi_bresp;
+        assign c3_bvalid = m3_axi_bvalid;
+    end endgenerate
 endmodule

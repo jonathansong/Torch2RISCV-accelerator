@@ -2,7 +2,7 @@
 # One-shot, non-interactive build of the PicoRV32 + accelerator overlay for
 # the Kria KV260 (docs/kv260_upgrade_plan.md K1a / K1b / K1c).
 #
-#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
+#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1|2] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-hp_mhz MHZ] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
 #
 #   -sa_d    array size D (sa_unit parameter); default 8: K1a, the Z1 L2 accelerator
 #   -sa_mhz  pl_clk0, the one PL clock; default 50 (K1a; K1b: 100)
@@ -10,7 +10,8 @@
 #   -vefp_nb batched special functions in the fp VE (sa_unit VEFP_NB, plan P6); default 8
 #            (config suffix _p6), 0: off (the configurations before P6)
 #   -gemv    1: the GEMV unit, LD mode GEMV (sa_unit GEMV, K2b; D = 16, DMA 128 bits;
-#            config suffix _gemv); default 0
+#            config suffix _gemv); 2: two weight beats per port and cycle, 128 B / cycle with
+#            four ports (future_work.md §1.5 stage 4; needs -hp_mhz; suffix _gemv2); default 0
 #   -nports  the accelerator's DMA ports (sa_unit NPORTS, K2b G3); 2: m1_axi on a second HP
 #            port (config suffix _np2); 4 (G5): m1 HP3, m2 HP2, m3 per -m3_port (suffix
 #            _np4); default 1
@@ -21,6 +22,9 @@
 #   -pico_port the PS port of PicoRV32's DDR reads, instead of the one -m3_port implies
 #            (HP0, or HPC0 with -m3_port hp0): hpc1 frees HP0-3 for the DMA
 #            (future_work.md §1.5 stage 2; config suffix _rvhpc1)
+#   -hp_mhz  the DMA ports on their own clock pl_clk1 at MHZ (sa_unit HP_ASYNC: each port
+#            through sa_axi_cdc; constraints sa_hp_cdc.xdc), the PicoRV32's port stays on
+#            pl_clk0 (future_work.md §1.5 stage 3; config suffix _hp<MHZ>); default 0: off
 #   -tag     appended to the configuration's name (_NAME): a new build of the same
 #            parameters next to an accepted one
 #   -bd_only build and validate the block design and write the address map,
@@ -66,6 +70,7 @@ set nports   1
 set m1_hp    3
 set m3_port  hpc0
 set pico_arg ""
+set hp_mhz   0
 set tag      ""
 set bd_only  0
 set synth_only 0
@@ -87,18 +92,19 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -m1_hp    { set m1_hp [lindex $argv [incr i]] }
         -m3_port  { set m3_port [lindex $argv [incr i]] }
         -pico_port { set pico_arg [lindex $argv [incr i]] }
+        -hp_mhz   { set hp_mhz [lindex $argv [incr i]] }
         -tag      { set tag [lindex $argv [incr i]] }
         -proj_dir { set proj_dir [file normalize [lindex $argv [incr i]]] }
         -bd_only  { set bd_only 1 }
         -synth_only { set synth_only 1 }
-        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
+        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1|2, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -hp_mhz MHZ, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
     }
 }
 if {![string is integer -strict $jobs] || $jobs < 1} { die "-jobs expects a positive integer, got '$jobs'" }
 if {$sa_d != 8 && $sa_d != 16} { die "-sa_d expects 8 or 16, got '$sa_d'" }
 if {$dma_w != 64 && $dma_w != 128} { die "-dma_w expects 64 or 128, got '$dma_w'" }
 if {$vefp_nb != 0 && ($vefp_nb < 6 || $vefp_nb > 16)} { die "-vefp_nb expects 0 or 6..16, got '$vefp_nb'" }
-if {$gemv != 0 && $gemv != 1} { die "-gemv expects 0 or 1, got '$gemv'" }
+if {$gemv ni {0 1 2}} { die "-gemv expects 0, 1 or 2, got '$gemv'" }
 if {$gemv && ($sa_d != 16 || $dma_w != 128)} { die "-gemv 1 needs -sa_d 16 -dma_w 128" }
 if {$nports != 1 && $nports != 2 && $nports != 4} { die "-nports expects 1, 2 or 4, got '$nports'" }
 if {$m1_hp != 2 && $m1_hp != 3} { die "-m1_hp expects 2 or 3, got '$m1_hp'" }
@@ -116,8 +122,10 @@ if {$pico_arg ne ""} {
     if {$pico_arg ni {hp0 hpc0 hpc1}} { die "-pico_port expects hp0, hpc0 or hpc1, got '$pico_arg'" }
     set pico_port [string toupper $pico_arg]
 }
+if {![string is integer -strict $hp_mhz] || ($hp_mhz != 0 && ($hp_mhz < 50 || $hp_mhz > 333))} { die "-hp_mhz expects 0 or 50..333, got '$hp_mhz'" }
+if {$gemv == 2 && !$hp_mhz} { die "-gemv 2 needs -hp_mhz (the ports on their own clock)" }
 if {$pico_port in $dma_ports} { die "PicoRV32's port $pico_port is also a DMA port ($dma_ports)" }
-set port_desc "PicoRV32 $pico_port, DMA [join $dma_ports { }]"
+set port_desc "PicoRV32 $pico_port, DMA [join $dma_ports { }][expr {$hp_mhz ? " at $hp_mhz MHz (pl_clk1)" : ""}]"
 if {![string is integer -strict $sa_mhz] || $sa_mhz < 10 || $sa_mhz > 300} { die "-sa_mhz expects 10..300, got '$sa_mhz'" }
 set_param general.maxThreads [expr {$jobs > 8 ? 8 : $jobs}]
 if {[string first $vivado_ver [version -short]] == -1} {
@@ -125,7 +133,7 @@ if {[string first $vivado_ver [version -short]] == -1} {
 }
 info_msg "KV260: D = $sa_d, pl_clk0 = $sa_mhz MHz, DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, NPORTS $nports ($port_desc)"
 
-set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv ? "_gemv" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
+set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv == 2 ? "_gemv2" : $gemv ? "_gemv" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$hp_mhz ? "_hp$hp_mhz" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
 set out_dir [file join $kv_root build output $cfg]
 if {$proj_dir eq ""} { set proj_dir [file join $kv_root build ${proj_name}_$cfg] }
 info_msg "configuration $cfg -> $out_dir"
@@ -182,6 +190,28 @@ proc mem_note {step} {
 info_msg "Synthesis in this process ($jobs threads)"
 if {[catch {synth_design -top ${top_bd}_wrapper -part $part} err]} { die "Synthesis failed: $err" }
 mem_note synth_design
+# -hp_mhz: the clock crossings of sa_axi_cdc (set here, in the process that also
+# implements the design: a loop over the FIFOs, which an XDC cannot hold). Every
+# path between pl_clk0 and pl_clk1 is inside an sa_afifo or the m-side reset
+# synchronizer; each gets one pl_clk1 period of data path, and each FIFO's
+# Gray pointers a bus skew of one period (one bit changes per step).
+if {$hp_mhz} {
+    set c0 [get_clocks -quiet clk_pl_0]
+    set c1 [get_clocks -quiet clk_pl_1]
+    if {$c0 eq "" || $c1 eq ""} { die "-hp_mhz: clocks clk_pl_0 / clk_pl_1 not found" }
+    set p1 [get_property PERIOD $c1]
+    set_max_delay -datapath_only -from $c0 -to $c1 $p1
+    set_max_delay -datapath_only -from $c1 -to $c0 $p1
+    set nf 0
+    foreach w [get_cells -hier -quiet -filter {NAME =~ */wgray_reg[0]}] {
+        set f [string range [get_property NAME $w] 0 end-[string length /wgray_reg[0]]]
+        set_bus_skew -from [get_cells $f/wgray_reg[*]] -to [get_cells $f/rq1_wgray_reg[*]] $p1
+        set_bus_skew -from [get_cells $f/rgray_reg[*]] -to [get_cells $f/wq1_rgray_reg[*]] $p1
+        incr nf
+    }
+    if {$nf != 5 * $nports} { die "-hp_mhz: found $nf FIFOs of sa_axi_cdc, expected [expr {5 * $nports}]" }
+    info_msg "clock crossing: pl_clk1 period $p1 ns, $nf FIFOs constrained"
+}
 write_checkpoint -force [file join $out_dir post_synth.dcp]
 report_utilization -file [file join $out_dir utilization_synth.rpt]
 if {$synth_only} {
@@ -211,6 +241,7 @@ report_timing_summary -file [file join $out_dir timing_summary.rpt]
 report_utilization    -file [file join $out_dir utilization.rpt]
 report_clocks         -file [file join $out_dir clocks.rpt]
 check_timing          -file [file join $out_dir check_timing.rpt]
+if {$hp_mhz} { report_cdc -details -file [file join $out_dir cdc.rpt] }
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 set whs [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -hold]]
 close_design
@@ -222,7 +253,7 @@ set dirty ""
 catch {exec git -C $repo_root diff --quiet HEAD -- rtl boards/kv260} err opts
 if {[dict get $opts -code] != 0} { set dirty " (dirty)" }
 set fh [open [file join $out_dir build_info.txt] w]
-puts $fh "config $cfg (D = $sa_d, pl_clk0 = $sa_mhz MHz, DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, NPORTS $nports, $port_desc, part $part)"
+puts $fh "config $cfg (D = $sa_d, pl_clk0 = $sa_mhz MHz[expr {$hp_mhz ? ", pl_clk1 = $hp_mhz MHz" : ""}], DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, NPORTS $nports, $port_desc, part $part)"
 puts $fh "commit $commit$dirty"
 puts $fh "built [clock format [clock seconds] -format {%Y-%m-%dT%H:%M:%S}] (Vivado [version -short], -jobs $jobs)"
 puts $fh "setup WNS $wns ns, hold WHS $whs ns"
