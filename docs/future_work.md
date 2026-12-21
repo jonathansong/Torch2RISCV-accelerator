@@ -22,13 +22,13 @@ proposes an order.
 
 | Item | Expected gain | Effort | Basis |
 |---|---|---|---|
+| **250 MHz read bridge + 128 B / cycle GEMV** (§1.5) | decode ×1.39–1.75 (performance model), logits unchanged | 3–5 weeks | §1.5; DDR measured by openTARS on a KV260 |
 | **W4A8 weights** | decode ×1.48 (Qwen3, performance model); upper bound by GEMV share ×1.55–1.87 | 3–5 weeks | [`generality_implementation_plan.md`](generality_implementation_plan.md) §17.6 |
 | **MoE: one kernel over a layer's k experts** | up to about 18% of a Granite decode step | 1–2 weeks | [`moe_native_lowering_design.md`](moe_native_lowering_design.md) §22, §24 |
 | **MoE: router + Top-k in one RISC-V program** | up to 8.8% of a Granite step (24 Top-8 calls, 0.38 ms each) | days | same, §25 |
 | **PicoRV32 instruction memory (32–64 KB)** | plan A (rv32 code) on par with descriptor lists | 1–2 weeks (RTL) | [`riscv_backend_design.md`](riscv_backend_design.md) §9.10–§9.11 |
 | H2 / LD command pipelining | ×1.04–1.05 alone, ×1.89 stacked with W4A8 | medium | `generality_implementation_plan.md` §17.6 |
 | Command scheduling and prefill tile choice in the compiler (§1.4) | not known; the H2 what-if suggests a few percent | what-if first (days) | [`k2b_gemv_design.md`](k2b_gemv_design.md) §8.1 |
-| Wider LD / GEMV | medium | large | LUT 87%, BRAM 138 / 144 on the current overlay |
 
 ### 1.1 W4A8
 
@@ -90,6 +90,136 @@ If scheduling passes it, the place is after the kernels are expanded in `sahl` a
 before addresses are assigned: `sahl-to-sahw` allocates while it lowers, so reuse of
 words already orders `sahw` commands. That needs 3a (§3). Commands may be reordered
 only with byte-identical results; the order within a reduction stays fixed.
+
+### 1.5 A 250 MHz read bridge and a 128 B / cycle GEMV
+
+**Chosen as the next hardware item** (2026-12-21), ahead of W4A8, whose host quality
+check (§1.1 step 1) runs alongside. Both give the same decode gain (twice the weights
+per cycle into the GEMV), but the bridge leaves the numerics alone: every model's
+logits stay those of `v3.0-kv260`, no model is requantized, and the existing tests and
+results are the reference. W4A8's risk is quality, and it falls on small models
+(135M–1.2B), the most sensitive to 4-bit weights. W4A8 can still stack on the
+bridge later (below).
+
+**Goal.** Decode reads its weights at 64 B per cycle (4 read ports × 16 B at 100 MHz,
+6.4 GB/s; m0–m3 on HP1, HP3, HP2 and HPC0, with HP0 for the PicoRV32), and Llama-3.2-1B already uses 91% of it. A GEMV that takes 128 B per
+100 MHz cycle needs 12.8 GB/s. At 100 MHz that would take 8 ports of 128 bits, and
+the PS has 6 (HP0–3, HPC0–1). So the HP ports move to their own 250 MHz clock
+(4 × 16 B × 250 MHz = 16 GB/s at the ports), and the rest of the design stays at
+100 MHz.
+
+**What the DDR gives.** openTARS ([github.com/cruxopen-labs/openTARS](https://github.com/cruxopen-labs/openTARS),
+Apache-2.0, an NPU for the same board) measured it with AXI traffic generators on
+the PL (`docs/ddrbw/ddrbw_board.log` there; reads, 256 B to 4 KB bursts):
+
+| PL clock | One HP port | HP0–3 together |
+|---:|---:|---:|
+| 200 MHz | 3.20 GB/s | 12.30 GB/s |
+| **250 MHz** | 3.97 GB/s | **12.5–12.8 GB/s** (65–67% of DDR4-2400 ×64, 19.2 GB/s) |
+| 333 MHz | | 10.7 GB/s |
+
+- At 250 MHz, HP0 and HP3 give 3.85 GB/s each and HP1 / HP2 3.1–3.2 each: the two share
+  one DDR controller port.
+- The bridge is therefore DDR-bound just under the GEMV's 12.8 GB/s, and 250 MHz is
+  the best point: 333 MHz is slower.
+- openTARS's own design reads at this rate. Its decode of Qwen3-0.6B is 67 ms per token
+  against our 126.8 (`results_v3.0.md` §2), which shows the reads are not where it loses time.
+  Its position (16) and runtime differ from ours.
+- These are its numbers. Its prebuilt `tgen250` overlay and `ddrbw.py` can confirm them on
+  our board without a Vivado run.
+
+**Expected gain** (`perf_model.py`, calibrated on the 4-port overlay; device time;
+traces of the v2.2 bundles, before the fusions, so the gain on the v3.0 bundles is
+if anything larger):
+
+| Option, decode | SmolLM2 | Gemma | Qwen3 | Llama |
+|---|---:|---:|---:|---:|
+| GEMV 128 B / cycle | ×1.39 | ×1.57 | ×1.53 | ×1.75 |
+| 　tok/s with v3.0's runtime overhead (v3.0) | ≈ 35 (26.5) | ≈ 26 (17.4) | ≈ 11.8 (7.89) | ≈ 8.0 (4.63) |
+| GEMV 96 B / cycle (a DDR at 9.6 GB/s) | ×1.23 | ×1.32 | ×1.30 | ×1.40 |
+| GEMV 128 B / cycle + H2 + pipelined LD | ×1.68 | ×1.87 | ×1.73 | ×1.94 |
+| GEMV 128 B / cycle + W4A8 (256 MACs / cycle) | ×1.72 | ×2.18 | ×2.09 | ×2.79 |
+
+- Granite, by its v2.4 split (67 ms of weight streaming, 36 ms of the rest): about
+  ×1.46.
+- Prefill does not change (×1.00): it is bound by the array and the VE.
+- After the bridge, the rest of a step becomes a third of it (Qwen3: about 27 ms of
+  device time beyond the weights, plus 4.9 ms on the ARM). So H2, LD pipelining and the
+  per-list overhead (§1, §1.4) become the next items.
+
+**Design** (taken from openTARS's `rtl/tm_kv260.sv` and `fpga/kv260/build.tcl` where
+noted):
+
+- **Clocks.** `pl_clk0` 100 MHz (the accelerator), `pl_clk1` 250 MHz (the HP read
+  ports), as openTARS.
+  - The fast domain holds only AR issue and R receive.
+  - Each port has an asynchronous FIFO into the 100 MHz domain (openTARS `tm_hpr`:
+    16 queued AR beats, 2 bursts of R data). Shallow FIFOs in LUTRAM: no BRAM.
+- **Port per address, not per lane.** Physical address bits 11:10 pick the port of
+  each 1 KB block (openTARS). One weight stream then spreads over the 4 ports, and the
+  slower HP1 / HP2 lower the total a little instead of slowing one lane.
+  - The data comes back in request order through a reorder buffer.
+  - Today each port feeds its own GEMV lane (`k2b_gemv_design.md` §8.1).
+- **Which ports.** openTARS measured HP0–3. Ours are HP1–3 and HPC0 (through the CCI),
+  because HP0 serves the PicoRV32's DDR reads.
+  - Either the PicoRV32 moves to HPC1 (or shares a port through a SmartConnect: it
+    reads little), freeing HP0 for the bridge;
+  - or HPC0 at 250 MHz is measured first (stage 1).
+- **Bursts and depth.**
+  - Bursts up to 1 KB, never across a 1 KB block.
+  - Enough bursts in flight per port for about 1 µs of loaded latency (openTARS: about
+    1.7 KB in flight at 17 GB/s).
+  - Today `sa_ld` queues 8 bursts per port (`kv260_upgrade_plan.md` K2a item 3), so the
+    queue deepens or the bursts lengthen.
+- **Writes** stay at 100 MHz on their present path. Decode writes little, and openTARS
+  keeps its writes on the core clock too.
+- **GEMV at 128 B per cycle:**
+  - 128 int8 MACs per cycle in DSPs (+64 DSP48E2 with two MACs each; 349 of 1248 used
+    today).
+  - Each lane takes two weight beats per cycle, so it reads two `x[k]` from its x
+    buffer through the BRAM's second port. No new x buffers: BRAM is at 138 / 144.
+  - If the packed weight layout does not deliver two beats of the same output columns
+    per cycle, the packing changes. The sums are int32 additions, exact in any order,
+    so the logits stay bit-exact.
+- **Counters** for tuning the depth: the sum of read beats in flight per cycle
+  (÷ beats = mean latency) and the cycles a burst waits for its port's AR queue
+  (openTARS `RD_OCC`, `AR_WAIT`).
+
+**Area.** The overlay uses 101,878 LUTs (87%). openTARS found the XCK26 places up to
+about 108k LUTs after `opt_design`, and its 114k image did not place. That leaves
+about 6k for the bridge, the reorder buffer and the GEMV's adder trees, with the
+multipliers in DSPs. openTARS fit its 128 B bridge only after removing its systolic
+array. We keep ours (prefill), so area is the first thing each stage reports.
+
+**Stages**, each on the board before the next. Vivado builds are run by the user.
+
+1. **The DDR on our board:** openTARS's `tgen250` overlay and `ddrbw.py`, for HP0–3
+   together at 250 MHz. HPC0 is not in its test; if the PicoRV32 is to stay on HP0,
+   HPC0's bandwidth at 250 MHz must be measured, which needs a build of our own.
+2. **The bridge, GEMV unchanged.** 250 MHz ports and address-interleaved ports at
+   64 B per cycle.
+   - Acceptance: timing closed; `bwtest` reaches at least today's 58 B per cycle;
+     every model's logits byte-equal with v3.0's (E, L and `board_run.py llm`).
+3. **GEMV at 128 B per cycle.**
+   - Functional simulator and `perf_model.py` with the port count as a parameter
+     (`--gemv-ports 8` models it), the compiler's GEMV target, and the packing if it
+     changes.
+   - Acceptance: `bwtest` GEMV at least 110 B per cycle; logits byte-equal with v3.0's;
+     decode against the table above.
+4. **(Optional) a page table** (openTARS v4.0: 2 MB hugepages, 2,048 entries in BRAM,
+   4 GB of address space). It removes the boot-time 1536 MiB pool (Granite uses
+   1330 / 1362 MB) and the change to the boot configuration it needs. It lives in the
+   same read path, so it goes in with stage 2 or 3 if BRAM allows (2–4 more).
+
+**With W4A8.** The GEMV's MACs per cycle equal the weights delivered per cycle.
+- W4A8 on today's 64 B per cycle also needs 128 MACs, so stage 3's GEMV is the common
+  base of both.
+- Stacked, 128 B of int4 per cycle needs 256 MACs; with only 128 the two give no more
+  than either alone.
+- W4 should be a mode of this GEMV (nibbles unpacked to int8 at its input), not a unit
+  of its own. openTARS's separate W4A16 unit (FP16 group scales, FP epilogue) needed
+  about 8k LUTs and did not fit beside its W8 path; per-channel int4 scales would add
+  almost nothing here.
 
 ## 2. Functions
 
@@ -229,7 +359,7 @@ the board; decode within 0.3–0.6 ms per step of the 3.11 build (Granite 24:
 |---|---|
 | ARM A53 baseline on the KV260 | a like-for-like comparison point (the same models with an int8 CPU runtime); the only one so far is from the PYNQ-Z1 |
 | Power and energy per token | the board has power monitors; energy per token is the natural figure for an edge accelerator |
-| Release `v3.1-kv260` | after the next result lands (W4A8, MoE prefill or FP16): a frozen `results_v3.1.md` and a tag, as for v2.2–v3.0 |
+| Release `v3.1-kv260` | after the next result lands (the read bridge, W4A8, MoE prefill or FP16): a frozen `results_v3.1.md` and a tag, as for v2.2–v3.0 |
 
 ## 5. Proposed order
 
@@ -239,7 +369,9 @@ the board; decode within 0.3–0.6 ms per step of the 3.11 build (Granite 24:
 3. **The MoE small items**: router + Top-k in one program, then the k-expert
    kernel. About a quarter faster for Granite, with no hardware change.
 4. **One large item**, chosen by goal:
-   - **performance**: W4A8 (§1.1), starting with the host quality check;
+   - **performance**: the 250 MHz read bridge and the 128 B / cycle GEMV (§1.5,
+     chosen 2026-12-21), with W4A8's host quality check (§1.1 step 1) alongside; W4A8
+     itself after it, on the same GEMV;
    - **FP16 workloads**: the FP16 GEMV stages F1–F3, then F4–F5.
 5. **MoE prefill (M6).**
 6. **Instruction memory** for the control core, then device-side control flow.
@@ -256,6 +388,10 @@ Running alongside, as the opportunities come:
   unpacking is small, but wider ports, the instruction memory and FP16 lanes
   compete for the same budget; variant overlays (as for FP16) keep the main one
   intact.
+- **The read bridge's timing and area.** 250 MHz in the port logic, and about 6k LUTs
+  of room below the XCK26's placement limit (§1.5). The stages separate the clock from
+  the width, as K1a / K1b and K2a-1 / K2a-2 did; openTARS shows the bridge fits on this
+  device, but without a systolic array beside it.
 - **W4A8 quality.** Per-group scales may be needed for acceptable quality, and they
   cost hardware (a rescale per group). The host check comes first for that reason.
 - **IREE drift.** Each month on the pinned revision makes the rebase larger; the
