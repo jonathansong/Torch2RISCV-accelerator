@@ -202,8 +202,21 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
 
 **Stages**, each on the board before the next. Vivado builds are run by the user.
 
-1. **The DDR on our board** (optional): openTARS's `tgen250` overlay and `ddrbw.py`,
-   for HP0–3 together at 250 MHz.
+1. **The DDR on our board. Done 2026-12-21:** openTARS's `tgen250` overlay and
+   `ddrbw.py`, with `libtmdrv.so` built on the board from its source. Log and JSON in
+   `build/ddrbw_stage1/`. It confirms openTARS's numbers:
+   - HP0–3 together: 12.73 / 12.88 / 12.82 GB/s of reads with 256 B / 1 KB / 4 KB
+     bursts (66–67% of the peak). HP0 and HP3 give 3.90 GB/s each, HP1 and HP2 3.18–3.22
+     (they share S4).
+   - Three ports (HP0 + HP1 + HP3) give 11.66 GB/s; one port alone 3.97.
+   - Writes on HP0–3: 9.8 GB/s. Three ports reading while HP2 writes: 12.01 GB/s in all.
+   - Unloaded read latency 146 ns (36 cycles at 250 MHz). One port reaches its 3.97 GB/s
+     with 8 bursts of 256 B in flight, or 2 of 2 KB.
+   - Afterwards the board's own overlay ran SmolLM2 as before: 17 / 17 bit-exact,
+     37.8 ms per step (38.0 in v3.0's run).
+
+   So the GEMV at 128 B per cycle (12.8 GB/s) will be DDR-bound at about 12.8 GB/s, i.e.
+   at its full rate within 1%.
 2. **The ports moved, nothing else changed:** the PicoRV32 to HPC1, m3 from HPC0 to
    HP0, everything at 100 MHz.
    - Acceptance: every model's logits byte-equal with v3.0's;
