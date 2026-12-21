@@ -16,7 +16,8 @@
 #                       UG1085 "PS Interconnect"); -m1_hp 2 for the comparison
 #     ::nports = 4 (G5): m2_axi on HP2, m3_axi on HPC0 (through the CCI to the DDR
 #                       controller's S1 / S2; used non-coherently) or, -m3_port hp0, on HP0
-#                       with PicoRV32 moved to HPC0
+#                       with PicoRV32 moved to HPC0; -pico_port hpc1 puts PicoRV32 on HPC1
+#                       (with -m3_port hp0: the DMA on HP0-3, future_work.md §1.5)
 #     pl_clk0           ::sa_mhz MHz, the only PL clock (PicoRV32, accelerator, AXI)
 #     pl_ps_irq0[0]     the interrupt controller (PicoRV32 trap, matmul_0/notify_irq)
 #     emio_gpio_o[0]    RISC-V reset (1 = hold), as EMIO[0] on the Z1 (2 EMIO pins: xlslice needs >= 2)
@@ -47,7 +48,8 @@ current_bd_design $design_name
 
 # ---------------------------------------------------------------- PS
 # PS slave ports: S_AXI_GP index, interface, clock pin
-set ::ps_ports {HPC0 {0 S_AXI_HPC0_FPD saxihpc0_fpd_aclk} HP0 {2 S_AXI_HP0_FPD saxihp0_fpd_aclk}
+set ::ps_ports {HPC0 {0 S_AXI_HPC0_FPD saxihpc0_fpd_aclk} HPC1 {1 S_AXI_HPC1_FPD saxihpc1_fpd_aclk}
+              HP0 {2 S_AXI_HP0_FPD saxihp0_fpd_aclk}
               HP1 {3 S_AXI_HP1_FPD saxihp1_fpd_aclk} HP2 {4 S_AXI_HP2_FPD saxihp2_fpd_aclk}
               HP3 {5 S_AXI_HP3_FPD saxihp3_fpd_aclk}}
 proc ps_port_used {p} { expr {$p eq $::pico_port || $p in $::dma_ports} }
@@ -63,6 +65,7 @@ set_property -dict [list \
     CONFIG.PSU__USE__M_AXI_GP1 {0} \
     CONFIG.PSU__USE__M_AXI_GP2 {0} \
     CONFIG.PSU__USE__S_AXI_GP0 [ps_port_used HPC0] \
+    CONFIG.PSU__USE__S_AXI_GP1 [ps_port_used HPC1] \
     CONFIG.PSU__USE__S_AXI_GP2 [ps_port_used HP0] \
     CONFIG.PSU__USE__S_AXI_GP3 [ps_port_used HP1] \
     CONFIG.PSU__USE__S_AXI_GP4 [ps_port_used HP2] \

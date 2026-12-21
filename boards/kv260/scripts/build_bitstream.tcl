@@ -2,7 +2,7 @@
 # One-shot, non-interactive build of the PicoRV32 + accelerator overlay for
 # the Kria KV260 (docs/kv260_upgrade_plan.md K1a / K1b / K1c).
 #
-#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
+#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
 #
 #   -sa_d    array size D (sa_unit parameter); default 8: K1a, the Z1 L2 accelerator
 #   -sa_mhz  pl_clk0, the one PL clock; default 50 (K1a; K1b: 100)
@@ -18,6 +18,9 @@
 #            with HP1; config suffix _hp2); -nports 4 needs 3
 #   -m3_port -nports 4: the PS port of m3_axi: hpc0 (default; PicoRV32 stays on HP0) or
 #            hp0 (PicoRV32 moves to HPC0; config suffix _m3hp0)
+#   -pico_port the PS port of PicoRV32's DDR reads, instead of the one -m3_port implies
+#            (HP0, or HPC0 with -m3_port hp0): hpc1 frees HP0-3 for the DMA
+#            (future_work.md §1.5 stage 2; config suffix _rvhpc1)
 #   -tag     appended to the configuration's name (_NAME): a new build of the same
 #            parameters next to an accepted one
 #   -bd_only build and validate the block design and write the address map,
@@ -62,6 +65,7 @@ set gemv     0
 set nports   1
 set m1_hp    3
 set m3_port  hpc0
+set pico_arg ""
 set tag      ""
 set bd_only  0
 set synth_only 0
@@ -82,11 +86,12 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -nports   { set nports [lindex $argv [incr i]] }
         -m1_hp    { set m1_hp [lindex $argv [incr i]] }
         -m3_port  { set m3_port [lindex $argv [incr i]] }
+        -pico_port { set pico_arg [lindex $argv [incr i]] }
         -tag      { set tag [lindex $argv [incr i]] }
         -proj_dir { set proj_dir [file normalize [lindex $argv [incr i]]] }
         -bd_only  { set bd_only 1 }
         -synth_only { set synth_only 1 }
-        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
+        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
     }
 }
 if {![string is integer -strict $jobs] || $jobs < 1} { die "-jobs expects a positive integer, got '$jobs'" }
@@ -107,6 +112,11 @@ if {$nports == 4} {
     lappend dma_ports HP2 [string toupper $m3_port]
     if {$m3_port eq "hp0"} { set pico_port HPC0 }
 }
+if {$pico_arg ne ""} {
+    if {$pico_arg ni {hp0 hpc0 hpc1}} { die "-pico_port expects hp0, hpc0 or hpc1, got '$pico_arg'" }
+    set pico_port [string toupper $pico_arg]
+}
+if {$pico_port in $dma_ports} { die "PicoRV32's port $pico_port is also a DMA port ($dma_ports)" }
 set port_desc "PicoRV32 $pico_port, DMA [join $dma_ports { }]"
 if {![string is integer -strict $sa_mhz] || $sa_mhz < 10 || $sa_mhz > 300} { die "-sa_mhz expects 10..300, got '$sa_mhz'" }
 set_param general.maxThreads [expr {$jobs > 8 ? 8 : $jobs}]
@@ -115,7 +125,7 @@ if {[string first $vivado_ver [version -short]] == -1} {
 }
 info_msg "KV260: D = $sa_d, pl_clk0 = $sa_mhz MHz, DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, NPORTS $nports ($port_desc)"
 
-set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv ? "_gemv" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
+set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv ? "_gemv" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
 set out_dir [file join $kv_root build output $cfg]
 if {$proj_dir eq ""} { set proj_dir [file join $kv_root build ${proj_name}_$cfg] }
 info_msg "configuration $cfg -> $out_dir"

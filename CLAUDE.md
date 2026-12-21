@@ -9,8 +9,10 @@ PicoRV32 control core). Start with `README.md`, then
 ## How to work with the user
 
 - **Reply in Chinese.** Code, comments, commit messages and committed docs in English.
-- **Never launch Vivado** (synthesis, implementation, OOC runs). Give the user the
-  command; they run it. xsim / iverilog are fine.
+- **Vivado** (2024.1, `/home/jon/Projects/Vivado2024/Vivado/2024.1`, the default of
+  `boards/kv260/scripts/build_bitstream.sh`): you may run builds yourself (allowed
+  2026-12-21), one at a time, detached, with `KV260_BUILD_MEM=20G`; check first that no
+  other Vivado runs. xsim / iverilog are fine.
 - **Long builds** (a full IREE / LLVM build): give the command; the user runs it.
   Incremental builds you may run yourself.
 - **Memory**: the machine has 32 GB of RAM; big jobs (iree-compile of a full model,
