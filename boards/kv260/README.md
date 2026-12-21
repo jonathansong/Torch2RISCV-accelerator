@@ -60,6 +60,7 @@ PYNQ (Kria-PYNQ, which installs the PYNQ venv and XRT setup under
 | **§1.5 stage 2: PicoRV32 on HPC1** (`output/d16_100mhz_w128_p6_gemv_np4_m3hp0_rvhpc1_pcpi`, commit `f9e205f`) | 2026-12-21 | 102,008 (87.1%) | 67,771 | 349 | 138 / 144 | 0 / 64 | +0.021 / +0.010 ns | `-m3_port hp0 -pico_port hpc1`: the DMA on HP0-3; dense decode unchanged, Granite's Top-k +3.9% (code fetch through the CCI); `docs/future_work.md` §1.5 |
 | **§1.5 stage 3: 250 MHz read bridge** (`output/d16_100mhz_w128_p6_gemv_np4_m3hp0_rvhpc1_hp250_pcpi`) | 2026-12-22 | 103,153 (88.1%) | 70,120 | 349 | 138 / 144 | 0 / 64 | +0.714 / +0.010 ns | `-hp_mhz 250`: m0-m3 on `pl_clk1` through `sa_axi_cdc`; bwtest GEMV 57.84 B/cycle, decode unchanged |
 | **§1.5 stage 4: GEMV 128 B/cycle** (`output/d16_100mhz_w128_p6_gemv2_np4_m3hp0_rvhpc1_hp250_pcpi`) | 2026-12-22 | 109,986 (93.9%) | 73,486 | 349 | 138 / 144 | 0 / 64 | +0.142 / +0.010 ns | `-gemv 2`: two beats per port and cycle; bwtest GEMV 103.86 B/cycle; decode ×1.36 (SmolLM2) to ×1.80 (Llama), bit-exact; the GEMV multipliers are in LUTs |
+| **§1.5 stage 4, multipliers in DSPs** (`output/d16_100mhz_w128_p6_gemv2_np4_m3hp0_rvhpc1_hp250_pcpi_dsp`) | 2026-12-22 | 101,593 (86.7%) | 69,173 | 477 | 138 / 144 | 0 / 64 | +0.011 / +0.010 ns | `sa_gemv_mul` (USE_DSP); the bridge's CDC findings fixed (`report_cdc` no critical); decode and logits the same as the LUT version; the stage-4 overlay of record |
 
 K1a: the worst setup path (10.5 ns data path, 14 levels including a DSP
 multiplier) runs from the DMA port's read data (`PS8_i/SAXIGP3RCLK`, HP1)

@@ -153,12 +153,12 @@ module sa_gemv #(
             wire signed [7:0] xk = s1_x[8*s1_b +: 8];
             reg           s2_v, s2_two;
             reg [2:0]     s2_s;
-            reg [17*D-1:0] s2_p;                      // products (TWO: sums of two), 17 bits
+            wire [17*D-1:0] s2_p;                     // products (TWO: sums of two), 17 bits
+            // the products in DSP48E2s (sa_gemv_mul), not LUTs
             if (TWO == 0) begin : one
                 for (j = 0; j < D; j = j + 1) begin : mul
-                    wire signed [7:0]  w8 = s1_w[8*j +: 8];
-                    wire signed [15:0] pr = xk * w8;
-                    always @(posedge clk) s2_p[17*j +: 17] <= {pr[15], pr};
+                    sa_gemv_mul #(.TWO(0)) m (.clk(clk), .x0(xk), .w0(s1_w[8*j +: 8]),
+                        .x1(8'sd0), .w1(8'sd0), .p(s2_p[17*j +: 17]));
                 end
                 always @(posedge clk) begin
                     s2_v <= resetn && s1_v;
@@ -170,17 +170,10 @@ module sa_gemv #(
                 wire signed [7:0] xk1 = s1_two ? s1_x[8*(s1_b + 4'd1) +: 8] : 8'sd0;
                 reg           s2a_v, s2a_two;
                 reg [2:0]     s2a_s;
-                reg [32*D-1:0] s2a_p;                 // stage 2a: the two products
+                // stage 2a: the two products, 2b: their sum (inside sa_gemv_mul)
                 for (j = 0; j < D; j = j + 1) begin : mul
-                    wire signed [7:0] w8  = s1_w[8*j +: 8];
-                    wire signed [7:0] w81 = s1_w1[8*j +: 8];
-                    always @(posedge clk) begin
-                        s2a_p[32*j +: 16]      <= xk * w8;
-                        s2a_p[32*j + 16 +: 16] <= xk1 * w81;
-                    end
-                    // stage 2b: their sum
-                    wire signed [15:0] pa = s2a_p[32*j +: 16], pb = s2a_p[32*j + 16 +: 16];
-                    always @(posedge clk) s2_p[17*j +: 17] <= {pa[15], pa} + {pb[15], pb};
+                    sa_gemv_mul #(.TWO(1)) m (.clk(clk), .x0(xk), .w0(s1_w[8*j +: 8]),
+                        .x1(xk1), .w1(s1_w1[8*j +: 8]), .p(s2_p[17*j +: 17]));
                 end
                 always @(posedge clk) begin
                     s2a_v <= resetn && s1_v;  s2a_two <= s1_two;  s2a_s <= s1_s;
@@ -274,4 +267,31 @@ module sa_gemv #(
             end
         end
     end
+endmodule
+
+// One output column of a GEMV lane: p = x0 * w0 (TWO = 0, one register) or
+// x0 * w0 + x1 * w1 (TWO = 1: the products registered, then their sum), int8
+// operands, 17-bit result. In DSP48E2s (USE_DSP): synthesis puts 8 x 8
+// multipliers in LUTs by default, about 6k LUTs for the 128 of GEMV = 2.
+(* use_dsp = "yes" *)
+module sa_gemv_mul #(
+    parameter integer TWO = 0
+) (
+    input  wire               clk,
+    input  wire signed [7:0]  x0,
+    input  wire signed [7:0]  w0,
+    input  wire signed [7:0]  x1,
+    input  wire signed [7:0]  w1,
+    output reg  signed [16:0] p
+);
+    generate if (TWO == 0) begin : one
+        always @(posedge clk) p <= x0 * w0;
+    end else begin : two
+        reg signed [15:0] m0, m1;
+        always @(posedge clk) begin
+            m0 <= x0 * w0;
+            m1 <= x1 * w1;
+            p  <= m0 + m1;
+        end
+    end endgenerate
 endmodule

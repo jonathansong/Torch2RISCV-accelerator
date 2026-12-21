@@ -36,9 +36,11 @@ module sa_afifo #(
     input  wire          rrst_n,
     output reg           r_valid,
     input  wire          r_ready,
-    output reg  [DW-1:0] r_data,
+    // (DONT_TOUCH: the first flops of the read clock after the RAM stay fabric
+    // flops; a consumer's DSP would otherwise absorb them as input registers)
+    (* DONT_TOUCH = "true" *) output reg [DW-1:0] r_data,
     output reg           r_valid1,                    // R2: the second entry
-    output reg  [DW-1:0] r_data1,
+    (* DONT_TOUCH = "true" *) output reg [DW-1:0] r_data1,
     input  wire          r_take2                      // R2: with r_ready, take both
 );
     localparam integer N = 1 << AW;
@@ -116,9 +118,15 @@ module sa_afifo #(
         wire [DW-1:0] m1 = mem[rbin[AW-1:0] + 1'b1];
         wire [DW-1:0] k0 = pop == 0 ? r_data : r_data1;                 // the kept head (keep >= 1)
         assign rbin_nx = rbin + fill;
+        // the RAM is read into a register only for an entry it holds (fill):
+        // never while the write side may be writing that entry
         always @(posedge rclk) begin
-            r_data  <= keep != 0 ? k0 : m0;
-            r_data1 <= keep == 2 ? r_data1 : keep == 1 ? m0 : m1;
+            if (keep != 0)       r_data <= k0;
+            else if (fill != 0)  r_data <= m0;
+            if (keep == 1) begin
+                if (fill != 0)   r_data1 <= m0;
+            end else if (keep == 0 && fill == 2)
+                                 r_data1 <= m1;
             if (!rrst_n) begin
                 r_valid <= 0; r_valid1 <= 0;
             end else begin

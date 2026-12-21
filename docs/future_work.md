@@ -318,9 +318,20 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
      writeback. LD / ST unchanged.
    - Granite's Top-k is unchanged (912k cycles per step); the rest of the runtime on the
      ARM too (2.8–6.5 ms).
-   - Next on this path: the GEMV multipliers into DSPs (about 6k LUTs back, room for
-     the page table or W4A8), then the per-command overhead and H2 (§1, §1.4), now a
-     larger share of a step.
+   - **The GEMV multipliers in DSPs (2026-12-22):** `sa_gemv_mul` (`USE_DSP`), one
+     DSP48E2 per product, the pair's sum in the second one. Overlay
+     `..._gemv2_np4_m3hp0_rvhpc1_hp250_pcpi_dsp`: 101,593 LUTs (86.7%, -8,393 against
+     the LUT version, below stage 2's 102,008), DSP 477 (+128), WNS +0.011 ns. With it
+     the CDC fixes: the FIFOs' output flops `DONT_TOUCH` (a DSP had absorbed them as
+     input registers, CDC-13), the two-entry read side loads only entries it holds (it
+     had sampled the RAM while empty, CDC-1), one reset synchronizer for all ports
+     (CDC-11); `report_cdc` has no critical. Board: the same as the LUT version (logits
+     17 / 17, Granite 28 / 28; device cycles per step within 0.15%; decode 27.6 / 36.9
+     / 80.5 / 119.9 / 79.2 ms; `rvsched` PASS); `bwtest` GEMV 625–657 cycles over three
+     runs (627–633 for the LUT version). Logs `build/stage4d/`. This is the overlay of
+     record for stage 4.
+   - Next on this path: the per-command overhead and H2 (§1, §1.4), now a larger share
+     of a step; the LUTs freed leave room for the page table (stage 5) or W4A8.
    - Functional simulator and `perf_model.py` with the port count as a parameter
      (`--gemv-ports 8` models it), the compiler's GEMV target, and the packing if it
      changes.

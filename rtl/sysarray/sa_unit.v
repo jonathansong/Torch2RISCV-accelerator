@@ -883,11 +883,18 @@ module sa_unit #(
     assign m3_axi_arprot  = 3'b000;  assign m3_axi_awprot  = 3'b000;
 
     // ------------------------------------------------- DMA ports to the pins
+    // hp_aclk's reset: one synchronizer for all the ports' bridges
+    wire hp_resetn;
+    generate if (HP_ASYNC) begin : hp_rst
+        sa_rst_sync sync (.clk(hp_aclk), .rst_n(resetn), .q_n(hp_resetn));
+    end else begin : no_hp_rst
+        assign hp_resetn = resetn;
+    end endgenerate
     // HP_ASYNC = 0: the pins are the engines' signals (hp_aclk unused, the
     // block design ties it to aclk); 1: each used port crosses to hp_aclk
     // through sa_axi_cdc (future_work.md §1.5 stage 3)
     generate if (HP_ASYNC && NPORTS > 0) begin : cdc0
-        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk), .m_resetn(hp_resetn),
             .s_rdata1(c0_rdata1), .s_rresp1(c0_rresp1), .s_rlast1(c0_rlast1), .s_rvalid1(c0_rvalid1), .s_rtake2(c0_rtake2),
             .s_araddr(c0_araddr), .s_arlen(c0_arlen), .s_arvalid(c0_arvalid), .s_rready(c0_rready),
             .s_awaddr(c0_awaddr), .s_awlen(c0_awlen), .s_awvalid(c0_awvalid), .s_wdata(c0_wdata),
@@ -927,7 +934,7 @@ module sa_unit #(
         assign c0_bvalid = m0_axi_bvalid;
     end endgenerate
     generate if (HP_ASYNC && NPORTS > 1) begin : cdc1
-        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk), .m_resetn(hp_resetn),
             .s_rdata1(c1_rdata1), .s_rresp1(c1_rresp1), .s_rlast1(c1_rlast1), .s_rvalid1(c1_rvalid1), .s_rtake2(c1_rtake2),
             .s_araddr(c1_araddr), .s_arlen(c1_arlen), .s_arvalid(c1_arvalid), .s_rready(c1_rready),
             .s_awaddr(c1_awaddr), .s_awlen(c1_awlen), .s_awvalid(c1_awvalid), .s_wdata(c1_wdata),
@@ -967,7 +974,7 @@ module sa_unit #(
         assign c1_bvalid = m1_axi_bvalid;
     end endgenerate
     generate if (HP_ASYNC && NPORTS > 2) begin : cdc2
-        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk), .m_resetn(hp_resetn),
             .s_rdata1(c2_rdata1), .s_rresp1(c2_rresp1), .s_rlast1(c2_rlast1), .s_rvalid1(c2_rvalid1), .s_rtake2(c2_rtake2),
             .s_araddr(c2_araddr), .s_arlen(c2_arlen), .s_arvalid(c2_arvalid), .s_rready(c2_rready),
             .s_awaddr(c2_awaddr), .s_awlen(c2_awlen), .s_awvalid(c2_awvalid), .s_wdata(c2_wdata),
@@ -1007,7 +1014,7 @@ module sa_unit #(
         assign c2_bvalid = m2_axi_bvalid;
     end endgenerate
     generate if (HP_ASYNC && NPORTS > 3) begin : cdc3
-        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk),
+        sa_axi_cdc #(.DW(DMA_W), .R2(G2)) x (.s_clk(aclk), .s_resetn(resetn), .m_clk(hp_aclk), .m_resetn(hp_resetn),
             .s_rdata1(c3_rdata1), .s_rresp1(c3_rresp1), .s_rlast1(c3_rlast1), .s_rvalid1(c3_rvalid1), .s_rtake2(c3_rtake2),
             .s_araddr(c3_araddr), .s_arlen(c3_arlen), .s_arvalid(c3_arvalid), .s_rready(c3_rready),
             .s_awaddr(c3_awaddr), .s_awlen(c3_awlen), .s_awvalid(c3_awvalid), .s_wdata(c3_wdata),

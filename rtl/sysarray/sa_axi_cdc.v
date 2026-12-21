@@ -17,8 +17,9 @@
 // (s_rvalid1 / s_rdata1 / s_rlast1 / s_rresp1); s_rready with s_rtake2 takes
 // both, so the accelerator's side can drain two beats per s_clk cycle.
 //
-// Reset: the m side's reset is s_resetn synchronized to m_clk (asserted at
-// once, released two m_clk cycles after). While it is held the m side
+// Reset: m_resetn is s_resetn synchronized to m_clk (sa_rst_sync below:
+// asserted at once, released two m_clk cycles after), one synchronizer for
+// all the ports (sa_unit). While it is held the m side
 // issues nothing and accepts R and B beats, so a read or a write answered
 // after a reset does not hold the PS port (the beats are dropped).
 `timescale 1ns / 1ps
@@ -57,6 +58,7 @@ module sa_axi_cdc #(
     input  wire            s_bready,
 
     input  wire            m_clk,
+    input  wire            m_resetn,                // s_resetn through sa_rst_sync on m_clk
     output wire [31:0]     m_araddr,
     output wire [7:0]      m_arlen,
     output wire            m_arvalid,
@@ -79,13 +81,6 @@ module sa_axi_cdc #(
     input  wire            m_bvalid,
     output wire            m_bready
 );
-    // m-side reset: asserted with s_resetn, released synchronously
-    (* ASYNC_REG = "TRUE" *) reg [1:0] m_rst_q = 0;
-    always @(posedge m_clk or negedge s_resetn)
-        if (!s_resetn) m_rst_q <= 0;
-        else           m_rst_q <= {m_rst_q[0], 1'b1};
-    wire m_resetn = m_rst_q[1];
-
     wire r_wready, b_wready;
 
     sa_afifo #(.DW(40), .AW(4)) ar (
@@ -120,4 +115,18 @@ module sa_axi_cdc #(
         .rclk(s_clk), .rrst_n(s_resetn), .r_valid(s_bvalid), .r_ready(s_bready),
         .r_data(s_bresp), .r_valid1(), .r_data1(), .r_take2(1'b0));
     assign m_bready = b_wready || !m_resetn;
+endmodule
+
+// A reset into another clock: asserted with rst_n (asynchronously), released
+// two clk cycles after it.
+module sa_rst_sync (
+    input  wire clk,
+    input  wire rst_n,
+    output wire q_n
+);
+    (* ASYNC_REG = "TRUE" *) reg [1:0] q = 0;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) q <= 0;
+        else        q <= {q[0], 1'b1};
+    assign q_n = q[1];
 endmodule

@@ -49,6 +49,8 @@ module tb_sa_axi_cdc;
     reg         m_arready = 0, m_awready = 0, m_wready = 0, m_rvalid = 0, m_rlast = 0, m_bvalid = 0;
     reg  [DW-1:0] m_rdata = 0;
 
+    wire m_resetn;
+    sa_rst_sync rs (.clk(m_clk), .rst_n(s_resetn), .q_n(m_resetn));
     sa_axi_cdc #(.DW(DW)) dut (
         .s_clk(s_clk), .s_resetn(s_resetn),
         .s_araddr(s_araddr), .s_arlen(s_arlen), .s_arvalid(s_arvalid), .s_arready(s_arready),
@@ -56,7 +58,7 @@ module tb_sa_axi_cdc;
         .s_awaddr(s_awaddr), .s_awlen(s_awlen), .s_awvalid(s_awvalid), .s_awready(s_awready),
         .s_wdata(s_wdata), .s_wstrb({DW/8{1'b1}}), .s_wlast(s_wlast), .s_wvalid(s_wvalid), .s_wready(s_wready),
         .s_bresp(s_bresp), .s_bvalid(s_bvalid), .s_bready(s_bready),
-        .m_clk(m_clk),
+        .m_clk(m_clk), .m_resetn(m_resetn),
         .m_araddr(m_araddr), .m_arlen(m_arlen), .m_arvalid(m_arvalid), .m_arready(m_arready),
         .m_rdata(m_rdata), .m_rresp(2'b00), .m_rlast(m_rlast), .m_rvalid(m_rvalid), .m_rready(m_rready),
         .m_awaddr(m_awaddr), .m_awlen(m_awlen), .m_awvalid(m_awvalid), .m_awready(m_awready),
