@@ -209,7 +209,9 @@ if {$hp_mhz} {
         set_bus_skew -from [get_cells $f/rgray_reg[*]] -to [get_cells $f/wq1_rgray_reg[*]] $p1
         incr nf
     }
-    if {$nf != 5 * $nports} { die "-hp_mhz: found $nf FIFOs of sa_axi_cdc, expected [expr {5 * $nports}]" }
+    # 5 per port; GEMV = 2: the R FIFO is two (sa_afifo2)
+    set nx [expr {($gemv == 2 ? 6 : 5) * $nports}]
+    if {$nf != $nx} { die "-hp_mhz: found $nf FIFOs of sa_axi_cdc, expected $nx" }
     info_msg "clock crossing: pl_clk1 period $p1 ns, $nf FIFOs constrained"
 }
 write_checkpoint -force [file join $out_dir post_synth.dcp]

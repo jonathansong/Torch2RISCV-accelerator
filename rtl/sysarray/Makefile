@@ -5,7 +5,7 @@
 #                             make test128: the 128-bit DMA (K2a, DMA_W=128) and the
 #                             GEMV unit (K2b; tb_sa_dma at D = 16 tests it on its own)
 #   make testhp               the DMA ports on their own clock (future_work.md §1.5 stage 3):
-#                             sa_axi_cdc alone, then the unit with HP_ASYNC = 1; GEMV = 2
+#                             the async FIFOs and sa_axi_cdc alone, then the unit with HP_ASYNC = 1; GEMV = 2
 #                             (stage 4: two beats per port and cycle; FAST=1 prints its rate)
 #   make synth                out-of-context synth/place/route (CLOCK_NS, SYNTH_GEN)
 #   make clean
@@ -71,7 +71,14 @@ test128:                  # the 128-bit DMA (K2a): the DMA engines and the unit
 	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=1 NP=4"
 	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=8 DMA_W=128"
 
-testhp:                   # sa_axi_cdc (3.7 ns: no ratio of 10; 13.3: slower than aclk) and the unit
+testhp:                   # sa_afifo / sa_afifo2, sa_axi_cdc (3.7 ns: no ratio of 10; 13.3: slower than aclk), the unit
+	@$(MAKE) -s sim TB=tb_sa_afifo GEN="R2=1"
+	@$(MAKE) -s sim TB=tb_sa_afifo GEN="R2=1 WNS=13.3"
+	@$(MAKE) -s sim TB=tb_sa_afifo GEN="R2=1 WP=100 RP=100 T2=100"
+	@$(MAKE) -s sim TB=tb_sa_afifo GEN="R2=1 WP=100 RP=20"
+	@$(MAKE) -s sim TB=tb_sa_afifo GEN="R2=1 WNS=2.0 RP=95 T2=50"
+	@$(MAKE) -s sim TB=tb_sa_afifo GEN="R2=0"
+	@$(MAKE) -s sim TB=tb_sa_afifo GEN="R2=0 WNS=13.3 WP=100 RP=30"
 	@$(MAKE) -s sim TB=tb_sa_axi_cdc
 	@$(MAKE) -s sim TB=tb_sa_axi_cdc GEN=MNS=13.3
 	@$(MAKE) -s sim TB=tb_sa_axi_cdc GEN="MNS=4.0 BP=0"

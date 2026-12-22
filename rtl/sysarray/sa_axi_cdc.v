@@ -13,7 +13,7 @@
 // the s side, delayed by a few cycles of each clock. The constant AR / AW
 // attributes (size, burst, cache, prot) do not cross: sa_unit drives them.
 //
-// R2 = 1 (stage 4, GEMV = 2): the R FIFO also shows its second beat
+// R2 = 1 (stage 4, GEMV = 2): the R FIFO (sa_afifo2) also shows its second beat
 // (s_rvalid1 / s_rdata1 / s_rlast1 / s_rresp1); s_rready with s_rtake2 takes
 // both, so the accelerator's side can drain two beats per s_clk cycle.
 //
@@ -87,33 +87,43 @@ module sa_axi_cdc #(
         .wclk(s_clk), .wrst_n(s_resetn), .w_valid(s_arvalid), .w_ready(s_arready),
         .w_data({s_arlen, s_araddr}),
         .rclk(m_clk), .rrst_n(m_resetn), .r_valid(m_arvalid), .r_ready(m_arready),
-        .r_data({m_arlen, m_araddr}), .r_valid1(), .r_data1(), .r_take2(1'b0));
+        .r_data({m_arlen, m_araddr}));
 
-    sa_afifo #(.DW(DW + 3), .AW(5), .R2(R2)) r (
-        .wclk(m_clk), .wrst_n(m_resetn), .w_valid(m_rvalid), .w_ready(r_wready),
-        .w_data({m_rlast, m_rresp, m_rdata}),
-        .rclk(s_clk), .rrst_n(s_resetn), .r_valid(s_rvalid), .r_ready(s_rready),
-        .r_data({s_rlast, s_rresp, s_rdata}),
-        .r_valid1(s_rvalid1), .r_data1({s_rlast1, s_rresp1, s_rdata1}), .r_take2(s_rtake2));
+    generate if (R2) begin : r2
+        sa_afifo2 #(.DW(DW + 3), .AW(5)) r (
+            .wclk(m_clk), .wrst_n(m_resetn), .w_valid(m_rvalid), .w_ready(r_wready),
+            .w_data({m_rlast, m_rresp, m_rdata}),
+            .rclk(s_clk), .rrst_n(s_resetn), .r_valid(s_rvalid), .r_ready(s_rready),
+            .r_data({s_rlast, s_rresp, s_rdata}),
+            .r_valid1(s_rvalid1), .r_data1({s_rlast1, s_rresp1, s_rdata1}), .r_take2(s_rtake2));
+    end else begin : r1
+        sa_afifo #(.DW(DW + 3), .AW(5)) r (
+            .wclk(m_clk), .wrst_n(m_resetn), .w_valid(m_rvalid), .w_ready(r_wready),
+            .w_data({m_rlast, m_rresp, m_rdata}),
+            .rclk(s_clk), .rrst_n(s_resetn), .r_valid(s_rvalid), .r_ready(s_rready),
+            .r_data({s_rlast, s_rresp, s_rdata}));
+        assign s_rvalid1 = 1'b0;
+        assign {s_rlast1, s_rresp1, s_rdata1} = 0;
+    end endgenerate
     assign m_rready = r_wready || !m_resetn;
 
     sa_afifo #(.DW(40), .AW(4)) aw (
         .wclk(s_clk), .wrst_n(s_resetn), .w_valid(s_awvalid), .w_ready(s_awready),
         .w_data({s_awlen, s_awaddr}),
         .rclk(m_clk), .rrst_n(m_resetn), .r_valid(m_awvalid), .r_ready(m_awready),
-        .r_data({m_awlen, m_awaddr}), .r_valid1(), .r_data1(), .r_take2(1'b0));
+        .r_data({m_awlen, m_awaddr}));
 
     sa_afifo #(.DW(DW + DW / 8 + 1), .AW(5)) w (
         .wclk(s_clk), .wrst_n(s_resetn), .w_valid(s_wvalid), .w_ready(s_wready),
         .w_data({s_wlast, s_wstrb, s_wdata}),
         .rclk(m_clk), .rrst_n(m_resetn), .r_valid(m_wvalid), .r_ready(m_wready),
-        .r_data({m_wlast, m_wstrb, m_wdata}), .r_valid1(), .r_data1(), .r_take2(1'b0));
+        .r_data({m_wlast, m_wstrb, m_wdata}));
 
     sa_afifo #(.DW(2), .AW(4)) b (
         .wclk(m_clk), .wrst_n(m_resetn), .w_valid(m_bvalid), .w_ready(b_wready),
         .w_data(m_bresp),
         .rclk(s_clk), .rrst_n(s_resetn), .r_valid(s_bvalid), .r_ready(s_bready),
-        .r_data(s_bresp), .r_valid1(), .r_data1(), .r_take2(1'b0));
+        .r_data(s_bresp));
     assign m_bready = b_wready || !m_resetn;
 endmodule
 

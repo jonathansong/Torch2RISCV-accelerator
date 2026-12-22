@@ -283,7 +283,7 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
      cycles at the peak, about 110 more are the command's start and writeback.
 4. **GEMV at 128 B per cycle.** RTL (2026-12-22), `GEMV = 2` (`-gemv 2`, needs
    `-hp_mhz`; suffix `_gemv2`, CAPS bit 27):
-   - each port's R FIFO shows two beats (`sa_afifo` `R2`), and `sa_ld` hands a lane two
+   - each port's R FIFO shows two beats (`sa_afifo2`, below), and `sa_ld` hands a lane two
      beats of one burst per cycle (k and k + 1 of one strip, k % 16 != 15 so that
      x[k + 1] is in the same x word; otherwise one);
    - a lane multiplies both (32 int8 products), adds the pairs and accumulates once
@@ -328,8 +328,27 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
      (CDC-11); `report_cdc` has no critical. Board: the same as the LUT version (logits
      17 / 17, Granite 28 / 28; device cycles per step within 0.15%; decode 27.6 / 36.9
      / 80.5 / 119.9 / 79.2 ms; `rvsched` PASS); `bwtest` GEMV 625–657 cycles over three
-     runs (627–633 for the LUT version). Logs `build/stage4d/`. This is the overlay of
-     record for stage 4.
+     runs (627–633 for the LUT version). Logs `build/stage4d/`.
+   - **The two-beat R FIFO as two FIFOs (2026-12-22).** The first version's read
+     pointer moved by two entries in one cycle, so its Gray code changed in two bits at
+     once: the write side's synchronizer could see the pointer one entry past its true
+     value (in 32 of the 128 mixed samples of a 6-bit pointer), take the FIFO for one
+     entry less full than it was, and overwrite an unread beat, silently (no RRESP).
+     It needed the FIFO full and a sample inside the bits' skew; not seen on the board,
+     and neither the simulation nor `report_cdc` can show it. `sa_afifo2` is two
+     `sa_afifo` of 16 entries, beat i in FIFO i % 2: each pointer moves by at most
+     one per cycle; the order and the capacity (32 + 2) stay. `tb_sa_afifo` (in
+     `make testhp`): a scoreboard (order, no loss or duplicate, occupancy, the drain
+     at an odd count, a reset mid-stream) over seven clock ratios and back-pressure
+     mixes, and a check that every Gray pointer changes in at most one bit per clock;
+     against the first version its scoreboard passes and that check fails 1,845 times.
+     Overlay `..._gemv2_np4_m3hp0_rvhpc1_hp250_pcpi_fifo2`: 100,415 LUTs (-1,178),
+     WNS +0.474 ns, `report_cdc` no critical (6 FIFOs per port constrained). Board:
+     logits 17 / 17 and Granite 28 / 28, `rvsched` PASS, `bwtest` GEMV 625–631 cycles;
+     device cycles per step against the one-FIFO overlay, alternated two rounds each in
+     one boot: Qwen3 7,558,546–7,562,423 against 7,558,370–7,643,697, Llama
+     11,705,859–11,706,981 against 11,701,106–11,701,841 (+0.04%). Logs
+     `build/stage4f/`. This is the overlay of record for stage 4.
    - Next on this path: the per-command overhead and H2 (§1, §1.4), now a larger share
      of a step; the LUTs freed leave room for the page table (stage 5) or W4A8.
    - Functional simulator and `perf_model.py` with the port count as a parameter

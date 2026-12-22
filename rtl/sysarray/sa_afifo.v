@@ -6,10 +6,15 @@
 // may drive the PS port pins directly); one entry per cycle while not empty.
 // Capacity 2^AW + 1 (the output register).
 //
-// R2 = 1 (future_work.md §1.5 stage 4): the read side shows the first two
-// entries (r_valid / r_data, r_valid1 / r_data1; r_valid1 implies r_valid)
-// and takes one (r_ready) or both (r_ready && r_take2) per cycle. Two output
-// registers, refilled from the RAM by up to two entries per cycle.
+// sa_afifo2 (future_work.md §1.5 stage 4) shows the first two entries
+// (r_valid / r_data, r_valid1 / r_data1; r_valid1 implies r_valid) and takes
+// one (r_ready) or both (r_ready && r_take2) per cycle. It is two sa_afifo of
+// half the depth, entries alternating between them (even, odd): each one's
+// pointers still move by at most one per cycle, so their Gray codes change in
+// one bit at a time. (A single FIFO whose read pointer moved by two changed
+// two bits at once; the write side could see the pointer one entry past its
+// true value, the FIFO one entry less full than it was, and overwrite an
+// unread entry.)
 //
 // Each side has its own synchronous reset. Both must be held at the same
 // time (sa_axi_cdc derives the read-side reset from the write side's), so
@@ -23,8 +28,7 @@
 
 module sa_afifo #(
     parameter integer DW = 8,
-    parameter integer AW = 4,                         // log2 entries, >= 2
-    parameter integer R2 = 0                          // 1: two entries per read
+    parameter integer AW = 4                          // log2 entries, >= 2
 ) (
     input  wire          wclk,
     input  wire          wrst_n,
@@ -38,10 +42,7 @@ module sa_afifo #(
     input  wire          r_ready,
     // (DONT_TOUCH: the first flops of the read clock after the RAM stay fabric
     // flops; a consumer's DSP would otherwise absorb them as input registers)
-    (* DONT_TOUCH = "true" *) output reg [DW-1:0] r_data,
-    output reg           r_valid1,                    // R2: the second entry
-    (* DONT_TOUCH = "true" *) output reg [DW-1:0] r_data1,
-    input  wire          r_take2                      // R2: with r_ready, take both
+    (* DONT_TOUCH = "true" *) output reg [DW-1:0] r_data
 );
     localparam integer N = 1 << AW;
 
@@ -73,11 +74,12 @@ module sa_afifo #(
     end
 
     // ----------------------------------------------------------- read side
-    // (the pointers and synchronizers at module level, so that their names
-    // are the same in both modes: the build constrains them by name)
+    // (the build constrains wgray, rgray and their synchronizers by name)
     reg  [AW:0] rbin = 0;
     (* ASYNC_REG = "TRUE" *) reg [AW:0] rq1_wgray = 0, rq2_wgray = 0;
-    wire [AW:0] rbin_nx;                              // the read pointer after this cycle
+    wire        empty = rgray == rq2_wgray;
+    wire        load  = !empty && (!r_valid || r_ready);
+    wire [AW:0] rbin_nx = rbin + load;                 // steps by 0 or 1
     always @(posedge rclk) begin
         if (!rrst_n) begin
             rbin <= 0; rgray <= 0; rq1_wgray <= 0; rq2_wgray <= 0;
@@ -88,51 +90,66 @@ module sa_afifo #(
         end
     end
 
-    initial begin r_valid = 0; r_valid1 = 0; end
-    generate if (R2 == 0) begin : rd1
-        wire empty = rgray == rq2_wgray;
-        wire load  = !empty && (!r_valid || r_ready);
-        assign rbin_nx = rbin + load;
-        always @(posedge rclk) begin
-            if (load) r_data <= mem[rbin[AW-1:0]];
-            if (!rrst_n)     r_valid <= 0;
-            else if (load)   r_valid <= 1;
-            else if (r_ready) r_valid <= 0;
-            r_valid1 <= 0;
-        end
-    end else begin : rd2
-        // entries in the RAM: the synchronized write pointer, back to binary
-        reg [AW:0] wb_s;
-        integer    i;
-        always @* begin
-            wb_s[AW] = rq2_wgray[AW];
-            for (i = AW - 1; i >= 0; i = i - 1) wb_s[i] = wb_s[i + 1] ^ rq2_wgray[i];
-        end
-        wire [AW:0] avail = wb_s - rbin;
-        wire [1:0]  n_o   = r_valid + r_valid1;                         // held now
-        wire [1:0]  pop   = !r_ready ? 2'd0 : (r_take2 && r_valid1) ? 2'd2 : {1'b0, r_valid};
-        wire [1:0]  keep  = n_o - pop;
-        wire [1:0]  room  = 2'd2 - keep;
-        wire [1:0]  fill  = avail >= room ? room : avail[1:0];
-        wire [DW-1:0] m0 = mem[rbin[AW-1:0]];
-        wire [DW-1:0] m1 = mem[rbin[AW-1:0] + 1'b1];
-        wire [DW-1:0] k0 = pop == 0 ? r_data : r_data1;                 // the kept head (keep >= 1)
-        assign rbin_nx = rbin + fill;
-        // the RAM is read into a register only for an entry it holds (fill):
-        // never while the write side may be writing that entry
-        always @(posedge rclk) begin
-            if (keep != 0)       r_data <= k0;
-            else if (fill != 0)  r_data <= m0;
-            if (keep == 1) begin
-                if (fill != 0)   r_data1 <= m0;
-            end else if (keep == 0 && fill == 2)
-                                 r_data1 <= m1;
-            if (!rrst_n) begin
-                r_valid <= 0; r_valid1 <= 0;
-            end else begin
-                r_valid  <= keep + fill >= 1;
-                r_valid1 <= keep + fill == 2;
-            end
-        end
+    initial r_valid = 0;
+    always @(posedge rclk) begin
+        if (load) r_data <= mem[rbin[AW-1:0]];
+        if (!rrst_n)      r_valid <= 0;
+        else if (load)    r_valid <= 1;
+        else if (r_ready) r_valid <= 0;
+    end
+endmodule
+
+// Two entries per read: two sa_afifo of 2^(AW-1) entries, entry i in FIFO i % 2.
+// The write side writes to wsel's FIFO and waits while that one is full (the
+// order stays); the read side's head is in rsel's FIFO, the second entry in
+// the other. Capacity 2^AW + 2. r_data / r_data1 are a multiplexer of the two
+// FIFOs' output flops.
+module sa_afifo2 #(
+    parameter integer DW = 8,
+    parameter integer AW = 5                          // log2 entries (both FIFOs), >= 3
+) (
+    input  wire          wclk,
+    input  wire          wrst_n,
+    input  wire          w_valid,
+    output wire          w_ready,
+    input  wire [DW-1:0] w_data,
+
+    input  wire          rclk,
+    input  wire          rrst_n,
+    output wire          r_valid,
+    input  wire          r_ready,
+    output wire [DW-1:0] r_data,
+    output wire          r_valid1,
+    output wire [DW-1:0] r_data1,
+    input  wire          r_take2                      // with r_ready: take both
+);
+    reg  wsel = 0, rsel = 0;
+    wire [1:0] f_wready, f_rvalid, f_rready;
+    wire [DW-1:0] f_rdata [0:1];
+
+    genvar k;
+    generate for (k = 0; k < 2; k = k + 1) begin : f
+        sa_afifo #(.DW(DW), .AW(AW - 1)) q (
+            .wclk(wclk), .wrst_n(wrst_n), .w_valid(w_valid && wsel == k),
+            .w_ready(f_wready[k]), .w_data(w_data),
+            .rclk(rclk), .rrst_n(rrst_n), .r_valid(f_rvalid[k]),
+            .r_ready(f_rready[k]), .r_data(f_rdata[k]));
     end endgenerate
+
+    assign w_ready = f_wready[wsel];
+    always @(posedge wclk)
+        if (!wrst_n)                 wsel <= 0;
+        else if (w_valid && w_ready) wsel <= !wsel;
+
+    assign r_valid  = f_rvalid[rsel];
+    assign r_data   = f_rdata[rsel];
+    assign r_valid1 = r_valid && f_rvalid[!rsel];
+    assign r_data1  = f_rdata[!rsel];
+    wire   pop0 = r_ready && r_valid;                  // the head
+    wire   pop1 = pop0 && r_take2 && r_valid1;         // and the second entry
+    assign f_rready[0] = rsel ? pop1 : pop0;
+    assign f_rready[1] = rsel ? pop0 : pop1;
+    always @(posedge rclk)
+        if (!rrst_n)              rsel <= 0;
+        else if (pop0 && !pop1)   rsel <= !rsel;       // one taken: the head moves over
 endmodule
