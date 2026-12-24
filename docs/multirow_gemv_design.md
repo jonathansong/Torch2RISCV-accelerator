@@ -1,0 +1,196 @@
+# Multi-row GEMV: one weight stream for two rows
+
+Status: design draft, G0 (modelling) done 2026-12-25; nothing implemented.
+Baseline: `main` `d1fc7ef`, the stage 4 overlay of record
+`d16_100mhz_w128_p6_gemv2_np4_m3hp0_rvhpc1_hp250_pcpi_fifo2` (`future_work.md` §1.5).
+Source: the plan `multirow_gemv_plan` v1.2 (2026-12-24, Chinese, not in the
+repository) and its review; this document keeps what the code and the model
+support and records where they differ from the plan.
+
+## 1. Goal and scope
+
+The GEMV unit streams a weight matrix once per decode step and multiplies it with
+one activation row. Two sequences decoded together use the same weights; with the
+unit taking two rows per weight beat (MR = 2), the weight stream, which is most of
+a step, is paid once for both. The aim is a hardware / compiler / runtime co-design
+study, not single-stream speed:
+
+- ISA and ABI: the row count in every command, capability negotiation, loader checks;
+- a memory layout chosen together by the compiler and the hardware (§4.2);
+- kernel selection over three engines (D16 array, one-row GEMV, multi-row GEMV)
+  with a calibrated cost model;
+- runtime: per-sequence KV slots and an active-row table, later paged KV;
+- cross-layer bit-exactness (compiler, functional simulator, RTL, board) and the
+  model's prediction error as a reported result.
+
+Order (changed from the plan: the software path before the RTL):
+
+| Stage | Work | Gate |
+|---|---|---|
+| G0 | model of the current step and of B = 2 (this document §3) | done; ×1.41–1.74 aggregate predicted |
+| G1 | B = 2 on today's hardware: export, two KV slots, Engine API, small-M lowering by serial GEMV | logits of both sequences byte-equal with two single runs; ARM time split per step / per sequence measured |
+| G2 | MR = 2 RTL (§4), funcsim, ISA / CAPS / loader | unit and system tests; OOC timing |
+| G3 | the compiler emits `rows = 2`; kernel selection | golden corpus unchanged for M = 1; dispatch_check |
+| G4 | board: overlay, bwtest, the two-sequence models | bit-exact; measured against §3 |
+| G5+ | paged KV, serving; long-context attention (§3.6) | separate designs |
+
+## 2. Baseline facts checked in the code
+
+| Item | Where | Fact |
+|---|---|---|
+| PCPI `gemv_run` | `sa_pcpi.v:170-173` | rs2 [15:0] C, [18:16] strips − 1, [28] acc; [27:19] free |
+| Descriptor LD mode GEMV | `sa_cmdfetch.v:214-215` | w3 up to bit 58 used; [60:59] free |
+| CAPS | `sa_legacy.v:103-104` | GEMV bits 25–27 used; 28–31 free |
+| Loader check | `sa_loader.c:368` | mask `0x03E00000` (bits 21–25): a new bit must join it |
+| K limit | `sa_gemv.v:84-85` | `rb = K × D` is 16 bits: K ≤ 4080 per command |
+| x buffer | routed design | per lane 2 × RAMB36E2, simple dual port 512 × 72: 128 bits × 512 words, 256 used |
+| Accumulators | routed design | per lane `am[0:7]` (8 × 512 bits) in LUTRAM; 2,516 LUTRAM cells in the GEMV |
+
+## 3. G0: the model
+
+`compiler/tests/multirow_model.py` on functional-simulator traces of the v3.0
+bundles (`build/perfmodel/g0/*_v314.trace`, 32-token prompt, the second decode
+step, context about 48), with `perf_model.py`'s command-level timing at the
+overlay's nominal 128 B / cycle and the earlier VE / front-end calibrations.
+
+### 3.1 Validation against the board (stage 4 overlay, `profile --batch`, per step)
+
+| | Qwen3-0.6B model / board | Llama-3.2-1B model / board |
+|---|---|---|
+| device cycles | 7.654M / 7.562M (+1.2%) | 11.748M / 11.701M (+0.4%) |
+| LD busy | 5.819M / 5.679M | 10.691M / 10.621M |
+| EX busy | 0.425M / 0.425M | 0.193M / 0.193M |
+| VE busy | 2.264M / 2.256M | 1.736M / 1.817M |
+| ST busy | 0.281M / 0.166M | 0.166M / 0.115M |
+| LD bytes | 607.1 / 607.1 MB | 1242.7 / 1242.7 MB |
+
+Nothing was fitted to these totals (the GEMV bandwidth is the nominal one), so the
+error is a prediction error. ST is overestimated (small).
+
+Per export (`profile`, one list per dispatch, the board's event counters;
+`build/perfmodel/g0/per_export_check.txt`): every Linear export within +0% to +3%,
+decode attention −1% (Qwen3) and −8% (Llama), small norms and elementwise exports
+−8% to −32% (a few thousand cycles each); totals 7.65M / 7.65M (−0.0%) and
+11.75M / 11.76M (−0.1%). The board's batched step (one list) is 1.2% (Qwen3) and
+0.5% (Llama) shorter than the per-dispatch one.
+
+### 3.2 Where a step goes
+
+| | Qwen3 | Llama |
+|---|---|---|
+| Linear exports (`matvec_like_*`) | 72.5% of the step | 90.3% |
+| weights streamed | 596 MB | 1236 MB |
+| time that goes if the weight stream were free | 55.8% | 76.9% |
+| decode attention (T ≈ 48) | 21.5% | 6.7% |
+| ARM time per step outside the device (board) | 4.82 ms | 2.73 ms |
+
+Qwen3's fused SwiGLU export (`matvec_like_192x16x1024`, 22% of the step) is only
+60% stream-bound: its VE work (gate, SiLU, quantize) runs per sequence.
+
+### 3.3 Two sequences per step
+
+Model of B = 2, MR = 2: a Linear GEMV command serves both rows (weights once, x
+load and writeback twice); every other command of a Linear export, and every other
+export, runs once per sequence, with no overlap between the two copies
+(conservative). ARM time once per step (one list) or once per sequence.
+
+| | Qwen3 ms / step | tok/s total | per sequence | aggregate | Llama ms / step | tok/s total | per sequence | aggregate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| B1 | 81.4 | 12.29 | 12.29 | 1.00× | 120.2 | 8.32 | 8.32 | 1.00× |
+| B2 serial | 162.7 | 12.29 | 6.15 | 1.00× | 240.4 | 8.32 | 4.16 | 1.00× |
+| B2 shared, ARM per sequence | 115.7 | 17.29 | 8.65 | 1.41× | 141.0 | 14.19 | 7.09 | 1.71× |
+| B2 shared, ARM per step | 110.8 | 18.04 | 9.02 | 1.47× | 138.2 | 14.47 | 7.23 | 1.74× |
+
+At a longer context the gain falls, since attention runs per sequence. Qwen3 at
+T ≈ 528 (a 512-token prompt, `qwen3_v314_t512.trace`, model only): the step is
+10.91M cycles (attention 44.9%, Linear 50.9%), B2 shared 1.26× (ARM per sequence)
+to 1.29× (per step).
+
+The plan's estimate (1.43–1.50× for Qwen3) holds at short context; its 48.6 ms weight share has no
+source, the model gives 42.7 ms of stream-bound time (55.8% of 76.5 ms). Each
+sequence is slower than alone (Qwen3 9.0 against 12.3 tok/s): the gain is aggregate.
+The ARM split matters less than the plan feared (±0.06×).
+
+### 3.4 Kernel selection: the array does not win for decode
+
+The D16 array streams its weights through LD at 16 B / cycle; a pass over W costs
+about W / 16 cycles for up to 16 rows. The GEMV with MR rows costs about
+ceil(M / MR) × W / 128. With MR = 2 the two meet at M = 16; for M ≤ 16 the
+multi-row GEMV is never slower on weight-bound Linear layers. Prefill chunks of 16
+rows (now on the array, about 8.5× a decode step) are an open question for G0b:
+with MR = 2 they would need 8 passes, equal in weight time, but the per-row VE work
+differs between the two lowerings.
+
+### 3.5 Shapes (Linear GEMV commands per step)
+
+| Model | K | commands | x words at M = 2 (2K / 16) |
+|---|---:|---:|---:|
+| Qwen3 | 1024 / 2048 / 3072 | 3427 / 224 / 224 | 128 / 256 / 384 |
+| Llama | 32 / 2048 / 4080 | 256 / 3690 / 512 | 4 / 256 / 510 |
+
+Llama's down projection (K = 8192) is split 4080 + 4080 + 32; the 32-wide tail
+(256 commands) is a pre-existing inefficiency. Every shape fits 510 x words, so
+the layout of §4.2 needs no extra K split.
+
+### 3.6 Attention at long context is VE-bound, not DDR-bound
+
+Qwen3 decode attention per layer (model, the same export at two contexts):
+
+| T | cycles | LD busy | EX busy | VE busy | of which VE transpose | K / V bytes per step |
+|---:|---:|---:|---:|---:|---:|---:|
+| 48 | 58.7k | 13.4k | 15.2k | 45.0k | 13.1k | 2.8 MB |
+| 528 | 174.9k | 58.5k | 55.6k | 140.2k | 55.9k | 30.3 MB |
+
+The plan's G5 (one V stream for the two query heads of a GQA group) would save
+about half of the V bytes: at T = 528 some 7.6 MB, about 0.06M cycles of a 10.9M
+step (0.5%). The time is in the VE (transposes 40% of it) and the array, so G5 is
+dropped from this line. The long-context target is the attention lowering itself,
+for example a K-cache layout that removes the transpose: a compiler / memory
+layout question of its own.
+
+### 3.7 Memory
+
+One more KV slot: Qwen3 28 layers × 2 × 2.1 MB = 118 MB at 2048 tokens, Llama 16 ×
+2 × 1.06 MB = 34 MB. Qwen3's device peak is 690 MB of an 809 MB heap in a 1536 MiB
+pool: a second slot fits.
+
+## 4. Hardware (G2)
+
+### 4.1 Semantics
+
+`ACC[C + (m·S + s)·cstep][j] = (acc ? ACC[…] : 0) + Σ_k x_m[k] · W_s[k][j]`,
+m < M ≤ MR, with x_m at SPAD_A words `xword + m·Q`, Q = K / 16 (the plan's §3.1).
+M − 1 in rs2[20:19] of `gemv_run` and in w3[60:59] of the descriptor; per command,
+no configuration state. CAPS bit 28 = MR ≥ 2; the loader's mask extended; a bundle
+that needs MR = 2 is refused on MR = 1 hardware (old hardware ignores the bits and
+would run it as M = 1).
+
+### 4.2 x buffer: rows interleaved, no new BRAM
+
+The x buffer has one read port (simple dual port) and 256 of its 512 words free.
+At M = 2 each 128-bit word holds 8 k of both rows: `{x1[k..k+7], x0[k..k+7]}`.
+
+- One read gives both rows' x for 8 k; 2 × 4080 / 16 = 510 words fit the 512.
+- Load: SPAD_A words of row 0 and row 1 read in turn, each split into the low or
+  high half of two buffer words; one read and one write per cycle, 2Q cycles.
+- The two-beat pairing (`sa_ld.v:354`, `kh[3:0] != 15`) becomes `kh[2:0] != 7` at
+  M = 2: no loss when aligned, at most one single beat per 8 k otherwise.
+- M = 1 keeps today's layout; the residency tag gains M (layouts differ).
+
+The plan's URAM options are not needed.
+
+### 4.3 Cost
+
+- Multipliers: +128 (DSP 477 → 605 of 1,248).
+- Accumulators: a second `am` per lane (two writes per cycle): about +2.5k LUTRAM.
+- Adders, writeback mux, control: estimate +5k–8k LUT in all (margin 16.7k).
+- Writeback: 2 × M × S cycles per command, x load 2Q.
+- MR = 4 does not fit the LUT margin; W4A8 would reuse the same 256 multipliers
+  (`future_work.md` §1.5), a choice to make before G2.
+
+## 5. Open questions
+
+- G0b: prefill on the
+  multi-row GEMV; the attention VE work at long context (§3.6).
+- G1: how the B = 2 export shares one weight allocation; the Engine API for a step
+  over an active-sequence list; how llama.cpp / vLLM present two slots.
