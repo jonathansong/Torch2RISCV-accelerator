@@ -188,9 +188,51 @@ The plan's URAM options are not needed.
 - MR = 4 does not fit the LUT margin; W4A8 would reuse the same 256 multipliers
   (`future_work.md` §1.5), a choice to make before G2.
 
-## 5. Open questions
+## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
-- G0b: prefill on the
-  multi-row GEMV; the attention VE work at long context (§3.6).
-- G1: how the B = 2 export shares one weight allocation; the Engine API for a step
-  over an active-sequence list; how llama.cpp / vLLM present two slots.
+### 5.1 What exists
+
+- Export (`compiler/frontend/hf_generic.py`): `main` (decode, `input_ids[1, 1]`),
+  `prefill` / `prefill_kv` (`[1, M]`) in one module (`aot.FxPrograms`), sharing the
+  parameters and the KV cache: one K and one V mutable global (`SaCache`, int8 rows
+  `[layers × T, kv_heads × head_dim]`, layer l at `l × T + position`). `valid[T]`
+  carries the attention length (one dynamic dimension).
+- Prefill already has the shape of a two-sequence step: `_attention_rows` computes
+  the M rows' q / k / v projections together, then each row's attention at its own
+  scalar position (`cache.positions[m]`), then o_proj on the M rows.
+- Engine (`compiler/runtime/llm/sa_llm.h`): one active session per engine;
+  `sa_llm_eval` calls `main`, `prefill` or `prefill_kv`.
+
+### 5.2 Experiment: rows = 2 through today's compiler
+
+SmolLM2-135M W8A8 exported with `--prefill 2` (`build/hfgen/g1_smollm2_p2`): it
+compiles, 187 executables for the accelerator, 1 for the host, nothing left to the
+host fallback. The two-row dispatches are `matmul_like_2x{12,36,96}x16x576`,
+`matmul_like_2x36x16x1536`, `reduction_2x576`, `elementwise_2x576`. But the
+two-row prefill is **not bit-exact with decode** (0 / 5 rows; the 16-row prefill
+is): the Linear matcher takes only `rows % 16 == 0` (`SahlKernels.cpp`), so these
+take another lowering with another numeric order. G1's first task is to find
+which dispatch diverges and give small M the decode GEMV's contract (M GEMV
+commands, serial, each row's own quantization).
+
+### 5.3 Plan
+
+1. Compiler: small-M Linear (and the fused FFN, norms) lowered as M decode GEMVs;
+   two-row prefill bit-exact with decode (the test above passes).
+2. Export: `SaCache` with S = 2 slots (`(s × L + l) × T + position`), per-slot
+   `main` / `prefill` / `prefill_kv` (static slot: no dynamic base), and `decode2`
+   (`input_ids[1, 2]`, row s on slot s, `_attention_rows` with a per-row cache
+   slice); attention length the larger of the two (`valid`), each row masked by its
+   own position.
+3. Engine: two sessions per engine bound to slots; `sa_llm_eval_batch(sessions,
+   tokens, logits)` for one decode token per session (`decode2`, or the slot's
+   `main` when one is active); prefill per session as now.
+4. Checks: each row of `decode2` byte-equal with its slot's `main` at the same
+   history (sim, then board); the ARM time per step and per sequence measured.
+
+## 6. Open questions
+
+- G0b: prefill on the multi-row GEMV; the attention VE work at long context (§3.6).
+- Two sequences with very different lengths: one `valid` (the longer) wastes the
+  shorter row's attention; per-row lengths need two dynamic dimensions.
+- How llama.cpp / vLLM present two slots (after G1).
