@@ -24,6 +24,7 @@ TargetConfig TargetConfig::fromAttr(DictionaryAttr config) {
   get("params", c.params);
   get("gemv_ports", c.gemvPorts);
   get("gemv_ksplit", c.gemvKSplit);
+  get("gemv_mr", c.gemvMr);
   get("attn_block", c.attnBlock);
   get("chunk_block", c.chunkBlock);
   return c;
@@ -37,6 +38,7 @@ std::string TargetConfig::invalid() const {
   if (!pow2(accBytes) || accBytes / (4 * d) > (1 << 16) || accBytes / (4 * d) < 64)
     return "acc_bytes must be a power of two, at most 2^16 words of 4 * D bytes";
   if (gemvPorts < 0 || gemvPorts > 4 || (gemvPorts && d != 16)) return "gemv_ports must be 0..4 (D = 16 only)";
+  if (gemvMr < 1 || gemvMr > 2 || (gemvMr > 1 && !gemvPorts)) return "gemv_mr must be 1 or 2 (2: with the GEMV unit)";
   return "";
 }
 
@@ -51,6 +53,7 @@ void TargetConfig::addTo(Builder &b, SmallVectorImpl<NamedAttribute> &attrs) con
   add("params", params);
   if (gemvPorts) add("gemv_ports", gemvPorts);
   if (!gemvKSplit) add("gemv_ksplit", 0);
+  if (gemvMr > 1) add("gemv_mr", gemvMr);
   if (attnBlock) add("attn_block", attnBlock);
   if (chunkBlock) add("chunk_block", chunkBlock);
 }

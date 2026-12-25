@@ -1208,6 +1208,17 @@ bool Lowerer::gemv(sahl::GemvOp g) {
   auto x = bufOf(g.getX()), c = bufOf(g.getAcc());
   if (!x || !c) return false;
   if ((x->la >> 28) != uint32_t(::sa::MEM_SPAD_A) || x->vt != ::sa::VT_I8 || x->dyn) return fail("gemv: x");
+  // M rows of x (GEMV_MR, docs/multirow_gemv_design.md §4.1): x [M, K] contiguous (row m at
+  // word xword + m K / 16), acc [M S, D] (row m's strip s at word m S + s)
+  auto xt = cast<MemRefType>(g.getX().getType());
+  const int64_t mrows = xt.getRank() == 2 ? xt.getDimSize(0) : 1;
+  if (xt.getRank() > 2 || mrows < 1 || mrows > cfg.gemvMr) return fail("gemv: rows of x beyond the unit's GEMV_MR");
+  if (mrows > 1) {
+    auto ct = cast<MemRefType>(g.getAcc().getType());
+    if (!xt.hasStaticShape() || !xt.getLayout().isIdentity() || x->n != xt.getNumElements() ||
+        ct.getNumElements() != mrows * cast<MemRefType>(g.getW().getType()).getDimSize(0) * d)
+      return fail("gemv: two rows of x (x [M, K] contiguous, acc [M S, D])");
+  }
   if ((c->la >> 28) != uint32_t(::sa::MEM_ACC)) return fail("gemv: accumulator");
   auto wt = cast<MemRefType>(g.getW().getType());
   // (a dynamic K: the packed V cache's [nc, T, D] in p . V, rows bytes T * D a dynamic field)
@@ -1238,6 +1249,10 @@ bool Lowerer::gemv(sahl::GemvOp g) {
   ld.setXword(int64_t(x->la & 0xFFFF));
   ld.setCstep(1);
   if (g.getAccumulate()) ld.setGemvAcc(true);
+  if (mrows > 1) {
+    if (r->dynMid || xt.getDimSize(1) != k) return fail("gemv: two rows of x need a static K of x's rows");
+    ld.setGemvRows(mrows);
+  }
   advanced(ld, adv);
   return true;
 }
@@ -1437,6 +1452,7 @@ struct SahlToSahwPass : public PassWrapper<SahlToSahwPass, OperationPass<ModuleO
       cfg.spadBytes = optSpadKB * 1024;
       cfg.accBytes = optAccKB * 1024;
       cfg.gemvPorts = optGemvPorts;
+      cfg.gemvMr = optGemvMr;
       cfg.ukernels = optUkernels;
       cfg.maxDynamic = optMaxDynamic;
     }
@@ -1472,6 +1488,8 @@ struct SahlToSahwPass : public PassWrapper<SahlToSahwPass, OperationPass<ModuleO
   Option<int64_t> optAccKB{*this, "acc-kb", llvm::cl::desc("ACC size (KB, two banks)"), llvm::cl::init(256)};
   Option<std::string> optUkernels{*this, "ukernels", llvm::cl::desc("micro-kernels: all, none or a list"),
                                   llvm::cl::init("all")};
+  Option<int64_t> optGemvMr{*this, "gemv-mr", llvm::cl::desc("rows of x per GEMV command (GEMV_MR)"),
+                            llvm::cl::init(1)};
   Option<int64_t> optGemvPorts{*this, "gemv-ports", llvm::cl::desc("read ports of the GEMV unit (0: none)"),
                                llvm::cl::init(0)};
   Option<int64_t> optMaxDynamic{*this, "max-dynamic", llvm::cl::desc("upper bound of a dynamic dimension"),

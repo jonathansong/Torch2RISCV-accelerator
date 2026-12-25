@@ -115,12 +115,14 @@ def Sahw_LdOp : Sahw_Op<"ld", [AttrSizedOperandSegments]> {
   let description = [{
     Mode GEMV (2, docs/k2b_gemv_design.md): `rows` weight strips of row_bytes
     (K x D) stream into the GEMV unit; ACC word laddr + s * cstep = x . strip s
-    (+ itself with gemv_acc), x = K int8 at SPAD_A word xword.
+    (+ itself with gemv_acc), x = K int8 at SPAD_A word xword. gemv_rows M
+    (1 or 2, GEMV_MR): x_m at SPAD_A word xword + m * K / 16, its results at
+    ACC word laddr + (m * rows + s) * cstep (docs/multirow_gemv_design.md §4.1).
   }];
   let arguments = !con((ins Optional<Sahw_BaseType>:$base, I64Attr:$ddr, I64Attr:$laddr, I64Attr:$rows,
                             I64Attr:$row_bytes, I64Attr:$pitch, DefaultValuedAttr<I64Attr, "0">:$mode), DynArgs,
                        (ins DefaultValuedAttr<I64Attr, "0">:$xword, DefaultValuedAttr<I64Attr, "0">:$cstep,
-                            UnitAttr:$gemv_acc));
+                            UnitAttr:$gemv_acc, DefaultValuedAttr<I64Attr, "1">:$gemv_rows));
   let assemblyFormat = "($base^)? (`dyn` `(` $dyn^ `)`)? attr-dict";
 }
 def Sahw_StOp : Sahw_Op<"st", [AttrSizedOperandSegments]> {

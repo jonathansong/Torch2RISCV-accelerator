@@ -35,6 +35,7 @@ struct TargetConfig {
   int64_t dynFields = 2;             // dynamic fields per descriptor
   int64_t bases = 16, params = 8;    // BASE / PARAM registers (BASE15: prefixes)
   int64_t gemvPorts = 0;             // K2b streaming GEMV unit (LD mode GEMV) and its read ports; 0: none
+  int64_t gemvMr = 1;                // rows of x per GEMV command the unit takes (GEMV_MR; docs/multirow_gemv_design.md §4)
   int64_t gemvKSplit = 1;            // decode's GEMV over a K beyond 4080 in K blocks (WP6; 0: such layers on EX)
   int64_t attnBlock = 0;             // C6.5: rows of T per block of the tiled q . K^T (0: 128; at most one SPAD_B bank)
   int64_t chunkBlock = 0;            // keys per block of a prefill chunk's attention kernel (0: 64; docs/fusion_design.md §6.7)

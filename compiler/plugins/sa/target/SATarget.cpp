@@ -66,6 +66,7 @@ struct SAOptions {
   int gemvPorts = 0;
   // WP6: decode's GEMV over K > 4080 in K blocks (off: those layers on EX, the ablation's baseline).
   bool gemvKSplit = true;
+  int gemvMr = 1;
   // C6.5: rows of T per block of the tiled decode q . K^T (0: 128, at most what one SPAD_B bank holds).
   int attnBlock = 0;
   // Keys per block of a prefill chunk's attention kernel (0: 64; docs/fusion_design.md §6.7).
@@ -111,6 +112,9 @@ struct SAOptions {
                                            "comma-separated) on the host (testing)."));
     binder.opt<int>("iree-sa-gemv-ports", gemvPorts, llvm::cl::cat(category),
                     llvm::cl::desc("Read ports of the streaming GEMV unit (K2b; 0: none): decode's linear layers use it."));
+    binder.opt<int>("iree-sa-gemv-mr", gemvMr, llvm::cl::cat(category),
+                    llvm::cl::desc("Rows of x per GEMV command the unit takes (GEMV_MR, 1 or 2): two rows of a "
+                                   "few-row linear layer or FFN share one weight stream."));
     binder.opt<bool>("iree-sa-gemv-k-split", gemvKSplit, llvm::cl::cat(category),
                      llvm::cl::desc("Decode's GEMV over a K beyond 4080 in K blocks (WP6; false: such layers on EX)."));
     binder.opt<int>("iree-sa-attn-block", attnBlock, llvm::cl::cat(category),
@@ -151,6 +155,7 @@ getSAExecutableTarget(MLIRContext *context, const SAOptions &options) {
   tc.accBytes = int64_t(options.accKB) << 10;
   tc.gemvPorts = options.gemvPorts;
   tc.gemvKSplit = options.gemvKSplit;
+  tc.gemvMr = options.gemvMr;
   tc.attnBlock = options.attnBlock;
   tc.chunkBlock = options.chunkBlock;
   tc.addTo(b, config);
@@ -294,8 +299,10 @@ public:
     // sa-desc version 3 (compiler/runtime/tools/sadesc.py): header, export
     // table, templates (64-byte aligned), names, register setup tables, the
     // export extensions (prefix, head, bindings read / written, SPAD_B use)
-    // required CAPS: DESC, FPVE, CMDX; [25] LD mode GEMV when the target has the unit
-    const uint32_t CAPS = (1u << 21) | (1u << 23) | (1u << 24) | (tc.gemvPorts ? 1u << 25 : 0u);
+    // required CAPS: DESC, FPVE, CMDX; [25] LD mode GEMV when the target has the unit;
+    // [28] GEMV commands of two rows (GEMV_MR = 2) when the target takes them
+    const uint32_t CAPS = (1u << 21) | (1u << 23) | (1u << 24) | (tc.gemvPorts ? 1u << 25 : 0u) |
+                          (tc.gemvPorts && tc.gemvMr > 1 ? 1u << 28 : 0u);
     uint32_t n = exports.size(), expOff = 64;
     uint32_t tmplOff = (expOff + 32 * n + 63) / 64 * 64;
     std::string tmpl, strings, table, setups;

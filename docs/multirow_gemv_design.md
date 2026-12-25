@@ -229,6 +229,38 @@ Verification:
   605 DSP (+128, as §4.3 estimated), 99.8 % of the CLBs. It fits, with little
   room left for MR = 4 or other units on the same overlay. Board measurement: G4.
 
+### 4.5 G3: the compiler emits two-row commands (2026-12-26)
+
+`--iree-sa-gemv-mr=2` (`SA_GEMV_MR=2` in `compile_sa.sh`; the target config's
+`gemv_mr`, required CAPS bit 28):
+
+- `sahl.gemv` takes x [M, K] (M ≤ `gemv_mr`, contiguous in SPAD_A) and acc
+  [M·S, D]; `sahl-to-sahw` sets `sahw.ld`'s `gemv_rows`, serialized into
+  w3[60:59]. A unit of one row refuses it (lit `sahl_gemv_rows.mlir`).
+- `expandLinearFewRows` and `expandFfnFewRows` take the rows in pairs: one x
+  load [2, K], one GEMV command per group of ncg ≤ 8 strips for both rows, the
+  accumulator of a chunk laid out per group as row 0's strips then row 1's; the
+  epilogue (the gating) per row and group, the per-column inputs loaded once,
+  each row's scalars its own. A pair is taken when K ≤ 4,080 (one K block: the
+  rows contiguous, 2Q ≤ 510 buffer words) and x is int8; an odd row, or a layer
+  the pair does not cover, keeps the per-row kernel.
+- Unchanged at MR = 1 (golden corpus identical). decode2's attention stays per
+  row: its "weights" are the sequence's own V cache.
+
+Two-slot SmolLM2 (`build/hfgen/g3_mr2`, `--slots 2`, D = 16, 4 ports):
+
+| | GEMV commands per step | model (cycles) | LD bytes per step | tokens/s vs one sequence |
+|---|---:|---:|---:|---:|
+| `main` (one sequence) | 2,034 | 2.94M | 136.9 MB | 1× |
+| `decode2`, MR = 1 (§5.3) | 4,068 | 5.80M | 274.1 MB | 1.01× |
+| `decode2`, MR = 2 | 2,304 | 3.71M | 138.8 MB | 1.58× |
+
+(Per step from the sim's trace, through `perf_model.py`. The GEMV commands
+left at one row under MR = 2 include the attention's p · V.) Oracle: decode2's and the two-row prefill dispatches, 66,
+OK at t = 16, t = 32 dirty and pos 0; S1–S4 byte-equal on the sim. The 1.58×
+is in the range the plan expected (1.4–1.7×); the board measurement is G4 (the
+`_mr2` overlay of §4.4).
+
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
 ### 5.1 What exists
