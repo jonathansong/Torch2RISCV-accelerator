@@ -140,6 +140,11 @@ struct FfnPlan {
   SmallVector<std::pair<int, Value>> chunked;  // epilogue inputs fp32 [N]: (input, DDR)
   SmallVector<std::pair<int, Value>> whole;    // scalar epilogue inputs: (input, DDR)
   Value out;                                   // h: the epilogue's result (local, [N])
+  // M < D rows of x (decodeS's sequences, a small prefill chunk; 0: decode's):
+  // x [M, K], h [M, N], the gating over (m, n), its per-row inputs [M] (each row
+  // decode's kernel, expandFfnFewRows; docs/multirow_gemv_design.md §5.3)
+  int64_t rows = 0;
+  SmallVector<std::pair<int, Value>> rowv;
 };
 
 // ------------------------------------------------------------ decode's attention, fused (docs/fusion_design.md §6.4.2)

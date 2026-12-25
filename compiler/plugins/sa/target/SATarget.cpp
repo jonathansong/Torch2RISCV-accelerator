@@ -411,7 +411,7 @@ struct SASession final
       // already in a dispatch region): the region then holds the forms the backend knows
       passManager.addPass(DispatchCreation::createFoldUnitExtentDimsPass());
       passManager.addPass(createCanonicalizerPass());
-      passManager.addPass(sa::createFormFfnRegionsPass(true));
+      passManager.addPass(sa::createFormFfnRegionsPass(true, options.d));
     }
     if (options.formMoe) passManager.addPass(sa::createIsolateMoeExpertsPass());
   }

@@ -1049,15 +1049,20 @@ static Operation *zeroInit(Value acc) {
   return nullptr;
 }
 
-static bool gemvContraction(linalg::GenericOp con, sahl::LoadOp &lx, sahl::LoadOp &lw, Operation *&fill) {
+// (rows: also the form of M rows of x, (m, t, j, k) x[m, k] W[t, k, j]; *rows = M, 0 for decode's)
+static bool gemvContraction(linalg::GenericOp con, sahl::LoadOp &lx, sahl::LoadOp &lw, Operation *&fill,
+                            int64_t *rows = nullptr) {
   MLIRContext *ctx = con.getContext();
-  AffineExpr d0, d1, d2;
-  bindDims(ctx, d0, d1, d2);
+  AffineExpr d0, d1, d2, d3;
+  bindDims(ctx, d0, d1, d2, d3);
   auto maps = con.getIndexingMapsArray();
   auto it = con.getIteratorTypesArray();
-  if (con.getNumDpsInputs() != 2 || con.getNumDpsInits() != 1 || it.size() != 3 ||
-      it[2] != utils::IteratorType::reduction || maps[0] != AffineMap::get(3, 0, {d2}, ctx) ||
-      maps[1] != AffineMap::get(3, 0, {d0, d2, d1}, ctx) || maps[2] != AffineMap::get(3, 0, {d0, d1}, ctx))
+  if (con.getNumDpsInputs() != 2 || con.getNumDpsInits() != 1) return false;
+  const bool r4 = rows && it.size() == 4 && it[3] == utils::IteratorType::reduction &&
+                  maps[0] == AffineMap::get(4, 0, {d0, d3}, ctx) && maps[1] == AffineMap::get(4, 0, {d1, d3, d2}, ctx) &&
+                  maps[2] == AffineMap::get(4, 0, {d0, d1, d2}, ctx);
+  if (!r4 && (it.size() != 3 || it[2] != utils::IteratorType::reduction || maps[0] != AffineMap::get(3, 0, {d2}, ctx) ||
+              maps[1] != AffineMap::get(3, 0, {d0, d2, d1}, ctx) || maps[2] != AffineMap::get(3, 0, {d0, d1}, ctx)))
     return false;
   Block &b = con.getRegion().front();
   auto y = cast<linalg::YieldOp>(b.getTerminator());
@@ -1075,8 +1080,10 @@ static bool gemvContraction(linalg::GenericOp con, sahl::LoadOp &lx, sahl::LoadO
   lw = loadInto(con.getDpsInputs()[1]);
   if (!lx || !lw) return false;
   auto xt = cast<MemRefType>(lx.getSrc().getType()), wt = cast<MemRefType>(lw.getSrc().getType());
-  if (!xt.getElementType().isInteger(8) || xt.getRank() != 1 || !wt.getElementType().isInteger(8) || wt.getRank() != 3)
+  if (!xt.getElementType().isInteger(8) || xt.getRank() != (r4 ? 2 : 1) || !wt.getElementType().isInteger(8) ||
+      wt.getRank() != 3)
     return false;
+  if (rows) *rows = r4 ? xt.getDimSize(0) : 0;
   fill = zeroInit(con.getDpsInits()[0]);
   return fill != nullptr;
 }
@@ -1084,16 +1091,19 @@ static bool gemvContraction(linalg::GenericOp con, sahl::LoadOp &lx, sahl::LoadO
 bool KernelMatcher::matchFfn(linalg::GenericOp con) {
   sahl::LoadOp lx, lw;
   Operation *fill;
-  if (!gemvContraction(con, lx, lw, fill)) return false;
+  int64_t rows = 0;                               // (M < D rows of x: FfnPlan::rows)
+  if (!gemvContraction(con, lx, lw, fill, &rows)) return false;
+  if (rows >= d) return false;
+  const unsigned rk = rows ? 2 : 1;               // h's rank: [N], or [M, N]
   // the accumulator: the contraction, its zero initialization, one collapse to
   // [N] (and the copy initializing the other accumulator from it)
-  auto collapseOf = [](Value acc, Operation *c, Operation *fl) -> memref::CollapseShapeOp {
+  auto collapseOf = [rk](Value acc, Operation *c, Operation *fl) -> memref::CollapseShapeOp {
     memref::CollapseShapeOp cs;
     for (Operation *u : acc.getUsers()) {
       if (u == c || u == fl || isa<memref::DeallocOp>(u)) continue;
       if (auto cp = asCopy(u); cp && cp.getDpsInputs()[0] == acc && cp->isBeforeInBlock(c)) continue;
       auto x = dyn_cast<memref::CollapseShapeOp>(u);
-      if (!x || cs || cast<MemRefType>(x.getType()).getRank() != 1) return {};
+      if (!x || cs || cast<MemRefType>(x.getType()).getRank() != rk) return {};
       cs = x;
     }
     return cs;
@@ -1101,13 +1111,18 @@ bool KernelMatcher::matchFfn(linalg::GenericOp con) {
   auto cs = collapseOf(con.getDpsInits()[0], con, fill);
   if (!cs || !cs->hasOneUse()) return false;
   auto epi = dyn_cast<linalg::GenericOp>(*cs->getUsers().begin());
-  if (!epi || epi.getNumDpsInits() != 1 || epi.getNumLoops() != 1 || epi.getNumReductionLoops() ||
+  if (!epi || epi.getNumDpsInits() != 1 || epi.getNumLoops() != rk || epi.getNumReductionLoops() ||
       !epi.getIndexingMapsArray().back().isIdentity())
     return false;
   auto ot = cast<MemRefType>(epi.getDpsInits()[0].getType());
-  const int64_t N = ot.getNumElements();
-  if (!ot.getElementType().isF32() || !ot.hasStaticShape()) return false;
+  if (!ot.getElementType().isF32() || !ot.hasStaticShape() || ot.getRank() != rk) return false;
+  const int64_t N = ot.getShape().back();
+  if (rows && ot.getDimSize(0) != rows) return false;
+  MLIRContext *ctx = con.getContext();
+  const AffineMap colMap = AffineMap::get(2, 0, {getAffineDimExpr(1, ctx)}, ctx),
+                  rowMap = AffineMap::get(2, 0, {getAffineDimExpr(0, ctx)}, ctx);
   FfnPlan p;
+  p.rows = rows;
   p.epi = epi;
   p.out = epi.getDpsInits()[0];
   p.x = lx.getSrc();
@@ -1125,7 +1140,8 @@ bool KernelMatcher::matchFfn(linalg::GenericOp con) {
           ci = g;
       sahl::LoadOp lxi, lwi;
       Operation *fi;
-      if (!ci || nacc == 2 || !m.isIdentity() || !gemvContraction(ci, lxi, lwi, fi) || lxi != lx ||
+      int64_t rowsi = 0;
+      if (!ci || nacc == 2 || !m.isIdentity() || !gemvContraction(ci, lxi, lwi, fi, &rowsi) || rowsi != rows || lxi != lx ||
           collapseOf(c.getSrc(), ci, fi) != c || cast<MemRefType>(lwi.getSrc().getType()) != cast<MemRefType>(lw.getSrc().getType()))
         return false;
       p.con[nacc] = ci;
@@ -1141,9 +1157,12 @@ bool KernelMatcher::matchFfn(linalg::GenericOp con) {
     for (Operation *u : in.getUsers())
       if (u != epi.getOperation() && u != l.getOperation() && !isa<memref::DeallocOp>(u)) return false;
     auto it = cast<MemRefType>(in.getType());
-    if (it.getRank() == 0 && m.getNumResults() == 0 && it.getElementType().isF32()) p.whole.push_back({i, l.getSrc()});
-    else if (it.getRank() == 1 && m.isIdentity() && it.getElementType().isF32() && it.getNumElements() == N)
+    const bool f = it.getElementType().isF32();
+    if (it.getRank() == 0 && m.getNumResults() == 0 && f) p.whole.push_back({i, l.getSrc()});
+    else if (it.getRank() == 1 && (rows ? m == colMap : m.isIdentity()) && f && it.getNumElements() == N)
       p.chunked.push_back({i, l.getSrc()});
+    else if (rows && it.getRank() == 1 && m == rowMap && f && it.getNumElements() == rows)
+      p.rowv.push_back({i, l.getSrc()});         // (a per-row scalar: s_x of each row)
     else return false;
     cover.push_back(l);
   }

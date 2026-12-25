@@ -596,7 +596,16 @@ bool expandLinearFewRows(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay
 // moves on by a local offset).
 static constexpr int64_t kFfnChunks = 6;
 
-bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts) {
+// (row: one row of a few-row plan, expandFfnFewRows: the gating's maps and
+// iterators over n; what follows h left to the lowering, h reserved by the
+// caller, the kernel left for the next row)
+struct FfnRow {
+  SmallVector<AffineMap> maps;
+  SmallVector<utils::IteratorType> iters;
+};
+
+bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
+               const FfnRow *row = nullptr) {
   if (!gemvPorts) return false;
   auto wt = cast<MemRefType>(p.w[0].getType());
   const int64_t K = wt.getDimSize(1), nt = wt.getDimSize(0), cb = lay.cbank, scr = lay.scr;
@@ -606,7 +615,9 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   // element-wise op of h and scalars (the int8 output), both over N
   const int64_t N = nt * d;
   linalg::GenericOp red, ew;
-  for (Operation *u : p.out.getUsers()) {
+  SmallVector<Operation *> outUsers;
+  if (!row) outUsers.assign(p.out.getUsers().begin(), p.out.getUsers().end());
+  for (Operation *u : outUsers) {
     auto g = dyn_cast<linalg::GenericOp>(u);
     if (!g || g == p.epi || g->getBlock() != k->getBlock() || g->isBeforeInBlock(k) || g.getNumDpsInits() != 1 ||
         g.getNumLoops() != 1)
@@ -654,7 +665,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
     v.getDefiningOp()->setAttr("sa.word", e.b.getI64IntegerAttr(word));
     return v;
   };
-  if (!split) sahl::ReserveOp::create(e.b, e.loc, p.out, false);   // h: kept over the chunks' scopes
+  if (!split && !row) sahl::ReserveOp::create(e.b, e.loc, p.out, false);   // h: kept over the chunks' scopes
   Value xl = e.alloc({K}, IntegerType::get(ctx, 8), "spad_a", "packed");
   sahl::LoadOp::create(e.b, e.loc, p.x, xl);
   // the scalar inputs: one copy per bank (each chunk broadcasts its own)
@@ -725,8 +736,10 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
           ins.push_back(cols[bank][it - p.chunked.begin()]);
         }
       }
-      auto g = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{hSlice(e, i)},
-                                         p.epi.getIndexingMapsArray(), p.epi.getIteratorTypesArray());
+      auto g = row ? linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{hSlice(e, i)}, row->maps,
+                                               row->iters)
+                   : linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{hSlice(e, i)},
+                                               p.epi.getIndexingMapsArray(), p.epi.getIteratorTypesArray());
       IRMapping map;
       p.epi.getRegion().cloneInto(&g.getRegion(), map);
       g->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
@@ -751,7 +764,47 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   if (split) red.erase();
   else if (red && nch > 1) pieces(red, true);
   if (ew && (split || nch > 1)) pieces(ew, false);
-  eraseKernel(k);                                 // (split: h's buffer goes with it, unused)
+  if (!row) eraseKernel(k);                       // (split: h's buffer goes with it, unused)
+  return true;
+}
+
+// A gated FFN of M < D rows of x (FfnPlan::rows; decodeS's sequences, a small
+// prefill chunk): each row decode's kernel over its slices (x[r], h[r], a
+// per-row input's element r as a scalar, the per-column scales as they are),
+// the gating over n; h, a local [M, N], reserved whole, and what follows it
+// (the per-row amax, the int8 output) left to the lowering. The rows'
+// arithmetic is decode's (docs/multirow_gemv_design.md §5.3).
+bool expandFfnFewRows(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts) {
+  if (!gemvPorts || !p.rows || p.rows >= d) return false;
+  OpBuilder b(k);
+  Location loc = k.getLoc();
+  MLIRContext *ctx = k.getContext();
+  FfnRow row;
+  for (AffineMap m : p.epi.getIndexingMapsArray()) {
+    SmallVector<AffineExpr> rs;
+    for (AffineExpr x : m.getResults()) {
+      auto de = dyn_cast<AffineDimExpr>(x);
+      if (!de) return false;
+      if (de.getPosition() == 0) continue;
+      rs.push_back(getAffineDimExpr(de.getPosition() - 1, ctx));
+    }
+    row.maps.push_back(AffineMap::get(1, 0, rs, ctx));
+  }
+  auto it = p.epi.getIteratorTypesArray();
+  row.iters.assign(it.begin() + 1, it.end());
+  sahl::ReserveOp::create(b, loc, p.out, false);   // h: kept over every row's chunks
+  for (int64_t r = 0; r < p.rows; ++r) {
+    FfnPlan q = p;
+    q.rows = 0;
+    q.rowv.clear();
+    q.x = rowOf(b, loc, p.x, r);
+    q.out = rowOf(b, loc, p.out, r);
+    for (auto &[i, src] : p.rowv) q.whole.push_back({i, rowOf(b, loc, src, r)});
+    llvm::sort(q.whole, [](auto &a, auto &c) { return a.first < c.first; });
+    b.setInsertionPoint(k);
+    if (!expandFfn(k, q, lay, d, gemvPorts, &row)) return false;
+  }
+  eraseKernel(k);
   return true;
 }
 
@@ -2172,8 +2225,14 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
           auto g = dyn_cast<linalg::GenericOp>(&o);
           if (!g || !o.hasAttr("sahl.anchor")) continue;
           KernelMatcher km(cfg);
-          if (!km.matchFfn(g) || !expandFfn(k, km.ffns[g.getOperation()], lay, cfg.d, cfg.gemvPorts))
+          if (!km.matchFfn(g)) {
             notExpanded(k, __LINE__);
+          } else {
+            FfnPlan &fp = km.ffns[g.getOperation()];
+            if (!(fp.rows ? expandFfnFewRows(k, fp, lay, cfg.d, cfg.gemvPorts)
+                          : expandFfn(k, fp, lay, cfg.d, cfg.gemvPorts)))
+              notExpanded(k, __LINE__);
+          }
           break;
         }
         continue;

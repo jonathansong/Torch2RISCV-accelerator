@@ -281,6 +281,7 @@ G1, where the two rows are two sequences' decode rows.
    | two-row Linear on the array | 26.9 ms | 389.0 ms | 0.14× | 37.4M cycles |
    | Linear one GEMV pass per row | 26.9 ms | 61.5 ms | 0.88× | 6.59M |
    | + attention fused per row | | | | 6.21M (0.95×) |
+   | + gated FFN fused per row | | | | 5.80M (1.01×) |
 
    - A Linear of M < D rows went to the array's generic lowering (a pass of D
      rows at 16 B of weights per cycle, §3.4): `expandLinearFewRows` now writes
@@ -290,9 +291,13 @@ G1, where the two rows are two sequences' decode rows.
      unfused. When no row's cache derives from another's (rows of different
      sequences), each row is now its own region, decode's fused kernel. The
      release exports are unaffected (no chunk reads different caches).
-   - What is left against 2 × `main` (5.88M cycles): decode2's gated FFN is not
-     fused (gate, up and the gating are three dispatches per layer, about +0.5M
-     cycles); everything else is at or below twice decode.
+   - decode2's gated FFN was not fused (gate, up and the gating were three
+     dispatches per layer, +0.4M cycles): `FormFfnRegions` now takes an x of
+     M < D rows, and `expandFfnFewRows` writes each row as decode's fused FFN
+     kernel (x[r], h[r], the row's scale as a scalar), the per-row amax and the
+     int8 output after it left to the generic lowering. decode2 is then 5.80M
+     cycles against 5.88M for two `main` steps (oracle: the 65 dispatches of
+     decode2 and the two-row FFN; S1–S4 byte-equal on the sim).
    - On today's unit each row streams the weights again, so B = 2 is about 1.0×
      at best ("B2 serial", §3.3). The shared weight stream (G2, §4) is what gives
      the 1.4–1.7×. The software path (export, compiler, engine) is ready for it.

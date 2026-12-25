@@ -23,7 +23,7 @@ void registerCloneCheapProducersPass();
 
 // Preprocessing: decode's gated FFN wrapped in one flow.dispatch.region
 // (FormFfnRegions.cpp, docs/fusion_design.md §4.2).
-std::unique_ptr<Pass> createFormFfnRegionsPass(bool enabled);
+std::unique_ptr<Pass> createFormFfnRegionsPass(bool enabled, int64_t d);
 void registerFormFfnRegionsPass();
 
 // MoE: a router's Top-2 in a dispatch region of its own (docs/moe_native_lowering_design.md §5.2).

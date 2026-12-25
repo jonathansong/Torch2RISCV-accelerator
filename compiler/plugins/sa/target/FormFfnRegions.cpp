@@ -67,13 +67,16 @@ bool isInt8Contraction(linalg::GenericOp g) {
   return add && (add.getLhs() == b.getArgument(2) || add.getRhs() == b.getArgument(2));
 }
 
-// a vector: every dimension but the last one 1 (decode's x; prefill's has M rows)
-bool isVector(Value v) {
+// a vector: every dimension but the last one 1 (decode's x), or fewer rows than
+// the array size D (decodeS's sequences, a small prefill chunk: each row
+// decode's kernel on the GEMV unit, docs/multirow_gemv_design.md §5.3; a
+// prefill chunk of D rows goes to the array and stays unfused)
+bool isVector(Value v, int64_t d) {
   auto t = dyn_cast<RankedTensorType>(v.getType());
   if (!t || !t.hasStaticShape() || t.getRank() == 0) return false;
-  for (int64_t i = 0; i + 1 < t.getRank(); ++i)
-    if (t.getDimSize(i) != 1) return false;
-  return true;
+  int64_t rows = 1;
+  for (int64_t i = 0; i + 1 < t.getRank(); ++i) rows *= t.getDimSize(i);
+  return rows < d;
 }
 
 // a and b compute the same value: the same SSA value, or the same operation
@@ -101,7 +104,10 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FormFfnRegionsPass)
 
   FormFfnRegionsPass() = default;
-  explicit FormFfnRegionsPass(bool enabled) { this->enabled = enabled; }
+  explicit FormFfnRegionsPass(bool enabled, int64_t d) {
+    this->enabled = enabled;
+    this->d = d;
+  }
   FormFfnRegionsPass(const FormFfnRegionsPass &other) : PassWrapper(other) {}
 
   StringRef getArgument() const override { return "iree-sa-form-ffn-regions"; }
@@ -202,7 +208,7 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
       // contractions of a vector LHS; pairs with an equivalent LHS
       SmallVector<linalg::GenericOp> cs;
       for (Operation &op : *blk)
-        if (auto g = dyn_cast<linalg::GenericOp>(&op); g && isInt8Contraction(g) && isVector(g.getDpsInputs()[0]))
+        if (auto g = dyn_cast<linalg::GenericOp>(&op); g && isInt8Contraction(g) && isVector(g.getDpsInputs()[0], d))
           cs.push_back(g);
       for (size_t i = 0; i < cs.size(); ++i)
         for (size_t j = i + 1; j < cs.size(); ++j) {
@@ -255,12 +261,16 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
   Option<bool> enabled{*this, "enabled", llvm::cl::desc("Form the regions (the plugin's --iree-sa-fuse-ffn)"),
                        llvm::cl::init(true)};
   Option<bool> force{*this, "force", llvm::cl::desc("Run without an sa device target (tests)"), llvm::cl::init(false)};
+  Option<int64_t> d{*this, "d", llvm::cl::desc("The array size D (x of fewer rows: per-row kernels)"),
+                    llvm::cl::init(16)};
   Option<bool> report{*this, "report", llvm::cl::desc("Print how many chains were wrapped"), llvm::cl::init(false)};
 };
 
 }  // namespace
 
-std::unique_ptr<Pass> createFormFfnRegionsPass(bool enabled) { return std::make_unique<FormFfnRegionsPass>(enabled); }
+std::unique_ptr<Pass> createFormFfnRegionsPass(bool enabled, int64_t d) {
+  return std::make_unique<FormFfnRegionsPass>(enabled, d);
+}
 
 void registerFormFfnRegionsPass() { PassRegistration<FormFfnRegionsPass>(); }
 
