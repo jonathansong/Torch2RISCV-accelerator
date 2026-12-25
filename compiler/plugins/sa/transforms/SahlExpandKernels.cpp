@@ -354,7 +354,16 @@ bool firstToEmit(Operation *op) {
 }
 
 // Decode's linear layer (LinearPlan without rows).
-bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts) {
+// (row: one row of a few-row plan, expandLinearFewRows: its output view y, the
+// epilogue's maps and iterators over (t, j), the kernel left for the next row)
+struct LinearRow {
+  Value y;
+  SmallVector<AffineMap> maps;
+  SmallVector<utils::IteratorType> iters;
+};
+
+bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
+                  const LinearRow *row = nullptr) {
   auto nca = k->getAttrOfType<IntegerAttr>("chunk_tiles");
   if (!nca) return false;
   auto wt = cast<MemRefType>(p.w.getType());
@@ -376,8 +385,9 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
       if (epi.getDpsInputs()[in] != p.acc && !llvm::any_of(p.whole, [&](auto &w) { return w.first == in; }) &&
           !llvm::any_of(p.chunked, [&](auto &c) { return c.first == in; }))
         return false;
+  Value y = row ? row->y : p.store.getDst();
   auto xt = cast<MemRefType>(p.x.getType());
-  auto yt = cast<MemRefType>(p.store.getDst().getType());
+  auto yt = cast<MemRefType>(y.getType());
   if (xt.getRank() != 1 || yt.getRank() != 2) return false;
   Type xet = xt.getElementType();
   // K2b: the streaming GEMV unit (int8 x): no A strip, no SPAD_B tiles; each
@@ -440,7 +450,6 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
     tiles[bank] = e.alloc({nc, K, d}, i8, "spad_b", "");
     tiles[bank].getDefiningOp()->setAttr("sa.bank", e.b.getI64IntegerAttr(bank));
   }
-  Value y = p.store.getDst();
   auto adv = [&](Operation *o, bool dyn, int j) {
     if (dyn) o->setAttr("sa.advance", e.b.getI64IntegerAttr(j));
   };
@@ -480,8 +489,9 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
       else if (cm < int(p.chunked.size()) && p.chunked[cm].first == in) ins.push_back(cols[bank][cm++]);
       else return false;
     }
-    auto g = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{out[bank]}, epi.getIndexingMapsArray(),
-                                       epi.getIteratorTypesArray());
+    auto g = row ? linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{out[bank]}, row->maps, row->iters)
+                 : linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{out[bank]},
+                                             epi.getIndexingMapsArray(), epi.getIteratorTypesArray());
     IRMapping map;
     epi.getRegion().cloneInto(&g.getRegion(), map);
     g->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
@@ -502,6 +512,66 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
   }
   for (int64_t jj = j; jj < nch; ++jj)
     if (!chunkAt(jj, false, jj + 1 < nch)) return false;
+  if (!row) eraseKernel(k);
+  return true;
+}
+
+// Row r of v (rank-reduced: the first dimension dropped).
+static Value rowOf(OpBuilder &b, Location loc, Value v, int64_t r) {
+  auto t = cast<MemRefType>(v.getType());
+  SmallVector<OpFoldResult> o, s, st;
+  for (int64_t i = 0; i < t.getRank(); ++i) {
+    o.push_back(b.getIndexAttr(i == 0 ? r : 0));
+    s.push_back(b.getIndexAttr(i == 0 ? 1 : t.getDimSize(i)));
+    st.push_back(b.getIndexAttr(1));
+  }
+  auto rt = memref::SubViewOp::inferRankReducedResultType(t.getShape().drop_front(), t, o, s, st);
+  return memref::SubViewOp::create(b, loc, rt, v, o, s, st);
+}
+
+// A linear layer of M < D rows on the GEMV unit (docs/multirow_gemv_design.md
+// §3.4, §5.3): each row decode's kernel (expandLinear) over its slices: x[r],
+// y[r], the chunked inputs' row r, the per-column inputs as they are, a per-row
+// input's element r as a scalar; the epilogue over (t, j). The weights stream
+// once per row (one row per GEMV command on today's unit), the array's pass of
+// D rows avoided. The rows' arithmetic is decode's (bit-exact with it).
+bool expandLinearFewRows(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts) {
+  if (!gemvPorts || !p.rows || p.rows >= d) return false;
+  if (cast<MemRefType>(p.store.getDst().getType()).getRank() != 3) return false;
+  OpBuilder b(k);
+  Location loc = k.getLoc();
+  MLIRContext *ctx = k.getContext();
+  // the epilogue's maps over (m, t, j) -> over (t, j): m dropped (a per-row
+  // input then a scalar), t and j renumbered
+  LinearRow row;
+  if (p.epi) {
+    for (AffineMap m : p.epi.getIndexingMapsArray()) {
+      SmallVector<AffineExpr> rs;
+      for (AffineExpr x : m.getResults()) {
+        auto de = dyn_cast<AffineDimExpr>(x);
+        if (!de) return false;
+        if (de.getPosition() == 0) continue;
+        rs.push_back(getAffineDimExpr(de.getPosition() - 1, ctx));
+      }
+      row.maps.push_back(AffineMap::get(2, 0, rs, ctx));
+    }
+    auto it = p.epi.getIteratorTypesArray();
+    row.iters.assign(it.begin() + 1, it.end());
+  }
+  for (int64_t r = 0; r < p.rows; ++r) {
+    LinearPlan q = p;
+    q.rows = 0;
+    q.cols.clear();
+    q.rowv.clear();
+    q.x = rowOf(b, loc, p.x, r);
+    q.chunked.clear();
+    for (auto &[i, src] : p.chunked) q.chunked.push_back({i, rowOf(b, loc, src, r)});
+    for (auto &[i, src] : p.cols) q.chunked.push_back({i, src});
+    llvm::sort(q.chunked, [](auto &a, auto &c) { return a.first < c.first; });
+    for (auto &[i, src] : p.rowv) q.whole.push_back({i, rowOf(b, loc, src, r)});
+    row.y = rowOf(b, loc, p.store.getDst(), r);
+    if (!expandLinear(k, q, lay, d, gemvPorts, &row)) return false;
+  }
   eraseKernel(k);
   return true;
 }
@@ -2115,8 +2185,13 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
         KernelMatcher km(cfg);
         if (!km.matchLinear(g)) break;
         LinearPlan p = km.linears[g.getOperation()];
-        if (p.rows) expandLinearRows(k, p, lay, cfg.d);
-        else expandLinear(k, p, lay, cfg.d, cfg.gemvPorts);
+        if (p.rows && p.rows % cfg.d) {
+          if (!expandLinearFewRows(k, p, lay, cfg.d, cfg.gemvPorts)) notExpanded(k, __LINE__);
+        } else if (p.rows) {
+          expandLinearRows(k, p, lay, cfg.d);
+        } else {
+          expandLinear(k, p, lay, cfg.d, cfg.gemvPorts);
+        }
         break;
       }
     }

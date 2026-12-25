@@ -42,7 +42,7 @@ struct SahlSchedulePass : public PassWrapper<SahlSchedulePass, OperationPass<fun
         const LinearPlan &p = km.linears[g.getOperation()];
         KernelSchedule ks = linearSchedule(p, lay, cfg.d, cfg.gemvPorts);
         k->setAttr("chunk_tiles", b.getI64IntegerAttr(ks.chunkTiles));
-        if (!p.rows) k->setAttr("loop", b.getBoolAttr(ks.loop));
+        if (!p.rows || p.rows % cfg.d) k->setAttr("loop", b.getBoolAttr(ks.loop));   // (decode's form, per row)
       }
     });
   }

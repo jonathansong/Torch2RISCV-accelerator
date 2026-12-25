@@ -299,7 +299,7 @@ KernelSchedule linearSchedule(const LinearPlan &p, const ::sa::Layout &lay, int6
   if (epi)                                        // (none: the accumulator stored as it is)
     for (Operation &o : epi.getRegion().front().without_terminator())
       if (!isa<arith::TruncIOp, arith::SIToFPOp, arith::ExtSIOp>(o)) ++steps;
-  if (p.rows) {
+  if (p.rows && p.rows % d == 0) {
     // prefill's rows: at most 32 tiles per chunk, a divisor of the tiles, its
     // weights in one SPAD_B bank, and a row block's scope within ACC: each ACC
     // bank above its scratch (LocalMemory, a buffer never spans two banks)
@@ -325,8 +325,11 @@ KernelSchedule linearSchedule(const LinearPlan &p, const ::sa::Layout &lay, int6
     ks.chunkTiles = nc;
     return ks;
   }
-  // the epilogue's extra per-chunk inputs beyond s_w need scratch words (as C3: 1 or 2 per output word)
-  uint32_t extra = p.chunked.size() > 1 ? uint32_t(p.chunked.size()) - 1 : 0;
+  // the epilogue's extra per-chunk inputs beyond s_w need scratch words (as C3: 1 or 2 per output word);
+  // fewer rows than D (each row decode's form): a row's slice of the chunked
+  // inputs and the per-column ones
+  const size_t nch = p.chunked.size() + p.cols.size();
+  uint32_t extra = nch > 1 ? uint32_t(nch) - 1 : 0;
   uint32_t scratchRows = std::max<uint32_t>(steps > 2 ? 2 : 1, 1 + extra);
   ks.chunkTiles = lay.chunkTiles(uint32_t(k), uint32_t(nt), scratchRows);
   if (gemvPorts) {
@@ -1223,9 +1226,15 @@ bool KernelMatcher::matchLinear(linalg::GenericOp con) {
   if (!wt.getElementType().isInteger(8) || wt.getRank() != 3 || wt.getDimSize(2) != d ||
       !(xt.getElementType().isInteger(8) || xt.getElementType().isInteger(32)))
     return false;
+  // rows4 with fewer rows than D (two sequences' decode rows, a small prefill
+  // chunk): with a GEMV unit, each row a decode GEMV pass (expandLinearFewRows;
+  // the array would take a pass of D rows for them, docs/multirow_gemv_design.md
+  // §3.4); rowsArr: the array's form, rows a multiple of D
+  bool rowsArr = rows4;
   if (rows4) {
     p.rows = xt.getDimSize(0);
-    if (!xt.getElementType().isInteger(8) || p.rows % d) return false;
+    if (!xt.getElementType().isInteger(8) || (p.rows % d && !(p.rows < d && cfg.gemvPorts))) return false;
+    rowsArr = p.rows % d == 0;
   }
   p.acc = con.getDpsInits()[0];
   linalg::FillOp fill;
@@ -1241,10 +1250,10 @@ bool KernelMatcher::matchLinear(linalg::GenericOp con) {
   if (p.store) {                                   // the accumulator stored as it is (no epilogue)
     if (p.epi) return false;
     const int64_t kk = cast<MemRefType>(p.w.getType()).getDimSize(1);
-    if ((kk * d > 65535 && !rows4 && !gemvHolds(kk)) || (p.rows / d) * kk > 2 * int64_t(lay.sbank)) return false;
-    if (rows4 && !rowsKBlock(kk, lay, d)) return false;
+    if ((kk * d > 65535 && !rowsArr && !gemvHolds(kk)) || (p.rows / d) * kk > 2 * int64_t(lay.sbank)) return false;
+    if (rowsArr && !rowsKBlock(kk, lay, d)) return false;
     // decode's form: the K its schedule holds (as below)
-    if (!rows4 && !gemvHolds(kk) &&
+    if (!rowsArr && !gemvHolds(kk) &&
         (kk > int64_t(lay.sbank) || kk + kk / d > 2 * int64_t(lay.sbank) || lay.acc0 + kk / d + 2 > lay.cbank))
       return false;
     SmallVector<Operation *> cover = {con.getOperation(), fill.getOperation(), p.store.getOperation(),
@@ -1298,10 +1307,10 @@ bool KernelMatcher::matchLinear(linalg::GenericOp con) {
   // lowering (K blocks). Prefill's rows: the strips of all row blocks in SPAD_A,
   // a longer K in blocks (rowsKBlock, expandLinearRows)
   const int64_t k = cast<MemRefType>(p.w.getType()).getDimSize(1);
-  if (!rows4 && !gemvHolds(k) && (k > int64_t(lay.sbank) || k * d > 65535 || k + k / d > 2 * int64_t(lay.sbank) ||
-                                  lay.acc0 + k / d + 2 > lay.cbank))
+  if (!rowsArr && !gemvHolds(k) && (k > int64_t(lay.sbank) || k * d > 65535 || k + k / d > 2 * int64_t(lay.sbank) ||
+                                    lay.acc0 + k / d + 2 > lay.cbank))
     return false;
-  if (rows4 && ((p.rows / d) * k > 2 * int64_t(lay.sbank) || !rowsKBlock(k, lay, d))) return false;
+  if (rowsArr && ((p.rows / d) * k > 2 * int64_t(lay.sbank) || !rowsKBlock(k, lay, d))) return false;
   record(con, cover);
   linears[con.getOperation()] = p;
   return true;

@@ -117,7 +117,8 @@ struct LinearPlan {
   SmallVector<std::pair<int, Value>> chunked;  // epilogue inputs [N / D, D]: (input, DDR source)
   SmallVector<std::pair<int, Value>> whole;    // other epilogue inputs: (input, DDR source)
   // prefill's form (plan §8.13): M rows of int8 x (0: decode's vecmat); the
-  // epilogue's per-column [N / D, D] and per-row [M] inputs (chunked: [M, N])
+  // epilogue's per-column [N / D, D] and per-row [M] inputs (chunked: [M, N]).
+  // M < D (a GEMV target only): each row in decode's form (expandLinearFewRows)
   int64_t rows = 0;
   SmallVector<std::pair<int, Value>> cols, rowv;
 };

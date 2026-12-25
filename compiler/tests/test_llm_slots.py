@@ -14,9 +14,13 @@ must give the same bytes:
   S3  then decode steps of both together (sa_llm_eval_batch: decode2), each
       row: R_X[p+t], R_Y[q+t];
   S4  a batch of one session (not all slots: its own decode step): R_X;
-  S5  a third session: BUSY; a session given twice: INVALID_ARG.
+  S5  a third session: BUSY; a session given twice: INVALID_ARG;
+  S6  (timing, --time N) N decode steps of each session alone (main, main_1)
+      against N decode2 steps of both: the wall time per step and per token.
 
-    test_llm_slots.py --dir build/hfgen/g1_s2 [--steps 4]
+    test_llm_slots.py --dir build/hfgen/g1_s2 [--steps 4]          # the simulator
+    test_llm_slots.py --board --bundle DIR --lib DIR/libsa_llm.so --time 32
+      (on the board, under board_launcher.py: DIR a bundle staged as by stage())
 """
 import argparse
 import ctypes
@@ -106,7 +110,11 @@ class Slots:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--dir", required=True, help="hf_generic --slots 2 export, compiled (sa.vmfb, sa_packed.irpa)")
+    ap.add_argument("--dir", help="hf_generic --slots 2 export, compiled (sa.vmfb, sa_packed.irpa): staged "
+                    "into DIR/slots_bundle")
+    ap.add_argument("--bundle", help="a staged bundle (instead of --dir)")
+    ap.add_argument("--board", action="store_true", help="on the board (the overlay loaded by the launcher)")
+    ap.add_argument("--time", type=int, default=0, help="S6: timed decode steps (0: none)")
     ap.add_argument("--lib", default=TE.HOST_LIB)
     ap.add_argument("--prefill", type=int, default=2, help="the export's prefill chunk")
     ap.add_argument("--n-ctx", type=int, default=256)
@@ -117,14 +125,19 @@ def main():
     ap.add_argument("--steps", type=int, default=4, help="decode2 steps (S3)")
     ap.add_argument("--seed", type=int, default=7)
     args = ap.parse_args()
-    bundle = os.path.join(args.dir, "slots_bundle")
-    stage(args.dir, bundle, args.prefill, args.n_ctx, args.pad, args.n_vocab)
+    if args.bundle:
+        bundle = args.bundle
+    else:
+        bundle = os.path.join(args.dir, "slots_bundle")
+        stage(args.dir, bundle, args.prefill, args.n_ctx, args.pad, args.n_vocab)
     rng = np.random.default_rng(args.seed)
     p, q, k = 5, 3, args.steps                      # (prompt lengths: chunks of 2 and a partial one)
     X = [int(t) for t in rng.integers(1, args.n_vocab, p + k)]
     Y = [int(t) for t in rng.integers(1, args.n_vocab, q + k)]
-    sim = TE.Sim(args.d, args.mb)
-    os.environ["SA_SIM_SOCKET"] = sim.sock
+    sim = None
+    if not args.board:
+        sim = TE.Sim(args.d, args.mb)
+        os.environ["SA_SIM_SOCKET"] = sim.sock
     t0 = time.time()
     ok = True
     try:
@@ -165,11 +178,40 @@ def main():
         E.reset(a)
         E.eval(a, X[:p])
         same("slot 0", E.batch([a], [X[p]])[0], RX[p])
+        if args.time:
+            n = args.time
+            Z = [int(t) for t in rng.integers(1, args.n_vocab, 3 * n)]
+            print(f"S6 timing, {n} steps each (after prefills of {p} and {q}):")
+            E.reset(a)
+            E.reset(b)
+            E.eval(a, X[:p])
+            E.eval(b, Y[:q])
+            tm = {}
+            t1 = time.perf_counter()
+            for i in range(n):
+                E.eval(a, [Z[i]])
+            tm["slot 0 alone (main)"] = time.perf_counter() - t1
+            t1 = time.perf_counter()
+            for i in range(n):
+                E.eval(b, [Z[n + i]])
+            tm["slot 1 alone (main_1)"] = time.perf_counter() - t1
+            t1 = time.perf_counter()
+            for i in range(n):
+                E.batch([a, b], [Z[2 * n + i], Z[2 * n + i]])
+            tm["both (decode2)"] = time.perf_counter() - t1
+            for name, sec in tm.items():
+                toks = 2 * n if name.startswith("both") else n
+                print(f"  {name}: {1e3 * sec / n:.2f} ms per step, {1e3 * sec / toks:.2f} ms per token")
+            one = (tm["slot 0 alone (main)"] + tm["slot 1 alone (main_1)"]) / (2 * n)
+            two = tm["both (decode2)"] / n
+            print(f"  decode2 step / single step: {two / one:.3f} (two tokens per step: "
+                  f"{2 * one / two:.2f}x the tokens per second)")
         E.L.sa_llm_session_destroy(a)
         E.L.sa_llm_session_destroy(b)
         E.L.sa_llm_close(E.e)
     finally:
-        sim.done(False)      # (the engine keeps its simulator connection after sa_llm_close: stopped here)
+        if sim:
+            sim.done(False)  # (the engine keeps its simulator connection after sa_llm_close: stopped here)
     print(f"slots {'PASS' if ok else 'FAIL'} ({time.time() - t0:.0f} s)")
     return 0 if ok else 1
 
