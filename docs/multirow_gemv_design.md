@@ -272,7 +272,30 @@ G1, where the two rows are two sequences' decode rows.
    - S4: a batch of one session.
 
    The engine tests E still pass on the one-slot bundle.
-   Next: the board (the ARM time per step and per sequence).
+5. Board (stage 4 overlay, `board_slots.sh` in `build/deploy_g1_s2`,
+   `test_llm_slots.py --board --time 32`). S1–S4 are byte-equal with the
+   single-sequence reference, as on the sim. S6 gives the wall time per step:
+
+   | decode2 lowering | one sequence (`main`) | `decode2` (two tokens) | tokens/s vs one sequence | model (decode2) |
+   |---|---:|---:|---:|---:|
+   | two-row Linear on the array | 26.9 ms | 389.0 ms | 0.14× | 37.4M cycles |
+   | Linear one GEMV pass per row | 26.9 ms | 61.5 ms | 0.88× | 6.59M |
+   | + attention fused per row | | | | 6.21M (0.95×) |
+
+   - A Linear of M < D rows went to the array's generic lowering (a pass of D
+     rows at 16 B of weights per cycle, §3.4): `expandLinearFewRows` now writes
+     each row as decode's GEMV kernel. This also covers a two-row prefill chunk.
+   - decode2's attention was left unfused: `FormAttnRegions` takes the two rows
+     for a prefill chunk's rows, and rows reading different caches were left
+     unfused. When no row's cache derives from another's (rows of different
+     sequences), each row is now its own region, decode's fused kernel. The
+     release exports are unaffected (no chunk reads different caches).
+   - What is left against 2 × `main` (5.88M cycles): decode2's gated FFN is not
+     fused (gate, up and the gating are three dispatches per layer, about +0.5M
+     cycles); everything else is at or below twice decode.
+   - On today's unit each row streams the weights again, so B = 2 is about 1.0×
+     at best ("B2 serial", §3.3). The shared weight stream (G2, §4) is what gives
+     the 1.4–1.7×. The software path (export, compiler, engine) is ready for it.
 
 ## 6. Open questions
 

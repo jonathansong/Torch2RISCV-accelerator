@@ -404,7 +404,11 @@ struct FormAttnRegionsPass : public PassWrapper<FormAttnRegionsPass, OperationPa
       // a chunk only when its rows read the same caches (the int8 tensors the rows' regions
       // read from outside, through views: hf_generic's rows after all their cache writes,
       // 2026-10-19 on);
-      // an earlier export's rows each read the cache after its own write: left unfused
+      // an earlier export's rows each read the cache after its own write (a row's cache
+      // derived from an earlier row's): left unfused;
+      // rows of different sequences (hf_generic --slots: decodeS, each row its slot's V, no
+      // row's cache derived from another's): each row in its own region, decode's
+      // (docs/multirow_gemv_design.md §5.3)
       for (auto it = chunks.begin(); it != chunks.end();) {
         std::map<int, llvm::SetVector<Value>> byRow;
         for (auto [i, ch] : llvm::enumerate(blockChains)) {
@@ -431,6 +435,27 @@ struct FormAttnRegionsPass : public PassWrapper<FormAttnRegionsPass, OperationPa
               }
         }
         bool same = llvm::all_of(byRow, [&](auto &kv) { return kv.second == byRow.begin()->second; });
+        // (does a value of `to` reach v through the ops that define it, within the block)
+        auto derived = [&](Value v, const llvm::SetVector<Value> &to) {
+          SmallVector<Value> work = {v};
+          llvm::DenseSet<Operation *> seenOps;
+          while (!work.empty() && seenOps.size() < 4096) {
+            Value x = work.pop_back_val();
+            Operation *d = x.getDefiningOp();
+            if (!d || d->getBlock() != blk || !seenOps.insert(d).second) continue;
+            for (Value o : d->getOperands()) {
+              if (to.contains(o)) return true;
+              work.push_back(o);
+            }
+          }
+          return false;
+        };
+        bool separate = !same;                     // (each row its own: no row's cache from another's)
+        for (auto &[r, vs] : byRow)
+          for (auto &[r2, vs2] : byRow)
+            if (separate && r != r2)
+              for (Value v : vs)
+                if (!vs2.contains(v) && derived(v, vs2)) separate = false;
         if (dbg)
           for (auto &[r, vs] : byRow) {
             llvm::errs() << "attn: chunk row " << r << " reads:";
@@ -441,7 +466,12 @@ struct FormAttnRegionsPass : public PassWrapper<FormAttnRegionsPass, OperationPa
             }
             llvm::errs() << "\n";
           }
-        if (!same) {
+        if (separate) {
+          if (dbg) llvm::errs() << "attn: a chunk's rows read separate caches: each row its own region\n";
+          for (auto [i, ch] : llvm::enumerate(blockChains))
+            if (rowChains.contains(int(i)) && root(int(i)) == it->first) chains.push_back(ch);
+          it = chunks.erase(it);
+        } else if (!same) {
           if (dbg) {
             llvm::errs() << "attn: a chunk's rows read different caches: left unfused\n";
             for (auto &[r, vs] : byRow) {
