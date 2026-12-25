@@ -610,6 +610,30 @@ LogicalResult groupKernels(func::FuncOp f, const TargetConfig &cfg) {
     else if (km.contracts.count(&op)) anchors.push_back({&op, "contraction"});
   }
   if (anchors.size() != km.covers.size()) return f.emitError("sa-to-sahl: a kernel anchor is not at the top level");
+  // an operation two matches cover (a chunk's rows as decode attention kernels: the
+  // K / V cache's conversion the rows share) is cloned for each match after the
+  // first (on local buffers, no results: each copy writes the same values)
+  // (a cover may list an operation more than once: a chunk's rows)
+  llvm::DenseMap<Operation *, Operation *> takenBy;   // operation -> its kernel's anchor
+  for (auto [a, kind] : anchors) {
+    llvm::DenseMap<Operation *, Operation *> clones;
+    for (Operation *&o : km.covers[a]) {
+      if (auto c = clones.find(o); c != clones.end()) {
+        o = c->second;
+        continue;
+      }
+      auto [it, fresh] = takenBy.try_emplace(o, a);
+      if (fresh || it->second == a) continue;
+      if (o->getNumResults() || o->getBlock() != &blk)
+        return o->emitError("sa-to-sahl: an operation of two kernels with results");
+      OpBuilder cb(o->getContext());
+      cb.setInsertionPointAfter(o);
+      Operation *c = cb.clone(*o);
+      clones[o] = c;
+      takenBy[c] = a;
+      o = c;
+    }
+  }
   for (auto [a, kind] : anchors) {
     SmallVector<Operation *> ops(km.covers[a]);
     llvm::sort(ops, [](Operation *x, Operation *y) { return x->isBeforeInBlock(y); });
@@ -662,6 +686,8 @@ struct SaToSahlPass : public PassWrapper<SaToSahlPass, OperationPass<func::FuncO
   Option<int64_t> optAccKB{*this, "acc-kb", llvm::cl::desc("ACC size (KB, two banks)"), llvm::cl::init(256)};
   Option<std::string> optUkernels{*this, "ukernels", llvm::cl::desc("micro-kernels: all, none or a list"),
                                   llvm::cl::init("all")};
+  Option<int64_t> optGemvPorts{*this, "gemv-ports", llvm::cl::desc("read ports of the GEMV unit (0: none)"),
+                               llvm::cl::init(0)};
 
   void runOnOperation() override {
     func::FuncOp f = getOperation();
@@ -769,6 +795,7 @@ struct SaToSahlPass : public PassWrapper<SaToSahlPass, OperationPass<func::FuncO
       cfg.spadBytes = optSpadKB * 1024;
       cfg.accBytes = optAccKB * 1024;
       cfg.ukernels = optUkernels;
+      cfg.gemvPorts = optGemvPorts;
     }
     replaceScatters(f);
     replaceDynStores(f);

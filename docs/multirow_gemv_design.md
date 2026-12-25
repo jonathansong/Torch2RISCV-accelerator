@@ -205,20 +205,37 @@ The plan's URAM options are not needed.
 
 ### 5.2 Experiment: rows = 2 through today's compiler
 
-SmolLM2-135M W8A8 exported with `--prefill 2` (`build/hfgen/g1_smollm2_p2`): it
-compiles, 187 executables for the accelerator, 1 for the host, nothing left to the
-host fallback. The two-row dispatches are `matmul_like_2x{12,36,96}x16x576`,
-`matmul_like_2x36x16x1536`, `reduction_2x576`, `elementwise_2x576`. But the
-two-row prefill is **not bit-exact with decode** (0 / 5 rows; the 16-row prefill
-is): the Linear matcher takes only `rows % 16 == 0` (`SahlKernels.cpp`), so these
-take another lowering with another numeric order. G1's first task is to find
-which dispatch diverges and give small M the decode GEMV's contract (M GEMV
-commands, serial, each row's own quantization).
+SmolLM2-135M W8A8 exported with `--prefill 2` (`build/hfgen/g1_smollm2_p2`): 187
+executables for the accelerator and 1 for the host. The two-row dispatches are
+`matmul_like_2x{12,36,96}x16x576`, `matmul_like_2x36x16x1536`, `reduction_2x576`,
+`elementwise_2x576` and the chunk's attention. The two-row prefill was **not
+bit-exact with decode** (0 / 5 rows; the 16-row prefill is).
+
+Where it diverged (every ST's bytes captured in the functional simulator, decode's
+stores searched in the prefill's in 32-byte pieces): a 2-token prompt (one chunk)
+was bit-exact; with 4 tokens the second chunk diverged. In that chunk every int8
+tensor still matched decode's, but the f32 after the o-projection differed by 1-2
+ulp in about a third of the elements: the attention output's absmax scale differed.
+The cause: the chunk attention kernel (`expandAttnChunkBlocked`) takes D rows
+only, so with M = 2 it was left unexpanded and the whole attention dispatch was
+the host executable (VMVX, another summation order). The first chunk's rows see
+at most 2 keys, where the order does not matter. The Linear, norm and FFN
+dispatches were not the cause: the two-row forms pass the oracle and their int8
+outputs equal decode's.
+
+Fix (2026-12-25): `matchAttnChunk` declines a chunk of other than D rows; its rows
+then match one decode attention kernel each (`matchAttnLayer`), bit-exact with
+decode by construction. The rows share the K / V cache's conversion (one
+operation after CSE); `groupKernels` clones an operation two kernels cover into
+the second. Result: 0 executables for the host, `--prefill 2` bit-exact with
+decode in 5 / 5 rows (hf_generic PASS), golden corpus identical, lit
+`sahl_attn_rows.mlir`. A two-row chunk now runs two decode attentions: right for
+G1, where the two rows are two sequences' decode rows.
 
 ### 5.3 Plan
 
-1. Compiler: small-M Linear (and the fused FFN, norms) lowered as M decode GEMVs;
-   two-row prefill bit-exact with decode (the test above passes).
+1. Compiler: two-row prefill bit-exact with decode. Done (§5.2): the attention
+   was the cause, not the Linear layers.
 2. Export: `SaCache` with S = 2 slots (`(s × L + l) × T + position`), per-slot
    `main` / `prefill` / `prefill_kv` (static slot: no dynamic base), and `decode2`
    (`input_ids[1, 2]`, row s on slot s, `_attention_rows` with a per-row cache

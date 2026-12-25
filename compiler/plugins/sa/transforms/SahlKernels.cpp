@@ -818,6 +818,10 @@ bool KernelMatcher::matchAttnChunk(Block &blk) {
   for (Operation &op : blk)
     if (auto b = dyn_cast<linalg::BatchMatmulOp>(&op)) bmms.push_back(b);
   if (bmms.size() < 2) return false;
+  // the chunk kernel takes D rows (expandAttnChunkBlocked); fewer rows (a small M,
+  // two sequences' decode rows) match one decode kernel each (matchAttnLayer):
+  // bit-exact with decode by construction
+  if (int64_t(bmms.size()) != d) return no("rows other than D: each row's decode kernel");
   AttnChunkPlan c;
   llvm::DenseSet<Operation *> cores;
   SmallVector<Operation *> cover;
