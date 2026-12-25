@@ -54,7 +54,9 @@ std::optional<SmallVector<SmallVector<int64_t>>> gatherDomain(linalg::GenericOp 
 // The Lin of a dynamic size (a push constant, possibly through memref.dim of a binding).
 std::optional<Lin> dynLin(Value size);
 // The sahl.load that fills a local buffer (null if none).
-sahl::LoadOp loadInto(Value local);
+// (before: of several loads into the buffer (bufferization reuses buffers), the
+// last one before this op of its block)
+sahl::LoadOp loadInto(Value local, Operation *before = nullptr);
 
 // ------------------------------------------------------------ attention (C5.3)
 // scores: bmm(ext(K^T), q) -> [H, T, 1], epilogue (f32(acc) * s_q[h]) * a_k;

@@ -5,7 +5,8 @@
 // samples from the logits it gets back.
 //
 // One engine per process (the device context is a process singleton), one
-// active session per engine; calls are serialized by the engine's lock. A board
+// active session per KV cache slot of the bundle (one, or hf_generic --slots);
+// calls are serialized by the engine's lock. A board
 // engine holds an exclusive lock on the device for its lifetime.
 #ifndef SA_LLM_H_
 #define SA_LLM_H_
@@ -66,6 +67,17 @@ SA_LLM_API void sa_llm_session_destroy(sa_llm_session_t* s);
 // One step: appends tokens[0..n) at n_past. logits may be NULL; else it gets
 // the n_vocab float32 logits of the last token.
 SA_LLM_API sa_llm_status_t sa_llm_eval(sa_llm_session_t* s, const int32_t* tokens, uint32_t n, float* logits);
+
+// One decode token of each of n sessions (distinct, of one engine): tokens[i]
+// appended to sessions[i]; logits may be NULL, else it gets n x n_vocab float32
+// (row i sessions[i]'s). When the n sessions hold all of the bundle's slots,
+// one module call (decodeS) for all; else a decode step of each in turn. A
+// failed call invalidates the sessions it ran (DEVICE_ERROR); a bad argument
+// changes none.
+SA_LLM_API sa_llm_status_t sa_llm_eval_batch(sa_llm_session_t* const* sessions, uint32_t n, const int32_t* tokens,
+                                             float* logits);
+// The number of KV cache slots (sessions that can be active at once).
+SA_LLM_API uint32_t sa_llm_n_slots(const sa_llm_engine_t* e);
 
 // Keeps the first n_past tokens (n_past <= the current one); no device work.
 SA_LLM_API sa_llm_status_t sa_llm_truncate(sa_llm_session_t* s, uint32_t n_past);

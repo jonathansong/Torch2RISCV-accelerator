@@ -18,6 +18,10 @@ extern "C" {
 
 typedef enum { SA_LLM_ABI_SA = 0, SA_LLM_ABI_HF, SA_LLM_ABI_HFV } sa_llm_abi_t;
 
+// KV cache slots a module may have (hf_generic --slots: main_s / prefill_s /
+// prefill_kv_s on slot s >= 1, decodeS for one token of each; docs/multirow_gemv_design.md §5.3)
+#define SA_LLM_MAX_SLOTS 8
+
 // The step interface (sa_args.txt; sa-llm-run's flags).
 typedef struct {
   sa_llm_abi_t abi;
@@ -40,8 +44,13 @@ struct sa_llm_engine {
   iree_hal_device_list_t* device_list;
   iree_hal_device_t* device;      // (borrowed: the first of device_list)
   iree_hal_allocator_t* allocator;
-  iree_vm_function_t fn_main, fn_prefill, fn_prefill_kv;
+  iree_vm_function_t fn_main, fn_prefill, fn_prefill_kv;  // slot 0's
   bool has_prefill, has_prefill_kv;
+  uint32_t n_slots;         // 1, or the module's KV cache slots (a session each)
+  iree_vm_function_t fn_slot_main[SA_LLM_MAX_SLOTS], fn_slot_prefill[SA_LLM_MAX_SLOTS],
+      fn_slot_prefill_kv[SA_LLM_MAX_SLOTS];
+  iree_vm_function_t fn_decode_all;  // decodeS (n_slots > 1): row s slot s's next token
+  bool has_decode_all;
   float* valid;             // [n_ctx]
   int64_t* positions;       // [max(prefill_chunk, 1)]
   float* scratch;           // logits nobody asked for (prefill_kv's absent, decode steps before the last)
@@ -50,7 +59,7 @@ struct sa_llm_engine {
   void* user;
   int lock_fd;              // the device lock (-1: none)
   bool lost;                // SA_LLM_DEVICE_LOST happened
-  sa_llm_session_t* session;  // the active session (one per engine)
+  sa_llm_session_t* sessions[SA_LLM_MAX_SLOTS];  // the active session of each slot
   char last_error[2048];
   // sa-llm-run: called after each prefill chunk (index from 0) and each decode step of an eval
   void (*on_chunk)(void* user, uint32_t index, bool prefill);
@@ -63,6 +72,7 @@ struct sa_llm_engine {
 
 struct sa_llm_session {
   sa_llm_engine_t* engine;
+  uint32_t slot;      // its KV cache slot
   int64_t* history;   // [n_ctx]
   uint32_t n_past;
   bool valid;

@@ -139,10 +139,21 @@ class SaCache(StaticCache):
     update() returns the layer's T rows for sa_attention. One K and one V
     buffer for all layers, as qhf: per-layer buffers (60 mutable globals) hit
     an IREE 3.11 issue (compiler/tests/iree_global_merge_repro.py)."""
-    def __init__(self, config, max_cache_len, owner, kv_scales):
+    def __init__(self, config, max_cache_len, owner, kv_scales, slots=1):
         super().__init__(config=config, max_cache_len=max_cache_len)
         self.positions = None
         self.max_len = max_cache_len
+        # the cache of `slots` sequences (docs/multirow_gemv_design.md §5.3): K one
+        # buffer, slot s's layer l at rows (s * layers + l) * T (a row offset a
+        # dispatch generalized over layers and slots takes as a push constant, the
+        # binding's offset constant); V (packed) a buffer per layer and slot,
+        # slot 0's vc{l} as with one slot, slot s's vc{l}_s (whole buffers at
+        # binding offsets: a slot's slice of one buffer would be a view at a
+        # dynamic offset inside the dispatch); `slot` the one written and read
+        # now, `row_slots` (decodeS) each row's
+        self.slots = slots
+        self.slot = 0
+        self.row_slots = None
         # the attention's length (export --dyn-len: valid's, a dynamic dimension;
         # None: the whole cache, max_len)
         self.T = None
@@ -185,22 +196,29 @@ class SaCache(StaticCache):
         self.hd = hd
         self.a_v = [vec(kv[i, 1] * np.float32(1.0 / 127.0), (Hk, 1, hd)) if self.v_ch[i] else _f32c(float(x) / 127.0)
                     for i, x in enumerate(kv1[:, 1])]
-        cache, T = self, max_cache_len
+        cache, T, L = self, max_cache_len, len(self.layers)
+
+        def buf(name):                          # (slot 0: the unsuffixed buffer)
+            return getattr(owner, name if cache.slot == 0 else f"{name}_{cache.slot}")
 
         def make_update(i):
             def update(layer, key_states, value_states, *a, **k):
                 kr = key_states[0].transpose(0, 1).reshape(key_states.shape[2], -1)     # (M, kv_heads * hd)
                 vr = value_states[0].transpose(0, 1).reshape(value_states.shape[2], -1)
                 if "kv" in SA_FP32:                   # (attribution: an fp32 cache beside the int8 one)
-                    kf = owner.__dict__.setdefault("_kf", torch.zeros(owner.kc.shape, dtype=torch.float32))
-                    vf = owner.__dict__.setdefault("_vf", torch.zeros(owner.kc.shape, dtype=torch.float32))  # (row-major)
+                    sx = f"{cache.slot}" if cache.slot else ""     # (each slot's)
+                    kf = owner.__dict__.setdefault("_kf" + sx, torch.zeros(owner.kc.shape, dtype=torch.float32))
+                    vf = owner.__dict__.setdefault("_vf" + sx, torch.zeros(owner.kc.shape, dtype=torch.float32))  # (row-major)
+                    base = (cache.slot * L + i) * T
                     for m in range(kr.shape[0]):
-                        row = cache.positions[m:m + 1] + i * T
+                        row = cache.positions[m:m + 1] + base
                         kf.index_copy_(0, row, kr[m:m + 1].float())
                         vf.index_copy_(0, row, vr[m:m + 1].float())
                     n = T if cache.T is None else cache.T
-                    return kf[i * T:i * T + n], vf[i * T:i * T + n]
+                    return kf[base:base + n], vf[base:base + n]
                 kq, vq = _to_i8(kr * cache.inv_sk[i]), _to_i8(vr * cache.inv_sv[i])
+                base = (cache.slot * L + i) * T          # (slot 0: i * T, as with one slot)
+                kc = owner.kc
                 for m in range(kr.shape[0]):          # row by row: a scalar position each (a decode step's write)
                     if V_PACKED:
                         # (a slice at the position as an integer: a store at a dynamic
@@ -210,19 +228,19 @@ class SaCache(StaticCache):
                         pv = cache.positions[m].item()
                         torch._check(pv >= 0)
                         torch._check(pv < T)
-                        owner.kc[i * T + pv:i * T + pv + 1] = kq[m:m + 1]
+                        kc[base + pv:base + pv + 1] = kq[m:m + 1]
                         # (the row's 16-channel groups, each at its block's row)
                         ng = vq.shape[1] // VP_LANES
                         rows = torch.arange(ng) * (T + VP_LANES) + cache.positions[m:m + 1]
-                        getattr(owner, f"vc{i}").view(-1, VP_LANES).index_copy_(0, rows, vq[m:m + 1].reshape(ng, VP_LANES))
+                        buf(f"vc{i}").view(-1, VP_LANES).index_copy_(0, rows, vq[m:m + 1].reshape(ng, VP_LANES))
                     else:
-                        row = cache.positions[m:m + 1] + i * T
-                        owner.kc.index_copy_(0, row, kq[m:m + 1])
+                        row = cache.positions[m:m + 1] + base
+                        kc.index_copy_(0, row, kq[m:m + 1])
                         owner.vc.index_copy_(0, row, vq[m:m + 1])
                 n = T if cache.T is None else cache.T    # (the first n rows: the positions attended)
                 if V_PACKED:
-                    return owner.kc[i * T:i * T + n], getattr(owner, f"vc{i}")[:, :n]
-                return owner.kc[i * T:i * T + n], owner.vc[i * T:i * T + n]
+                    return kc[base:base + n], buf(f"vc{i}")[:, :n]
+                return kc[base:base + n], owner.vc[base:base + n]
             return update
         for i, layer in enumerate(self.layers):
             layer.update = types.MethodType(make_update(i), layer)
@@ -340,6 +358,8 @@ def _attention_rows(forward):
                 for n in names[:3]:
                     setattr(self, n, _Given(proj[n][:, m:m + 1]))
                 cache.positions = positions[m:m + 1]
+                if cache.row_slots is not None:   # (decode2: row m on its sequence's slot)
+                    cache.slot = cache.row_slots[m]
                 rope = getattr(self, "sa_rope", None)
                 if rope is not None:             # (the table lookup of a decode step)
                     ty = getattr(self, "layer_type", None)
@@ -353,6 +373,19 @@ def _attention_rows(forward):
             for n, v in saved.items():
                 setattr(self, n, v)
             cache.positions = positions
+            if cache.row_slots is not None:
+                cache.slot = 0
+        if cache.row_slots is not None and len(set(cache.row_slots)) > 1:
+            # rows of different sequences (decode2): each row a decode step's
+            # attention over its own slot's rows, masked at its own position
+            os_ = []
+            try:
+                for m, r in enumerate(got):
+                    cache.positions = positions[m:m + 1]
+                    os_.append(sa_attention(self, r[0], r[1], r[2], None, scaling=r[3], query_rows=[r[0][0, :, 0]])[0])
+            finally:
+                cache.positions = positions
+            return saved["o_proj"](torch.cat(os_, dim=1).reshape(1, M, -1)), None
         # the attention of the M rows after all their cache writes: each row's
         # mask (its position) leaves the later rows' K / V out exactly as before
         # (max over the unmasked scores, p = 0 elsewhere), and the rows read one
@@ -418,7 +451,7 @@ def _sa_attention_fp32(module, query, key, value, scaling):
 
 class SaDecoder(HFDecoder):
     """HFDecoder with the sa KV cache and attention (F4)."""
-    def __init__(self, model, max_len, kv_scales):
+    def __init__(self, model, max_len, kv_scales, slots=1):
         torch.nn.Module.__init__(self)
         # the sa attention is causal over the whole cache: a sliding window
         # (Gemma 3's local layers) is the same only while the cache fits in it
@@ -431,20 +464,23 @@ class SaDecoder(HFDecoder):
         cfg = model.config
         hd = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
         kv_dim = cfg.num_key_value_heads * hd
-        self.cache = SaCache(cfg, max_len, self, kv_scales)
+        self.cache = SaCache(cfg, max_len, self, kv_scales, slots)
         self.kv_scales = np.asarray(kv_scales, np.float32)     # (as calibrated: reused by quality_eval)
         # K and V start with different contents (see SaCache; the rows are only
         # read after they are written: the attention masks later positions)
         L = len(self.cache.layers)
-        self.register_buffer("kc", torch.zeros(L * max_len, kv_dim, dtype=torch.int8))
+        sfx = [""] + [f"_{sl}" for sl in range(1, slots)]          # (each slot's V buffers: SaCache)
+        self.register_buffer("kc", torch.zeros(slots * L * max_len, kv_dim, dtype=torch.int8))
         if V_PACKED:
             # (16 positions more than attended: a slice [:, :T] is never the whole
             # block, so the export does not guard T != max_len on its layout)
             assert kv_dim % VP_LANES == 0, f"packed V cache: kv_dim {kv_dim} not a multiple of {VP_LANES}"
-            for l in range(L):
-                self.register_buffer(f"vc{l}", torch.ones(kv_dim // VP_LANES, max_len + VP_LANES, VP_LANES, dtype=torch.int8))
-        else:
-            self.register_buffer("vc", torch.ones(L * max_len, kv_dim, dtype=torch.int8))
+            for x in sfx:
+                for l in range(L):
+                    self.register_buffer(f"vc{l}{x}", torch.ones(kv_dim // VP_LANES, max_len + VP_LANES, VP_LANES,
+                                                                 dtype=torch.int8))
+        else:                                   # (unpacked V: as K, one buffer)
+            self.register_buffer("vc", torch.ones(slots * L * max_len, kv_dim, dtype=torch.int8))
         for mod in model.modules():
             if hasattr(mod, "layer_idx") and hasattr(mod, "q_proj"):
                 mod.sa_cache = self.cache
@@ -511,7 +547,7 @@ def hf_model(model_dir, layers=None):
 
 
 def load(model_dir, max_len=256, quant=False, rope=False, attn=False, kv_scales=None, layers=None, kv_channel="",
-         kv_calib=None):
+         kv_calib=None, slots=1):
     torch.set_grad_enabled(False)
     m = hf_model(model_dir, layers)
     if rope:
@@ -536,7 +572,9 @@ def load(model_dir, max_len=256, quant=False, rope=False, attn=False, kv_scales=
               (f", per channel: {kv_channel}" if kv_channel else ""))
     if quant:
         print("  quantize:", quantize(m))
-    return SaDecoder(m, max_len, kv) if attn else HFDecoder(m, max_len)
+    if slots > 1 and not attn:
+        raise ValueError("slots > 1 needs --attn (the sa KV cache)")
+    return SaDecoder(m, max_len, kv, slots) if attn else HFDecoder(m, max_len)
 
 
 # ------------------------------------------------------------------ module rewrites (before the export)
@@ -948,22 +986,34 @@ GRAPH_PASSES = [square_pow]
 
 
 class _Fn(torch.nn.Module):
-    """One function of the module (decode, prefill, prefill_kv, prefill_all) as a module to export."""
-    def __init__(self, w, kind):
+    """One function of the module (decode, prefill, prefill_kv, prefill_all on
+    the cache slot `slot`; decodeS: one decode token of each of S sequences, row
+    s on slot s, every row's logits) as a module to export."""
+    def __init__(self, w, kind, slot=0):
         super().__init__()
-        self.w, self.kind = w, kind
+        self.w, self.kind, self.slot = w, kind, slot
 
     def forward(self, input_ids, position_ids, valid=None):
         # --dyn-len: the attention over valid's length (the caller's: the last
         # position + 1 rounded up to the array size) instead of the whole cache
-        self.w.cache.T = None if valid is None else valid.shape[0]
+        cache = self.w.cache
+        cache.T = None if valid is None else valid.shape[0]
+        cache.slot = self.slot
         try:
             if self.kind == "main":
                 return self.w(input_ids, position_ids)
+            if self.kind.startswith("decode"):
+                # (each row masked by its own position; the attention length
+                # valid's: the caller's for the longest of the sequences)
+                cache.row_slots = list(range(input_ids.shape[1]))
+                return self.w.prefill(input_ids, position_ids, logits="all")
             return self.w.prefill(input_ids, position_ids,
                                   logits={"prefill": True, "prefill_all": "all"}.get(self.kind, False))
         finally:
-            self.w.cache.T = None
+            cache.T = None
+            cache.slot = 0
+            if isinstance(cache, SaCache):
+                cache.row_slots = None
 
 
 def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
@@ -973,17 +1023,29 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
     forcing on the board, generality plan §13.1); dyn_len: each function also
     takes valid[T] (T dynamic, at most the cache's length) and attends to the
     first T cache rows only (sa-llm-run --abi=hfv --pad=D), not the whole cache;
-    None (the default): with the sa KV cache (--attn), dyn_len."""
+    None (the default): with the sa KV cache (--attn), dyn_len. A cache of S > 1
+    slots (load(slots=S)): also main_s / prefill_s / prefill_kv_s on slot s
+    (s >= 1; the unsuffixed ones are slot 0's) and decodeS (input_ids[1, S],
+    position_ids[1, S]: row s slot s's next token; logits [1, S, vocab])."""
     from iree.turbine import aot
     from iree.turbine.aot import decompositions
     os.makedirs(out, exist_ok=True)
     if dyn_len is None:
         dyn_len = isinstance(w.cache, SaCache)
     t0 = time.time()
-    progs = {"main": 1} | ({"prefill": prefill, "prefill_kv": prefill} if prefill else {}) \
-        | ({"prefill_all": prefill} if prefill and prefill_all else {})
+    S = getattr(w.cache, "slots", 1)
+    # name -> (kind, M, slot)
+    progs = {"main": ("main", 1, 0)} \
+        | ({"prefill": ("prefill", prefill, 0), "prefill_kv": ("prefill_kv", prefill, 0)} if prefill else {}) \
+        | ({"prefill_all": ("prefill_all", prefill, 0)} if prefill and prefill_all else {})
+    for sl in range(1, S):
+        progs |= {f"main_{sl}": ("main", 1, sl)} \
+            | ({f"prefill_{sl}": ("prefill", prefill, sl), f"prefill_kv_{sl}": ("prefill_kv", prefill, sl)}
+               if prefill else {})
+    if S > 1:
+        progs[f"decode{S}"] = (f"decode{S}", S, 0)
     eps = {}
-    for name, M in progs.items():
+    for name, (kind, M, slot) in progs.items():
         args = {"input_ids": torch.ones(1, M, dtype=torch.int64), "position_ids": torch.arange(M)[None]}
         dyn = None
         if dyn_len:
@@ -992,7 +1054,7 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
             args["valid"] = torch.zeros(max(M, 16), dtype=torch.float32)   # (not 1: no specialization)
             dyn = {"input_ids": None, "position_ids": None,
                    "valid": {0: torch.export.Dim("T", min=1, max=w.cache.max_len)}}
-        ep = torch.export.export(_Fn(w, name), (), args, dynamic_shapes=dyn, strict=False)
+        ep = torch.export.export(_Fn(w, kind, slot), (), args, dynamic_shapes=dyn, strict=False)
         # functional ATen (the cache writes as buffer mutations), with iree-turbine's
         # decomposition table (as aot.export(module) does: the frontend's usual op forms)
         ep = ep.run_decompositions(decompositions.current_aot_decompositions())
@@ -1001,7 +1063,7 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
         ep.graph.lint()
         eps[name] = ep
     aot.externalize_module_parameters(w, external_scope="model")   # (after: marked tensors break aot_autograd)
-    if not prefill:
+    if len(eps) == 1:
         exp = aot.export(eps["main"])
     else:
         fx = aot.FxPrograms()
@@ -1044,6 +1106,8 @@ def main():
     ap.add_argument("--prefill", type=int, default=0, help="also prefill / prefill_kv of this many tokens (needs --attn)")
     ap.add_argument("--prefill-all", action="store_true", help="with --prefill: also prefill_all (every position's logits)")
     ap.add_argument("--layers", type=int, help="only the first layers (a truncated model, for tests)")
+    ap.add_argument("--slots", type=int, default=1, help="KV cache slots (sequences): with 2, also main_1 / prefill_1 "
+                    "/ prefill_kv_1 and decode2 (needs --attn; docs/multirow_gemv_design.md §5.3)")
     ap.add_argument("--kv-channel", default="", help="k / v / kv: those KV scales per cache channel (calibrate_kv)")
     ap.add_argument("--kv-calib", help="FILE[:TOKENS] text to calibrate the KV scales on (default: export_hf.CALIB)")
     ap.add_argument("--static-len", action="store_true", help="the attention over the whole cache (default with "
@@ -1051,7 +1115,7 @@ def main():
     ap.add_argument("--dyn-len", action="store_true", help=argparse.SUPPRESS)      # (the default)
     args = ap.parse_args()
     export(load(args.model, args.max_len, args.quant, args.rope, args.attn, args.kv_scales, args.layers, args.kv_channel,
-                kv_calib_arg(args.kv_calib)), args.out,
+                kv_calib_arg(args.kv_calib), args.slots), args.out,
            args.prefill, args.prefill_all, False if args.static_len else None)
 
 

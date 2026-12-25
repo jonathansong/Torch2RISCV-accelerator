@@ -357,6 +357,15 @@ SA_LLM_API sa_llm_status_t sa_llm_eval(sa_llm_session_t* s, const int32_t* token
   return st;
 }
 
+// (the remote engine: one session, one slot; a batch is its session's step)
+SA_LLM_API sa_llm_status_t sa_llm_eval_batch(sa_llm_session_t* const* sessions, uint32_t n, const int32_t* tokens,
+                                             float* logits) {
+  if (!sessions || !tokens || n != 1) return SA_LLM_INVALID_ARG;
+  return sa_llm_eval(sessions[0], tokens, 1, logits);
+}
+
+SA_LLM_API uint32_t sa_llm_n_slots(const sa_llm_engine_t* e) { return e ? 1 : 0; }
+
 static sa_llm_status_t simple(sa_llm_engine_t* e, uint32_t type, const void* body, size_t nbody) {
   char* p;
   uint32_t len;

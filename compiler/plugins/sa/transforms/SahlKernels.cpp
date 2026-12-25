@@ -351,10 +351,24 @@ int64_t rowsKBlock(int64_t k, const ::sa::Layout &lay, int64_t d) {
   return 0;
 }
 
-sahl::LoadOp loadInto(Value local) {
+// Of the writers ws of one buffer, the one whose value `before` reads: the last
+// one before it in its block; with one writer (or none before), the first.
+template <typename OpT>
+static OpT lastWriterBefore(ArrayRef<OpT> ws, Operation *before) {
+  if (ws.empty()) return {};
+  if (ws.size() == 1 || !before) return ws.front();
+  OpT best;
+  for (OpT w : ws)
+    if (w->getBlock() == before->getBlock() && w->isBeforeInBlock(before) && (!best || best->isBeforeInBlock(w)))
+      best = w;
+  return best ? best : ws.front();
+}
+
+sahl::LoadOp loadInto(Value local, Operation *before) {
+  SmallVector<sahl::LoadOp> ls;
   for (Operation *u : local.getUsers())
-    if (auto l = dyn_cast<sahl::LoadOp>(u); l && l.getDst() == local) return l;
-  return {};
+    if (auto l = dyn_cast<sahl::LoadOp>(u); l && l.getDst() == local) ls.push_back(l);
+  return lastWriterBefore<sahl::LoadOp>(ls, before);
 }
 
 std::optional<SmallVector<Range>> KernelMatcher::loopRanges(linalg::LinalgOp op) {
@@ -408,13 +422,22 @@ std::optional<Operand> KernelMatcher::operandOf(linalg::LinalgOp op, int input) 
   Value v = op.getDpsInputOperand(input)->get();
   AffineMap m = op.getIndexingMapsArray()[input];     // loops -> v indices
   // through an extension generic (extsi, a permutation) into a local
+  // (the one whose value op reads: buffers are reused, a row's V extension
+  // may write the buffer another row's wrote before)
+  Operation *reader = op.getOperation();
   if (auto al = v.getDefiningOp<memref::AllocOp>()) {
-    linalg::GenericOp ext;
+    SmallVector<linalg::GenericOp> exts;
     for (Operation *u : v.getUsers())
       if (auto g = dyn_cast<linalg::GenericOp>(u); g && g.getNumDpsInits() == 1 && g.getDpsInits()[0] == v &&
                                                    g.getOperation() != op.getOperation())
-        ext = g;
+        exts.push_back(g);
+    // (one writer: the last in use order, as before)
+    linalg::GenericOp ext = exts.size() == 1 ? exts.front() : lastWriterBefore<linalg::GenericOp>(exts, reader);
+    if (exts.size() > 1 && ext == exts.front() &&
+        !(ext->getBlock() == reader->getBlock() && ext->isBeforeInBlock(reader)))
+      ext = exts.back();                        // (none before op: the old choice)
     if (ext) {
+      reader = ext.getOperation();
       if (ext.getNumDpsInputs() != 1 || ext.getNumReductionLoops()) return std::nullopt;
       Block &eb = ext.getRegion().front();
       auto es = cast<linalg::YieldOp>(eb.getTerminator()).getOperand(0).getDefiningOp<arith::ExtSIOp>();
@@ -429,7 +452,7 @@ std::optional<Operand> KernelMatcher::operandOf(linalg::LinalgOp op, int input) 
   }
   // a local loaded whole from DDR: its source
   if (!ddrRoot(v)) {
-    auto l = loadInto(v);
+    auto l = loadInto(v, reader);
     if (!l) return std::nullopt;
     o.cover.push_back(l);
     v = l.getSrc();

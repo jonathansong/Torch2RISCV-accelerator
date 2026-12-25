@@ -216,8 +216,46 @@ static iree_status_t create_from_flags(sa_llm_engine_t* e) {
     e->has_prefill_kv = iree_status_is_ok(st);
     iree_status_ignore(st);
   }
+  // KV cache slots: main_1, main_2, ... while present, each with its prefill
+  // functions as slot 0 has them; then decodeS
+  e->n_slots = 1;
+  e->fn_slot_main[0] = e->fn_main;
+  e->fn_slot_prefill[0] = e->fn_prefill;
+  e->fn_slot_prefill_kv[0] = e->fn_prefill_kv;
+  for (uint32_t sl = 1; sl < SA_LLM_MAX_SLOTS; ++sl) {
+    char name[32];
+    snprintf(name, sizeof(name), "main_%u", sl);
+    iree_status_t st = iree_vm_module_lookup_function_by_name(e->main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
+                                                              iree_make_cstring_view(name), &e->fn_slot_main[sl]);
+    if (!iree_status_is_ok(st)) {
+      iree_status_ignore(st);
+      break;
+    }
+    if (e->has_prefill) {
+      snprintf(name, sizeof(name), "prefill_%u", sl);
+      IREE_RETURN_IF_ERROR(iree_vm_module_lookup_function_by_name(e->main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
+                                                                  iree_make_cstring_view(name),
+                                                                  &e->fn_slot_prefill[sl]));
+    }
+    if (e->has_prefill_kv) {
+      snprintf(name, sizeof(name), "prefill_kv_%u", sl);
+      IREE_RETURN_IF_ERROR(iree_vm_module_lookup_function_by_name(e->main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
+                                                                  iree_make_cstring_view(name),
+                                                                  &e->fn_slot_prefill_kv[sl]));
+    }
+    e->n_slots = sl + 1;
+  }
+  if (e->n_slots > 1) {
+    char name[32];
+    snprintf(name, sizeof(name), "decode%u", e->n_slots);
+    iree_status_t st = iree_vm_module_lookup_function_by_name(e->main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
+                                                              iree_make_cstring_view(name), &e->fn_decode_all);
+    e->has_decode_all = iree_status_is_ok(st);
+    iree_status_ignore(st);
+  }
   e->valid = calloc(e->steps.n_ctx, sizeof(float));
-  e->positions = calloc(e->steps.prefill_chunk ? e->steps.prefill_chunk : 1, sizeof(int64_t));
+  uint32_t np = e->steps.prefill_chunk > e->n_slots ? e->steps.prefill_chunk : e->n_slots;
+  e->positions = calloc(np ? np : 1, sizeof(int64_t));
   if (!e->valid || !e->positions) return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "host memory");
   uint32_t M = e->steps.prefill_chunk;
   e->prefill_min = M / 4 ? M / 4 : 1;
@@ -302,9 +340,12 @@ sa_llm_status_t sa_llm_get_info(const sa_llm_engine_t* e, sa_llm_info_t* info) {
   return SA_LLM_OK;
 }
 
+uint32_t sa_llm_n_slots(const sa_llm_engine_t* e) { return e ? e->n_slots : 0; }
+
 void sa_llm_close(sa_llm_engine_t* e) {
   if (!e) return;
-  if (e->session) e->session->engine = NULL;
+  for (uint32_t i = 0; i < SA_LLM_MAX_SLOTS; ++i)
+    if (e->sessions[i]) e->sessions[i]->engine = NULL;
   if (e->lost) {
     // the device may still hold the timed-out work: releasing the IREE device
     // would wait for it without end. Only the lock is let go; the process is
@@ -335,10 +376,12 @@ sa_llm_status_t sa_llm_session_create(sa_llm_engine_t* e, sa_llm_session_t** out
   *out = NULL;
   iree_slim_mutex_lock(&e->mutex);
   sa_llm_status_t r = SA_LLM_OK;
+  uint32_t slot = 0;
+  while (slot < e->n_slots && e->sessions[slot]) ++slot;
   if (e->lost) {
     r = SA_LLM_DEVICE_LOST;
-  } else if (e->session) {
-    r = fail(e, SA_LLM_BUSY, "one active session per engine");
+  } else if (slot == e->n_slots) {
+    r = fail(e, SA_LLM_BUSY, "one active session per KV cache slot (%u)", e->n_slots);
   } else {
     sa_llm_session_t* s = calloc(1, sizeof(*s));
     if (s) s->history = calloc(e->steps.n_ctx, sizeof(int64_t));
@@ -347,8 +390,9 @@ sa_llm_status_t sa_llm_session_create(sa_llm_engine_t* e, sa_llm_session_t** out
       r = fail(e, SA_LLM_INVALID_ARG, "host memory");
     } else {
       s->engine = e;
+      s->slot = slot;
       s->valid = true;
-      e->session = s;
+      e->sessions[slot] = s;
       *out = s;
     }
   }
@@ -361,7 +405,7 @@ void sa_llm_session_destroy(sa_llm_session_t* s) {
   sa_llm_engine_t* e = s->engine;
   if (e) {
     iree_slim_mutex_lock(&e->mutex);
-    if (e->session == s) e->session = NULL;
+    if (s->slot < SA_LLM_MAX_SLOTS && e->sessions[s->slot] == s) e->sessions[s->slot] = NULL;
     iree_slim_mutex_unlock(&e->mutex);
   }
   free(s->history);
@@ -521,11 +565,13 @@ sa_llm_status_t sa_llm_eval_ex(sa_llm_session_t* s, const int32_t* tokens, uint3
   iree_status_t status = iree_ok_status();
   bool have_logits = false;  // the last call returned logits (prefill_kv's output is not)
   bool use_prefill = e->has_prefill && n > 1 && end >= M && n >= e->prefill_min;
+  iree_vm_function_t fn_main = e->fn_slot_main[s->slot], fn_prefill = e->fn_slot_prefill[s->slot],
+                     fn_prefill_kv = e->fn_slot_prefill_kv[s->slot];
   if (use_prefill) {
     uint32_t p = s->n_past;
     for (; p + M < end && iree_status_is_ok(status); p += M) {
       if (e->last_chunks && cancelled(e)) break;
-      status = step(e, e->has_prefill_kv ? e->fn_prefill_kv : e->fn_prefill, h + p, p, M);
+      status = step(e, e->has_prefill_kv ? fn_prefill_kv : fn_prefill, h + p, p, M);
       if (iree_status_is_ok(status) && e->on_chunk) e->on_chunk(e->on_chunk_user, e->last_chunks, true);
       ++e->last_chunks;
     }
@@ -535,7 +581,7 @@ sa_llm_status_t sa_llm_eval_ex(sa_llm_session_t* s, const int32_t* tokens, uint3
       } else {
         uint32_t s0 = end - M;  // (may overlap positions already written)
         have_logits = want_logits || !e->has_prefill_kv;
-        status = step(e, have_logits ? e->fn_prefill : e->fn_prefill_kv, h + s0, s0, M);
+        status = step(e, have_logits ? fn_prefill : fn_prefill_kv, h + s0, s0, M);
         if (iree_status_is_ok(status) && e->on_chunk) e->on_chunk(e->on_chunk_user, e->last_chunks, true);
         ++e->last_chunks;
       }
@@ -548,7 +594,7 @@ sa_llm_status_t sa_llm_eval_ex(sa_llm_session_t* s, const int32_t* tokens, uint3
         r = SA_LLM_CANCELLED;
         break;
       }
-      status = step(e, e->fn_main, h + p, p, 1);
+      status = step(e, fn_main, h + p, p, 1);
       have_logits = true;
       if (iree_status_is_ok(status) && e->on_chunk) e->on_chunk(e->on_chunk_user, e->last_decodes, false);
       ++e->last_decodes;
@@ -576,4 +622,72 @@ sa_llm_status_t sa_llm_eval_ex(sa_llm_session_t* s, const int32_t* tokens, uint3
 
 sa_llm_status_t sa_llm_eval(sa_llm_session_t* s, const int32_t* tokens, uint32_t n, float* logits) {
   return sa_llm_eval_ex(s, tokens, n, logits != NULL, logits);
+}
+
+sa_llm_status_t sa_llm_eval_batch(sa_llm_session_t* const* sessions, uint32_t n, const int32_t* tokens,
+                                  float* logits) {
+  if (!sessions || !tokens || n == 0 || n > SA_LLM_MAX_SLOTS || !sessions[0] || !sessions[0]->engine)
+    return SA_LLM_INVALID_ARG;
+  sa_llm_engine_t* e = sessions[0]->engine;
+  iree_slim_mutex_lock(&e->mutex);
+  sa_llm_status_t r = e->lost ? SA_LLM_DEVICE_LOST : SA_LLM_OK;
+  uint32_t used = 0;  // (slots seen: the sessions distinct)
+  for (uint32_t i = 0; i < n && r == SA_LLM_OK; ++i) {
+    sa_llm_session_t* s = sessions[i];
+    if (!s || s->engine != e || (used >> s->slot) & 1u) {
+      r = fail(e, SA_LLM_INVALID_ARG, "batch: session %u absent, of another engine or given twice", i);
+    } else if (!s->valid) {
+      r = fail(e, SA_LLM_DEVICE_ERROR, "batch: session %u failed; sa_llm_reset it", i);
+    } else if (s->n_past + 1 > e->steps.n_ctx) {
+      r = fail(e, SA_LLM_CONTEXT_FULL, "batch: session %u at the compiled context %u", i, e->steps.n_ctx);
+    } else if (tokens[i] < 0 || (e->n_vocab && (uint32_t)tokens[i] >= e->n_vocab)) {
+      r = fail(e, SA_LLM_INVALID_ARG, "batch: token %d of session %u outside the vocabulary (%u)", tokens[i], i,
+               e->n_vocab);
+    }
+    if (s) used |= 1u << s->slot;
+  }
+  bool together = r == SA_LLM_OK && e->has_decode_all && n == e->n_slots;
+  if (r != SA_LLM_OK || !together) {
+    iree_slim_mutex_unlock(&e->mutex);
+    // (not all slots: each session's decode step, as sa_llm_eval)
+    for (uint32_t i = 0; i < n && r == SA_LLM_OK; ++i)
+      r = sa_llm_eval(sessions[i], &tokens[i], 1, logits ? logits + (size_t)i * e->n_vocab : NULL);
+    return r;
+  }
+  e->last_chunks = 0;
+  e->last_decodes = 1;
+  e->last_transfer_s = e->last_invoke_s = 0;
+  // row s: slot s's session; the attention length the longest one's
+  int64_t tok[SA_LLM_MAX_SLOTS];
+  uint32_t row_of[SA_LLM_MAX_SLOTS], last = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    sa_llm_session_t* s = sessions[i];
+    row_of[i] = s->slot;
+    tok[s->slot] = tokens[i];
+    e->positions[s->slot] = (int64_t)s->n_past;
+    if (s->n_past > last) last = s->n_past;
+  }
+  iree_status_t status = sa_llm_call(e, e->fn_decode_all, tok, e->positions, n, last, &e->scratch, &e->scratch_count);
+  if (!iree_status_is_ok(status)) {
+    r = fail_status(e, status, false);
+    for (uint32_t i = 0; i < n; ++i) sessions[i]->valid = false;
+  } else {
+    if (!e->n_vocab) e->n_vocab = (uint32_t)(e->scratch_count / n);
+    if (e->scratch_count != (iree_host_size_t)n * e->n_vocab) {
+      r = fail(e, SA_LLM_INCOMPATIBLE, "decode%u returned %zu logits, the manifest says %u a row", n,
+               (size_t)e->scratch_count, e->n_vocab);
+      for (uint32_t i = 0; i < n; ++i) sessions[i]->valid = false;
+    } else {
+      for (uint32_t i = 0; i < n; ++i) {
+        sa_llm_session_t* s = sessions[i];
+        s->history[s->n_past] = tokens[i];
+        s->n_past += 1;
+        if (logits)
+          memcpy(logits + (size_t)i * e->n_vocab, e->scratch + (size_t)row_of[i] * e->n_vocab,
+                 (size_t)e->n_vocab * sizeof(float));
+      }
+    }
+  }
+  iree_slim_mutex_unlock(&e->mutex);
+  return r;
 }

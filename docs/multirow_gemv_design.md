@@ -236,16 +236,43 @@ G1, where the two rows are two sequences' decode rows.
 
 1. Compiler: two-row prefill bit-exact with decode. Done (§5.2): the attention
    was the cause, not the Linear layers.
-2. Export: `SaCache` with S = 2 slots (`(s × L + l) × T + position`), per-slot
-   `main` / `prefill` / `prefill_kv` (static slot: no dynamic base), and `decode2`
-   (`input_ids[1, 2]`, row s on slot s, `_attention_rows` with a per-row cache
-   slice); attention length the larger of the two (`valid`), each row masked by its
-   own position.
-3. Engine: two sessions per engine bound to slots; `sa_llm_eval_batch(sessions,
-   tokens, logits)` for one decode token per session (`decode2`, or the slot's
-   `main` when one is active); prefill per session as now.
-4. Checks: each row of `decode2` byte-equal with its slot's `main` at the same
-   history (sim, then board); the ARM time per step and per sequence measured.
+2. Export (`hf_generic --slots S`). Done. K is one buffer, slot-major: slot s's
+   layer l starts at row `(s × L + l) × T`, a row offset that a dispatch
+   generalized over layers and slots takes as a push constant. V (packed) has one
+   buffer per layer and slot: slot 0's `vc{l}` as with one slot, slot s's
+   `vc{l}_s`. The functions are `main` / `prefill` / `prefill_kv` for slot 0 and
+   `*_s` for slot s ≥ 1 (a static slot each), plus `decodeS`: `input_ids[1, S]`,
+   row s on slot s and masked at its own position, the attention length `valid`
+   (the caller's, for the longest sequence), every row's logits. With S = 1 the
+   export is byte-identical to before (MLIR and parameters). Two layouts failed:
+   - both slots' V in one buffer: a slot's slice became a view at a dynamic
+     offset inside the generalized attention dispatch (`sahl-to-sahw`: "dynamic
+     subview of a binding at a dynamic offset"), so `main` ran on the host;
+   - K per slot as well: the KV copies (`slow_memcpy`) got their binding offset
+     as a push constant and a `memref.load` the lowering rejects (90 dispatches
+     on the host).
+
+   The compiler fix this needed: in `decodeS`, bufferization reuses one local
+   buffer for both rows' V conversion, and row 1's conversion comes after its
+   scores. `KernelMatcher::operandOf` now takes the last writer of the buffer
+   before the contraction (lit `sahl_attn_reuse.mlir`); before, row 1's kernel
+   took row 0's load and conversion.
+3. Engine. Done. `create_from_flags` finds `main_s` / `prefill_s` /
+   `prefill_kv_s` and `decodeS` and binds each session to a free slot (BUSY when
+   none is free). `eval` uses the session slot's functions. The new
+   `sa_llm_eval_batch(sessions, n, tokens, logits)` makes one `decodeS` call when
+   every slot has a token in the batch, and one `eval` per session otherwise.
+   `sa_llm_n_slots(e)` reports S.
+4. Checks on the sim (`compiler/tests/test_llm_slots.py`, SmolLM2-135M-W8A8,
+   `--prefill 2`, S = 2, 0 host executables). Every result below is byte-equal
+   with slot 0's single-sequence reference at the same history:
+   - S1: slot 1 alone, 7 decode steps;
+   - S2: a 5-token prefill on slot 0 and a 3-token prefill on slot 1;
+   - S3: 4 `decode2` steps, both rows, sessions in either order;
+   - S4: a batch of one session.
+
+   The engine tests E still pass on the one-slot bundle.
+   Next: the board (the ARM time per step and per sequence).
 
 ## 6. Open questions
 
