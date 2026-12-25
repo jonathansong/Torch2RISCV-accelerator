@@ -515,33 +515,39 @@ def gemv(d, rng, count):
     def desc(op, w1=0, w2=0, w3=0):
         return np.array([op, w1, w2, w3, 0, 0, 0, 0], np.uint64)
 
-    def gemv_desc(ddr, c, strips, rb, pitch, xword, cstep, acc):
+    def gemv_desc(ddr, c, strips, rb, pitch, xword, cstep, acc, rows=1):
         return desc(0x01, ddr, (3 << 28 | c) | strips << 32 | rb << 48,
-                    pitch | 2 << 32 | xword << 34 | cstep << 50 | acc << 58)
+                    pitch | 2 << 32 | xword << 34 | cstep << 50 | acc << 58 | (rows - 1) << 59)
 
+    # (rows of x: 1, or 2 (MR = 2, docs/multirow_gemv_design.md §4.1): row m at SPAD_A
+    # word xword + m * K / D, its results at C + (m * strips + s) * cstep)
     for t in range(count):
         k = d * int(rng.integers(1, 65535 // (d * d) + 1))
         strips, cstep, acc = int(rng.integers(1, 9)), int(rng.integers(1, 4)), int(rng.integers(0, 2))
+        rows = 1 + t % 2
         pitch = k * d + 16 * int(rng.integers(0, 3))
         xword, c = int(rng.integers(0, 64)), int(rng.integers(0, 64))
         sim = SaFuncSim(d, BASE, 1 << 22)
-        x = rng.integers(-128, 128, k, dtype=np.int8)
+        x = rng.integers(-128, 128, (rows, k), dtype=np.int8)
         w = rng.integers(-128, 128, (strips, k, d), dtype=np.int8)
-        old = rng.integers(-2**31, 2**31, (strips, d), dtype=np.int64).astype(np.int32)
-        sim.mem[1][xword * d:xword * d + k] = x.view(np.uint8)
+        old = rng.integers(-2**31, 2**31, (rows, strips, d), dtype=np.int64).astype(np.int32)
+        sim.mem[1][xword * d:xword * d + rows * k] = x.reshape(-1).view(np.uint8)
+        out = lambda m, s_: (c + (m * strips + s_) * cstep) * 4 * d
         for s_ in range(strips):
             sim.ddr_write(BASE + 0x1000 + s_ * pitch, w[s_].tobytes())
-            o = (c + s_ * cstep) * 4 * d
-            sim.mem[3][o:o + 4 * d] = old[s_].view(np.uint8)
-        dl = np.concatenate([gemv_desc(BASE + 0x1000, c, strips, k * d, pitch, xword, cstep, acc), desc(0x12, 7)])
+            for m in range(rows):
+                sim.mem[3][out(m, s_):out(m, s_) + 4 * d] = old[m, s_].view(np.uint8)
+        dl = np.concatenate([gemv_desc(BASE + 0x1000, c, strips, k * d, pitch, xword, cstep, acc, rows),
+                             desc(0x12, 7)])
         sim.ddr_write(BASE, dl.tobytes())
         n = sim.run_list(BASE)
-        exp = (x.astype(np.int64) @ w.astype(np.int64)) + (old.astype(np.int64) if acc else 0)
+        exp = np.einsum("mk,skj->msj", x.astype(np.int64), w.astype(np.int64)) + (old.astype(np.int64) if acc else 0)
         exp = ((exp + 2**31) % 2**32 - 2**31).astype(np.int32)
-        got = np.stack([sim.mem[3][(c + s_ * cstep) * 4 * d:(c + s_ * cstep + 1) * 4 * d].view("<i4")
-                        for s_ in range(strips)])
+        got = np.stack([np.stack([sim.mem[3][out(m, s_):out(m, s_) + 4 * d].view("<i4") for s_ in range(strips)])
+                        for m in range(rows)])
         ok = n == 2 and np.array_equal(got, exp)
-        if t < 8 and ok and strips * k <= sim.spad_words:
+        x = x[0]
+        if t < 8 and ok and rows == 1 and strips * k <= sim.spad_words:
             # the same as EX's row 0: x copied over the D rows (INTERLEAVE strip), weights in SPAD_B
             sim2 = SaFuncSim(d, BASE, 1 << 22)
             strip = np.tile(x, (d, 1))
@@ -554,10 +560,11 @@ def gemv(d, rng, count):
             row0 = sim2.mem[3][:strips * 4 * d].view("<i4").reshape(strips, d)
             exp0 = ((x.astype(np.int64) @ w.astype(np.int64) + 2**31) % 2**32 - 2**31).astype(np.int32)
             ok = ok and np.array_equal(row0, exp0)
-        check(f"D={d} GEMV K={k} strips={strips} cstep={cstep} acc={acc}", ok)
+        check(f"D={d} GEMV K={k} strips={strips} cstep={cstep} acc={acc} rows={rows}", ok)
 
-    def expect(name, dl, eng, code):
+    def expect(name, dl, eng, code, mr=2):
         sim = SaFuncSim(d, BASE, 1 << 22)
+        sim.gemv_mr = mr
         sim.ddr_write(BASE, np.concatenate(dl + [desc(0x12)]).tobytes())
         try:
             sim.run_list(BASE)
@@ -574,6 +581,9 @@ def gemv(d, rng, count):
     expect("C step 0", [gemv_desc(a, 0, 2, d * d, d * d, 0, 0, 0)], ENG_LD, XERR_SHAPE)
     expect("result range", [gemv_desc(a, 4095 if d == 16 else 8191, 2, d * d, d * d, 0, 1, 0)], ENG_LD, XERR_RANGE)
     expect("LD mode 3", [desc(0x01, a, (1 << 28) | 1 << 32 | 16 << 48, 16 | 3 << 32)], ENG_LD, XERR_SHAPE)
+    expect("three rows of x", [gemv_desc(a, 0, 1, d * d, d * d, 0, 1, 0, 3)], ENG_LD, XERR_SHAPE)
+    expect("two rows on a one-row unit", [gemv_desc(a, 0, 1, d * d, d * d, 0, 1, 0, 2)], ENG_LD, XERR_SHAPE, mr=1)
+    expect("row 1 past SPAD_A", [gemv_desc(a, 0, 1, d * d, d * d, (131072 // d) - 1, 1, 0, 2)], ENG_LD, XERR_RANGE)
 
 
 def main():

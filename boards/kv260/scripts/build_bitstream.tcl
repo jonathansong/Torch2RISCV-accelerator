@@ -2,7 +2,7 @@
 # One-shot, non-interactive build of the PicoRV32 + accelerator overlay for
 # the Kria KV260 (docs/kv260_upgrade_plan.md K1a / K1b / K1c).
 #
-#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1|2] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-hp_mhz MHZ] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
+#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1|2] [-gemv_mr 1|2] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-hp_mhz MHZ] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
 #
 #   -sa_d    array size D (sa_unit parameter); default 8: K1a, the Z1 L2 accelerator
 #   -sa_mhz  pl_clk0, the one PL clock; default 50 (K1a; K1b: 100)
@@ -22,6 +22,8 @@
 #   -pico_port the PS port of PicoRV32's DDR reads, instead of the one -m3_port implies
 #            (HP0, or HPC0 with -m3_port hp0): hpc1 frees HP0-3 for the DMA
 #            (future_work.md §1.5 stage 2; config suffix _rvhpc1)
+#   -gemv_mr rows of x per GEMV command (sa_unit GEMV_MR; docs/multirow_gemv_design.md §4):
+#            2: one weight stream for two rows (config suffix _mr2); default 1
 #   -hp_mhz  the DMA ports on their own clock pl_clk1 at MHZ (sa_unit HP_ASYNC: each port
 #            through sa_axi_cdc; constraints sa_hp_cdc.xdc), the PicoRV32's port stays on
 #            pl_clk0 (future_work.md §1.5 stage 3; config suffix _hp<MHZ>); default 0: off
@@ -66,6 +68,7 @@ set sa_mhz   50
 set dma_w    64
 set vefp_nb  8
 set gemv     0
+set gemv_mr  1
 set nports   1
 set m1_hp    3
 set m3_port  hpc0
@@ -88,6 +91,7 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -dma_w    { set dma_w [lindex $argv [incr i]] }
         -vefp_nb  { set vefp_nb [lindex $argv [incr i]] }
         -gemv     { set gemv [lindex $argv [incr i]] }
+        -gemv_mr  { set gemv_mr [lindex $argv [incr i]] }
         -nports   { set nports [lindex $argv [incr i]] }
         -m1_hp    { set m1_hp [lindex $argv [incr i]] }
         -m3_port  { set m3_port [lindex $argv [incr i]] }
@@ -97,7 +101,7 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -proj_dir { set proj_dir [file normalize [lindex $argv [incr i]]] }
         -bd_only  { set bd_only 1 }
         -synth_only { set synth_only 1 }
-        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1|2, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -hp_mhz MHZ, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
+        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1|2, -gemv_mr 1|2, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -hp_mhz MHZ, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
     }
 }
 if {![string is integer -strict $jobs] || $jobs < 1} { die "-jobs expects a positive integer, got '$jobs'" }
@@ -106,6 +110,8 @@ if {$dma_w != 64 && $dma_w != 128} { die "-dma_w expects 64 or 128, got '$dma_w'
 if {$vefp_nb != 0 && ($vefp_nb < 6 || $vefp_nb > 16)} { die "-vefp_nb expects 0 or 6..16, got '$vefp_nb'" }
 if {$gemv ni {0 1 2}} { die "-gemv expects 0, 1 or 2, got '$gemv'" }
 if {$gemv && ($sa_d != 16 || $dma_w != 128)} { die "-gemv 1 needs -sa_d 16 -dma_w 128" }
+if {$gemv_mr ni {1 2}} { die "-gemv_mr expects 1 or 2, got '$gemv_mr'" }
+if {$gemv_mr == 2 && !$gemv} { die "-gemv_mr 2 needs -gemv 1 or 2" }
 if {$nports != 1 && $nports != 2 && $nports != 4} { die "-nports expects 1, 2 or 4, got '$nports'" }
 if {$m1_hp != 2 && $m1_hp != 3} { die "-m1_hp expects 2 or 3, got '$m1_hp'" }
 if {$nports == 4 && $m1_hp != 3} { die "-nports 4 uses HP2 for m2: -m1_hp must be 3" }
@@ -131,9 +137,9 @@ set_param general.maxThreads [expr {$jobs > 8 ? 8 : $jobs}]
 if {[string first $vivado_ver [version -short]] == -1} {
     die "the scripts are written for Vivado $vivado_ver, this is Vivado [version -short]"
 }
-info_msg "KV260: D = $sa_d, pl_clk0 = $sa_mhz MHz, DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, NPORTS $nports ($port_desc)"
+info_msg "KV260: D = $sa_d, pl_clk0 = $sa_mhz MHz, DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv (MR $gemv_mr), NPORTS $nports ($port_desc)"
 
-set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv == 2 ? "_gemv2" : $gemv ? "_gemv" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$hp_mhz ? "_hp$hp_mhz" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
+set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv == 2 ? "_gemv2" : $gemv ? "_gemv" : ""}][expr {$gemv_mr == 2 ? "_mr2" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$hp_mhz ? "_hp$hp_mhz" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
 set out_dir [file join $kv_root build output $cfg]
 if {$proj_dir eq ""} { set proj_dir [file join $kv_root build ${proj_name}_$cfg] }
 info_msg "configuration $cfg -> $out_dir"
@@ -255,7 +261,7 @@ set dirty ""
 catch {exec git -C $repo_root diff --quiet HEAD -- rtl boards/kv260} err opts
 if {[dict get $opts -code] != 0} { set dirty " (dirty)" }
 set fh [open [file join $out_dir build_info.txt] w]
-puts $fh "config $cfg (D = $sa_d, pl_clk0 = $sa_mhz MHz[expr {$hp_mhz ? ", pl_clk1 = $hp_mhz MHz" : ""}], DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, NPORTS $nports, $port_desc, part $part)"
+puts $fh "config $cfg (D = $sa_d, pl_clk0 = $sa_mhz MHz[expr {$hp_mhz ? ", pl_clk1 = $hp_mhz MHz" : ""}], DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, GEMV_MR $gemv_mr, NPORTS $nports, $port_desc, part $part)"
 puts $fh "commit $commit$dirty"
 puts $fh "built [clock format [clock seconds] -format {%Y-%m-%dT%H:%M:%S}] (Vivado [version -short], -jobs $jobs)"
 puts $fh "setup WNS $wns ns, hold WHS $whs ns"

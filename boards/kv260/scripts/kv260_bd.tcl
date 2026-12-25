@@ -121,6 +121,7 @@ set_property -dict [list CONFIG.D $::sa_d \
                          CONFIG.DMA_W $::dma_w \
                          CONFIG.VEFP_NB $::vefp_nb \
                          CONFIG.GEMV $::gemv \
+                         CONFIG.GEMV_MR $::gemv_mr \
                          CONFIG.NPORTS $::nports \
                          CONFIG.HP_ASYNC [expr {$::hp_mhz ? 1 : 0}] \
                          CONFIG.SPAD_WORDS [expr {131072 / $::sa_d}] \

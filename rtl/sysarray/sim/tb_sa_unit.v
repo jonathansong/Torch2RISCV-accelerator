@@ -20,6 +20,7 @@ module tb_sa_unit;
     parameter  integer HPA = 0;                   // GEN="... HPA=1": DMA ports on their own clock (sa_axi_cdc)
     parameter  real    HPNS = 3.7;                // its period (ns): 3.7 is not a ratio of 10
     parameter  integer FAST = 0;                  // 1: memory slaves without gaps (GEMV throughput)
+    parameter  integer MR = 1;                    // GEN="... MR=2": GEMV two rows of x per command
     localparam integer BB = DMA_W / 8;            // bytes per beat
     localparam integer AW = 32 * D;               // widest local word (ACC)
 
@@ -72,7 +73,7 @@ module tb_sa_unit;
     wire        pcpi_wr, pcpi_wait, pcpi_ready;
     wire [31:0] pcpi_rd;
 
-    sa_unit #(.D(D), .NPORTS(NP), .PERF(PERF), .DMA_W(DMA_W), .GEMV(GEMV), .HP_ASYNC(HPA)) dut (
+    sa_unit #(.D(D), .NPORTS(NP), .PERF(PERF), .DMA_W(DMA_W), .GEMV(GEMV), .HP_ASYNC(HPA), .GEMV_MR(MR)) dut (
         .aclk(aclk), .aresetn(aresetn), .hp_aclk(mclk),
         .s_axi_awaddr(s_awaddr), .s_axi_awvalid(s_awvalid), .s_axi_awready(s_awready),
         .s_axi_wdata(s_wdata), .s_axi_wstrb(4'hF), .s_axi_wvalid(s_wvalid), .s_axi_wready(s_wready),
@@ -1438,7 +1439,7 @@ module tb_sa_unit;
               {5'd0, acc, cs[7:0], xw[15:0], 2'd2, pitch}, 0, 0);
     endtask
     // expected ACC words: c + s * cs = (acc ? old : 0) + x . W_s (x at GX + xo)
-    reg [AW-1:0] g_exp [0:7];
+    reg [AW-1:0] g_exp [0:15];
     task gemv_ref(input [31:0] w, input integer xo, input integer strips, input integer k,
                   input [31:0] pitch, input acc);
         integer ss, jj, kk, sum;
@@ -1453,6 +1454,39 @@ module tb_sa_unit;
                 end
                 g_exp[ss][32*jj +: 32] = sum;
             end
+    endtask
+    // MR = 2: rows of x at DDR x + m * k (one LD puts them at SPAD_A x word + m * k / D);
+    // expected ACC word c + (m * strips + s) * cs in g_exp[m * strips + s]
+    task d_gemv_m(input [31:0] ddr, input integer c, input integer strips, input integer k,
+                  input [31:0] pitch, input integer xw, input integer cs, input acc, input integer rows);
+        d_put(DS_LD, 8'd0, {32'd0, ddr}, {k[11:0] * 16'd16, strips[15:0], la(M_C, c)},
+              {3'd0, rows[1:0] - 2'd1, acc, cs[7:0], xw[15:0], 2'd2, pitch}, 0, 0);
+    endtask
+    task gemv_ref_m(input [31:0] w, input [31:0] x, input integer strips, input integer k,
+                    input [31:0] pitch, input acc, input integer rows);
+        integer mm, ss, jj, kk, sum;
+        reg signed [7:0] xv, wv;
+        for (mm = 0; mm < rows; mm = mm + 1)
+            for (ss = 0; ss < strips; ss = ss + 1)
+                for (jj = 0; jj < D; jj = jj + 1) begin
+                    sum = acc ? g_exp[mm * strips + ss][32*jj +: 32] : 0;
+                    for (kk = 0; kk < k; kk = kk + 1) begin
+                        xv = mem[x - MEM_BASE + mm * k + kk];
+                        wv = mem[w - MEM_BASE + ss * pitch + kk * D + jj];
+                        sum = sum + xv * wv;
+                    end
+                    g_exp[mm * strips + ss][32*jj +: 32] = sum;
+                end
+    endtask
+    task gemv_check_m(input integer c, input integer strips, input integer cs, input integer rows,
+                      input [8*48-1:0] what);
+        integer ss, bad;
+        begin
+            bad = xst[1];
+            for (ss = 0; ss < rows * strips; ss = ss + 1) if (hw_c(c + ss * cs) !== g_exp[ss]) bad = bad + 1;
+            gemv_checks = gemv_checks + 1;
+            if (bad) fail(what);
+        end
     endtask
     task gemv_check(input integer c, input integer strips, input integer cs, input [8*48-1:0] what);
         integer ss, bad;
@@ -1477,6 +1511,78 @@ module tb_sa_unit;
     endtask
     task gemv_run(input [31:0] ddr, input integer c, input integer strips, input acc);
         g_op(3'd1, ddr, {3'd0, acc, 9'd0, strips[2:0] - 3'd1, c[15:0]});
+    endtask
+
+    // MR = 2 (docs/multirow_gemv_design.md §4): two rows of x per command
+    localparam [31:0] GX2 = GW - 32'h2000;
+    task gemv_mr_tests;
+        integer i, r0, r1, r2;
+        begin
+            for (i = 0; i < 8192; i = i + 1) mem[GX2 - MEM_BASE + i] = $random(seed);
+            // two rows of K = 64 (one LD, 8 words), 3 strips, C step 2; then accumulate
+            // with x resident; then one row from the same x word (another layout: reloaded)
+            dl_begin(DL);
+            d_ld(GX2, la(M_A, 500), 1, 128, 128, 0, 0);
+            d_gemv_m(GW, 40, 3, 64, 1040, 500, 2, 0, 2);
+            d_end(0);
+            r0 = gx_reads;
+            submit(DL, 0); fence(0);
+            r1 = gx_reads;
+            gemv_ref_m(GW, GX2, 3, 64, 1040, 0, 2);
+            gemv_check_m(40, 3, 2, 2, "GEMV MR: two rows, 3 strips, C step 2");
+            gemv_checks = gemv_checks + 1;
+            if (r1 - r0 != 8) fail("GEMV MR: x words read (two rows: 8)");
+            dl_begin(DL); d_gemv_m(GW + 16, 40, 3, 64, 1040, 500, 2, 1, 2); d_end(0);
+            submit(DL, 0); fence(0);
+            r2 = gx_reads;
+            gemv_ref_m(GW + 16, GX2, 3, 64, 1040, 1, 2);
+            gemv_check_m(40, 3, 2, 2, "GEMV MR: accumulate, x resident");
+            gemv_checks = gemv_checks + 1;
+            if (r2 != r1) fail("GEMV MR: x reloaded while resident");
+            dl_begin(DL); d_gemv(GW, 80, 2, 64, 1040, 500, 1, 0); d_end(0);
+            submit(DL, 0); fence(0);
+            gemv_ref_m(GW, GX2, 2, 64, 1040, 0, 1);
+            gemv_check_m(80, 2, 1, 1, "GEMV MR: one row after two (x reloaded)");
+            gemv_checks = gemv_checks + 1;
+            if (gx_reads - r2 != 4) fail("GEMV MR: one row after two read 4 x words");
+            // two rows again after one (reloaded), 8 strips of K = 256 across the banks
+            dl_begin(DL);
+            d_ld(GX2, la(M_A, SW/2 - 16), 1, 512, 512, 0, 0);
+            d_gemv_m(GW, CW/2 - 8, 8, 256, 4096 + 16, SW/2 - 16, 1, 0, 2);
+            d_end(0);
+            r1 = g_cyc; r2 = g_beats;
+            submit(DL, 0); fence(0);
+            $display("TB   GEMV MR 2 rows x 8 strips x K = 256: %0d cycles, %.1f B/cycle",
+                     g_cyc - r1, 16.0 * (g_beats - r2) / (g_cyc - r1));
+            gemv_ref_m(GW, GX2, 8, 256, 4096 + 16, 0, 2);
+            gemv_check_m(CW/2 - 8, 8, 1, 2, "GEMV MR: two rows, 8 strips, K = 256");
+            // K = 2560: 320 x words (more than a one-row buffer's 256), 2 strips
+            for (i = 0; i < 2 * 40976; i = i + 1)
+                if (GW - MEM_BASE + i < MEM_BYTES) mem[GW - MEM_BASE + i] = $random(seed);
+            dl_begin(DL);
+            d_ld(GX2, la(M_A, 1000), 1, 5120, 5120, 0, 0);
+            d_gemv_m(GW, 200, 1, 2560, 40960, 1000, 3, 0, 2);
+            d_end(0);
+            r0 = gx_reads;
+            submit(DL, 0); fence(0);
+            gemv_ref_m(GW, GX2, 1, 2560, 40960, 0, 2);
+            gemv_check_m(200, 1, 3, 2, "GEMV MR: two rows, K = 2560");
+            gemv_checks = gemv_checks + 1;
+            if (gx_reads - r0 != 320) fail("GEMV MR: K = 2560 read 320 x words");
+            // over PCPI: gemv_run rs2[20:19] = rows - 1
+            cfg_ld(1, 128, 128, 0);
+            ld(GX2, M_A, 700);
+            gemv_cfg(64, 1040, 700, 2);
+            g_op(3'd1, GW, {3'd0, 1'b0, 7'd0, 2'd1, 3'd2, 16'd40});
+            fence(0);
+            gemv_ref_m(GW, GX2, 3, 64, 1040, 0, 2);
+            gemv_check_m(40, 3, 2, 2, "PCPI GEMV MR: two rows, 3 strips");
+            // errors: rows - 1 = 2 (three rows); two rows past the end of SPAD_A
+            dl_begin(DL); d_gemv_m(GW, 40, 3, 64, 1040, 500, 2, 0, 3); d_end(0);
+            submit(DL, 0); desc_expect_err(4'd1, 4'd0, "GEMV MR err: three rows");
+            dl_begin(DL); d_gemv_m(GW, 40, 1, 64, 1040, SW - 6, 1, 0, 2); d_end(0);
+            submit(DL, 0); desc_expect_err(4'd2, 4'd0, "GEMV MR err: row 1 past SPAD_A");
+        end
     endtask
 
     task gemv_tests;
@@ -1576,6 +1682,12 @@ module tb_sa_unit;
                 pcpi_exec(custom0(3'd2, 7'd3), 0, 0);
                 gemv_checks = gemv_checks + 1;
                 if (pc_cycles >= 0) fail("PCPI GEMV: funct3 = 2 answered");
+                if (MR > 1) gemv_mr_tests;
+                else begin
+                    // two rows of x on a one-row unit: a shape error, not run as one row
+                    dl_begin(DL); d_gemv_m(GW, 40, 3, 64, 1040, 500, 2, 0, 2); d_end(0);
+                    submit(DL, 0); desc_expect_err(4'd1, 4'd0, "GEMV err: two rows on MR = 1");
+                end
                 cfg_ld(1, 8, 8, 0);
             end else begin
                 dl_begin(DL); d_gemv(GW, 40, 3, 64, 1040, 500, 2, 0); d_end(0);
@@ -1996,7 +2108,7 @@ module tb_sa_unit;
         mat_op(F_RESET, 0, 0);
         // (funct7 = 1 uses all funct3 values: 5 mat_perf, 6 mat_submit, 7 mat_notify)
         expect_csr(8'h24, 32'h01E0_0000 + (PERF != 0 ? 32'h0010_0000 : 32'd0) + (GEMV ? 32'h0600_0000 : 32'd0) +
-                   (GEMV == 2 ? 32'h0800_0000 : 32'd0) + NP * 32'h0001_0000 + D * 256 + D,
+                   (GEMV == 2 ? 32'h0800_0000 : 32'd0) + (GEMV != 0 && MR >= 2 ? 32'h1000_0000 : 32'd0) + NP * 32'h0001_0000 + D * 256 + D,
                    "CAPS");     // [27] GEMV two beats per port, [26] GEMV over PCPI, [25] GEMV, [24] command ext., [23] fp32 VE, [22] notify, [21] desc, [20] perf, 1 port, VL = D, D
         csr_read(8'h28, ext_rd);
         if (ext_rd[0] !== 1'b1 || ext_rd[1] !== 1'b0) fail("EXT_STATUS not idle/ok at the end");

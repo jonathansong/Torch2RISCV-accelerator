@@ -24,7 +24,9 @@ module sa_unit #(
     parameter integer VEFP_NB    = 8,                 // fp VE: batched special functions (P6; 0: off)
     parameter integer GEMV       = 0,                 // LD mode GEMV, sa_gemv (K2b; D = 16, DMA_W = 128);
                                                       // 2: two beats per port and cycle (needs HP_ASYNC)
-    parameter integer HP_ASYNC   = 0                  // 1: m0..m3 on hp_aclk through sa_axi_cdc (future_work.md §1.5)
+    parameter integer HP_ASYNC   = 0,                 // 1: m0..m3 on hp_aclk through sa_axi_cdc (future_work.md §1.5)
+    parameter integer GEMV_MR    = 1                  // rows of x per GEMV command: 2 (MR = 2,
+                                                      // docs/multirow_gemv_design.md §4)
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK", X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi, ASSOCIATED_RESET aresetn" *)
     input  wire        aclk,
@@ -409,7 +411,7 @@ module sa_unit #(
     wire [PKT_W-1:0] ld_pkt, st_pkt, ex_pkt, ve_pkt;
     wire        ld_done, ld_err, st_done, st_err, ex_done, ve_done;
 
-    sa_sched #(.D(D), .SPAD_WORDS(SPAD_WORDS), .ACC_WORDS(ACC_WORDS), .GEMV(GEMV)) sched (
+    sa_sched #(.D(D), .SPAD_WORDS(SPAD_WORDS), .ACC_WORDS(ACC_WORDS), .GEMV(GEMV), .GEMV_MR(GEMV_MR)) sched (
         .clk(aclk), .resetn(resetn),
         .in_valid(in_valid), .in_ready(in_ready), .in_pkt(in_pkt),
         .ld_valid(ld_v), .ld_ready(ld_r), .ld_pkt(ld_pkt),
@@ -466,7 +468,7 @@ module sa_unit #(
     wire [DMA_W-1:0] lw_data;
 
     sa_legacy #(.D(D), .NPORTS(NPORTS), .VL(D), .SPAD_WORDS(SPAD_WORDS), .ACC_WORDS(ACC_WORDS),
-                .PERF(PERF), .GEMV(GEMV)) legacy (
+                .PERF(PERF), .GEMV(GEMV), .GEMV_MR(GEMV_MR)) legacy (
         .clk(aclk), .resetn(resetn),
         .s_axi_awaddr(s_axi_awaddr), .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
         .s_axi_wdata(s_axi_wdata), .s_axi_wvalid(s_axi_wvalid), .s_axi_wready(s_axi_wready),
@@ -526,7 +528,7 @@ module sa_unit #(
         .clk(aclk), .resetn(resetn), .cmd_valid(ld_v), .cmd_ready(ld_r),
         .cmd_ddr(ld_pkt[33:2]), .cmd_mem(ld_pkt[65:62]), .cmd_word(ld_pkt[49:34]),
         .cmd_rows(ld_pkt[81:66]), .cmd_row_bytes(ld_pkt[97:82]), .cmd_pitch(ld_pkt[129:98]),
-        .cmd_mode(ld_pkt[131:130]), .done(ld_done), .err(ld_err), .busy(),
+        .cmd_mode(ld_pkt[131:130]), .cmd_gxm1(ld_pkt[158]), .done(ld_done), .err(ld_err), .busy(),
         .lw_en(lw_en), .lw_mem(lw_mem), .lw_word(lw_word), .lw_lane(lw_lane), .lw_two(lw_two), .lw_data(lw_data),
         .g_xready(g_xready), .g_busy(g_busy), .g_valid(g_valid), .g_data(g_data), .g_s(g_s), .g_k(g_k),
         .g_two(g_two), .g_data1(g_data1),
@@ -648,11 +650,11 @@ module sa_unit #(
         if (G2 && !HP_ASYNC) begin : bad2
             initial $fatal(1, "sa_unit: GEMV = 2 needs HP_ASYNC = 1");
         end
-        sa_gemv #(.D(D), .NL(NPORTS), .SAW(SAW), .CAW(CAW), .TWO(G2)) gemv (
+        sa_gemv #(.D(D), .NL(NPORTS), .SAW(SAW), .CAW(CAW), .TWO(G2), .MR(GEMV_MR)) gemv (
             .clk(aclk), .resetn(resetn),
             .start(ld_v && ld_r && ld_pkt[131:130] == MODE_GEMV),
             .cmd_xword(ld_pkt[148:133]), .cmd_c(ld_pkt[49:34]), .cmd_strips(ld_pkt[81:66]),
-            .cmd_rb(ld_pkt[97:82]), .cmd_cstep(ld_pkt[156:149]), .cmd_acc(ld_pkt[157]),
+            .cmd_rb(ld_pkt[97:82]), .cmd_cstep(ld_pkt[156:149]), .cmd_acc(ld_pkt[157]), .cmd_xm1(ld_pkt[158]),
             .busy(g_busy), .xready(g_xready),
             .b_valid(g_valid), .b_data(g_data), .b_s(g_s), .b_k(g_k), .b_two(g_two), .b_data1(g_data1),
             .x_inval(g_xinval),

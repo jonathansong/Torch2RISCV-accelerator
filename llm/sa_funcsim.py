@@ -54,6 +54,7 @@ RED_NONE, RED_SUM, RED_MAX = range(3)
 MODE_INTERLEAVE = 1
 MODE_GEMV = 2                   # LD: weights streamed into the GEMV unit (docs/k2b_gemv_design.md); w3[49:34] x word,
 GEMV_STRIPS = 8                 # w3[57:50] C step, w3[58] accumulate; at most 8 strips per command
+GEMV_MR = 2                     # w3[60:59] rows of x - 1: at most 2 (docs/multirow_gemv_design.md §4.1)
 _VT_DTYPE = {VT_I8: "<i1", VT_I16: "<i2", VT_I32: "<i4"}
 _VT_RANGE = {VT_I8: (-128, 127), VT_I16: (-32768, 32767), VT_I32: (-2**31, 2**31 - 1)}
 _M32 = 0xFFFFFFFF
@@ -86,6 +87,7 @@ class SaFuncSim:
                     MEM_ACC: np.zeros(self.acc_words * 4 * d, np.uint8)}
         self.ddr_base = ddr_base
         self.ddr = np.zeros(ddr_bytes, np.uint8)
+        self.gemv_mr = GEMV_MR          # rows of x per GEMV command (1: a one-row unit)
         self.bases = [0] * NBASE
         self.params = [0] * NPARAM
         self.dl_status = 0
@@ -135,30 +137,34 @@ class SaFuncSim:
                 buf[start:start + rb] = row
         self.cmds["LD"] += 1
 
-    def gemv(self, ddr, laddr, strips, rb, pitch, xword, cstep, acc):
+    def gemv(self, ddr, laddr, strips, rb, pitch, xword, cstep, acc, rows=1):
         """LD mode GEMV (docs/k2b_gemv_design.md §4): the weights stream from DDR into
-        the GEMV unit; per strip s < strips, ACC word laddr + s * cstep (D int32) =
-        (acc ? itself : 0) + x . W_s, x = K int8 from SPAD_A word xword on, W_s = K rows
-        of D int8 at ddr + s * pitch (K = rb / D); int32 wrap-around."""
+        the GEMV unit; per row of x m < rows and strip s < strips, ACC word
+        laddr + (m * strips + s) * cstep (D int32) = (acc ? itself : 0) + x_m . W_s,
+        x_m = K int8 from SPAD_A word xword + m * K / D on, W_s = K rows of D int8 at
+        ddr + s * pitch (K = rb / D); int32 wrap-around. rows <= gemv_mr (2: MR = 2,
+        docs/multirow_gemv_design.md §4.1; more: a shape error, as the RTL's)."""
         d = self.d
         mem, word = (laddr >> 28) & 0xF, laddr & 0xFFFF
         k = rb // d
-        if ddr & 15 or pitch & 15 or rb == 0 or rb % (d * d) or not 1 <= strips <= GEMV_STRIPS or cstep == 0:
+        if (ddr & 15 or pitch & 15 or rb == 0 or rb % (d * d) or not 1 <= strips <= GEMV_STRIPS or cstep == 0
+                or not 1 <= rows <= self.gemv_mr):
             raise SaError(ENG_LD, XERR_SHAPE, msg="GEMV shape")
         if mem != MEM_ACC:
             raise SaError(ENG_LD, XERR_RANGE, msg=f"GEMV result memory id {mem}")
-        if xword + k // d - 1 >= self.spad_words or word + (strips - 1) * cstep >= self.acc_words:
+        if xword + rows * k // d - 1 >= self.spad_words or word + (rows * strips - 1) * cstep >= self.acc_words:
             raise SaError(ENG_LD, XERR_RANGE, msg="GEMV local range")
-        x = self.mem[MEM_SPAD_A][xword * d:xword * d + k].view(np.int8).astype(np.int64)
+        xs = self.mem[MEM_SPAD_A][xword * d:xword * d + rows * k].view(np.int8).astype(np.int64).reshape(rows, k)
         accm = self.mem[MEM_ACC]
         for s in range(strips):
             src = self._ddr(ddr + s * pitch, rb)
             w = self.ddr[src:src + rb].view(np.int8).reshape(k, d).astype(np.int64)
-            y = x @ w
-            o = (word + s * cstep) * 4 * d
-            if acc:
-                y = y + accm[o:o + 4 * d].view("<i4").astype(np.int64)
-            accm[o:o + 4 * d] = ((y + 2**31) % 2**32 - 2**31).astype("<i4").view(np.uint8)
+            for m in range(rows):
+                y = xs[m] @ w
+                o = (word + (m * strips + s) * cstep) * 4 * d
+                if acc:
+                    y = y + accm[o:o + 4 * d].view("<i4").astype(np.int64)
+                accm[o:o + 4 * d] = ((y + 2**31) % 2**32 - 2**31).astype("<i4").view(np.uint8)
         self.cmds["LD"] += 1
 
     def st(self, ddr, laddr, rows, rb, pitch):
@@ -533,7 +539,7 @@ class SaFuncSim:
             self.trace.append([hdr, ddr, self.dl_exec] + w[1:8])
         if op == DESC_LD and f(w[3], 32, 2) == MODE_GEMV:
             self.gemv(ddr, f(w[2], 0, 32), f(w[2], 32, 16), f(w[2], 48, 16), f(w[3], 0, 32),
-                      f(w[3], 34, 16), f(w[3], 50, 8), f(w[3], 58, 1))
+                      f(w[3], 34, 16), f(w[3], 50, 8), f(w[3], 58, 1), f(w[3], 59, 2) + 1)
         elif op == DESC_LD:
             if f(w[3], 32, 2) == 3:
                 raise SaError(ENG_LD, XERR_SHAPE, msg="LD mode 3")

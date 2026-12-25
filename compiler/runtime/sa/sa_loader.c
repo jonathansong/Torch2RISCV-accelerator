@@ -364,13 +364,17 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
                             "sa-desc-v1: executable compiled for D = %u, the %s device has D = %u", h.d,
                             context->transport->name, context->transport->d);
   }
-  // required unit features: DESC, NOTIFY, FPVE, CMDX, GEMV (CAPS bits 21..25)
-  uint32_t missing = h.caps & ~context->transport->caps & 0x03E00000u;
+  // required unit features: DESC, NOTIFY, FPVE, CMDX, GEMV (CAPS bits 21..25), GEMV with
+  // two rows of x per command (bit 28, docs/multirow_gemv_design.md §4.1: a one-row unit
+  // ignores the rows field and would compute row 0 only)
+  uint32_t missing = h.caps & ~context->transport->caps & 0x13E00000u;
   if (context->transport->caps && missing) {
     return iree_make_status(IREE_STATUS_INCOMPATIBLE,
                             "sa-desc-v1: executable needs CAPS %#x, the %s device lacks %#x (CAPS %#x)%s", h.caps,
                             context->transport->name, missing, context->transport->caps,
-                            (missing & (1u << 25)) ? ": compiled with --iree-sa-gemv-ports for an overlay without GEMV" : "");
+                            (missing & (1u << 25))   ? ": compiled with --iree-sa-gemv-ports for an overlay without GEMV"
+                            : (missing & (1u << 28)) ? ": GEMV commands of two rows for an overlay without GEMV_MR = 2"
+                                                     : "");
   }
   IREE_RETURN_IF_ERROR(
       sa_check_range(data, h.export_offset, (uint64_t)h.export_count * sizeof(sa_file_export_t), "export table"));

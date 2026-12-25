@@ -79,7 +79,7 @@ module tb_sa_dma;
     sa_ld #(.D(D), .NPORTS(NP), .DMA_W(DMA_W)) ld (
         .clk(clk), .resetn(resetn), .cmd_valid(ld_valid), .cmd_ready(ld_ready),
         .cmd_ddr(c_ddr), .cmd_mem(c_mem), .cmd_word(c_word), .cmd_rows(c_rows),
-        .cmd_row_bytes(c_rb), .cmd_pitch(c_pitch), .cmd_mode(c_mode),
+        .cmd_row_bytes(c_rb), .cmd_pitch(c_pitch), .cmd_mode(c_mode), .cmd_gxm1(1'b0),
         .done(ld_done), .err(ld_err), .busy(ld_busy),
         .lw_en(lw_en), .lw_mem(lw_mem), .lw_word(lw_word), .lw_lane(lw_lane), .lw_two(lw_two), .lw_data(lw_data),
         .g_xready(g_xready), .g_busy(g_busy), .g_valid(g_valid), .g_data(g_data), .g_s(g_s), .g_k(g_k),

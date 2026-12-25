@@ -32,7 +32,9 @@
 // with R2): each port's R input also shows its next beat (m_rvalid1 ...), and
 // in mode GEMV a port hands two beats of one burst in a cycle (g_two: the
 // beats of k and k + 1 of one strip, with k not the last byte of an x word,
-// k % 16 != 15) when both are there. QD bursts outstanding per port.
+// k % 16 != 15) when both are there. QD bursts outstanding per port. With two
+// rows of x (cmd_gxm1, MR = 2) an x word holds 8 k of each row
+// (docs/multirow_gemv_design.md §4.2): k % 8 != 7.
 `timescale 1ns / 1ps
 `include "sa_macros.vh"
 
@@ -55,6 +57,7 @@ module sa_ld #(
     input  wire [15:0]          cmd_row_bytes,
     input  wire [31:0]          cmd_pitch,
     input  wire [1:0]           cmd_mode,
+    input  wire                 cmd_gxm1,            // mode GEMV: two rows of x (MR = 2)
     output reg                  done,
     output reg                  err,
     output wire                 busy,
@@ -180,6 +183,7 @@ module sa_ld #(
     reg  [31:0] issued, completed;
     reg         rerr;
     reg         gmode;            // the command is a GEMV
+    reg         gm2;              // ... with two rows of x
     wire [NPORTS-1:0] g_take;     // GEMV: beats taken this cycle, by port
     wire [NPORTS-1:0] g_end;      // GEMV: ... the last of their burst among them
 
@@ -272,6 +276,7 @@ module sa_ld #(
                 issued    <= 0;
                 rerr      <= 0;
                 gmode     <= cmd_mode == MODE_GEMV;
+                gm2       <= cmd_gxm1;
             end else if (issue_ok) begin
                 m_arvalid[ar_rr]            <= 1;
                 m_araddr[32*ar_rr +: 32]    <= W2 ? {addr[31:4], 4'd0} : addr;
@@ -351,7 +356,8 @@ module sa_ld #(
             assign g_s[3*gp +: 3]    = q_s[gp][hp];
             assign g_k[12*gp +: 12]  = kh;
             // RB = 2: the burst's next beat too (same strip, k + 1 in the same x word)
-            assign g_two[gp]    = RB == 2 && g_take[gp] && m_rvalid1[gp] && !i_rlast[gp] && kh[3:0] != 4'hF;
+            assign g_two[gp]    = RB == 2 && g_take[gp] && m_rvalid1[gp] && !i_rlast[gp] &&
+                                  (gm2 ? kh[2:0] != 3'h7 : kh[3:0] != 4'hF);
             assign m_rtake2[gp] = g_two[gp];
             assign g_end[gp]    = g_two[gp] ? m_rlast1[gp] : i_rlast[gp];   // the burst's last beat taken
         end

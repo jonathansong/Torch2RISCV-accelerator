@@ -82,7 +82,7 @@ def field(x, lo, n):
 
 
 class Cmd:
-    __slots__ = ("op", "eng", "n", "fence_before", "mask", "r", "w", "kind", "groups", "bytes", "beats", "bursts",
+    __slots__ = ("op", "m", "eng", "n", "fence_before", "mask", "r", "w", "kind", "groups", "bytes", "beats", "bursts",
                  "steps", "wbytes", "gemv", "rng", "xw", "k")
 
 
@@ -152,19 +152,22 @@ def decode(arch, r):
     c.gemv = False
     c.rng = []                                         # (mem, first word, last word, write): H2's fine-grained check
     c.xw = c.k = 0
+    c.m = 1
     d = arch.d
     if c.op in (OP_LD, OP_ST):
         laddr = field(w[2], 0, 32)
         mem, word = (laddr >> 28) & 0xF, laddr & 0xFFFF
         rows, rb, pitch = field(w[2], 32, 16), field(w[2], 48, 16), field(w[3], 0, 32)
         mode = field(w[3], 32, 2) if c.op == OP_LD else 0
-        if mode == 2:                                  # GEMV: x in SPAD_A, one ACC word per strip
+        if mode == 2:                                  # GEMV: x in SPAD_A, one ACC word per strip and row of x
             c.gemv, c.xw, c.k = True, field(w[3], 34, 16), rb // d
+            c.m = field(w[3], 59, 2) + 1                   # rows of x (MR = 2: docs/multirow_gemv_design.md §4.1)
             cstep = field(w[3], 50, 8)
-            c.r = banks(arch, MEM_SPAD_A, c.xw, c.xw + c.k // d - 1)
-            c.w = banks(arch, MEM_ACC, word, word + (rows - 1) * cstep)
-            c.rng = [(MEM_SPAD_A, c.xw, c.xw + c.k // d - 1, False), (MEM_ACC, word, word + (rows - 1) * cstep, True)]
-            c.bytes, c.steps = rows * rb, rows
+            xl, cl = c.xw + c.m * c.k // d - 1, word + (c.m * rows - 1) * cstep
+            c.r = banks(arch, MEM_SPAD_A, c.xw, xl)
+            c.w = banks(arch, MEM_ACC, word, cl)
+            c.rng = [(MEM_SPAD_A, c.xw, xl, False), (MEM_ACC, word, cl, True)]
+            c.bytes, c.steps = rows * rb, c.m * rows
             c.beats, c.bursts = dma_shape(arch, ddr, 1, rows * rb, rows * rb, MEM_SPAD_B)
             return c
         wb = 4 * d if mem == MEM_ACC else d
@@ -251,12 +254,13 @@ def cost(arch, c, gemv=False):
 
 
 def xload(c, xtag, d):
-    """GEMV: x read from SPAD_A (K / D words) unless resident; any write to SPAD_A drops it"""
+    """GEMV: x read from SPAD_A (M x K / D words) unless resident (the tag: x word, K, M);
+    any write to SPAD_A drops it"""
     if c.op == OP_LD and c.gemv:
-        if xtag[0] == (c.xw, c.k):
+        if xtag[0] == (c.xw, c.k, c.m):
             return 0
-        xtag[0] = (c.xw, c.k)
-        return c.k // d
+        xtag[0] = (c.xw, c.k, c.m)
+        return c.m * c.k // d
     if c.w & 3:
         xtag[0] = None
     return 0

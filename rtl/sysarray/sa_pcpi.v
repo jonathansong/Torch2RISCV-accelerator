@@ -15,7 +15,8 @@
 //   funct7 = 2: vec_cfg (0), vec_run (1) -> command queue (M3 vector engine)
 //   funct7 = 3 (GEMV != 0 only): gemv_cfg (0), gemv_run (1) -> an LD in mode
 //              GEMV, the descriptor's command (pkt_ldg): rs1 = strip 0's DDR
-//              address, rs2 = {acc [28], strips - 1 [18:16], ACC word [15:0]},
+//              address, rs2 = {acc [28], rows of x - 1 [20:19], strips - 1
+//              [18:16], ACC word [15:0]},
 //              K bytes / pitch / x word / C step from gemv_cfg
 //              (docs/riscv_backend_design.md §4.1)
 // Load/store/exec capture the current configuration into the packet, so
@@ -170,7 +171,7 @@ module sa_pcpi #(
                         if (funct7 == 7'd3 && funct3 == 3'd1)  // gemv_run: strips at rs1, {acc, strips - 1, C}
                             q_pkt <= pkt_ldg(pcpi_rs1, {MEM_ACC, 12'd0, pcpi_rs2[15:0]},
                                              {13'd0, pcpi_rs2[18:16]} + 16'd1, g_kbytes, g_pitch, MODE_GEMV,
-                                             g_xword, g_cstep, pcpi_rs2[28]);
+                                             g_xword, g_cstep, pcpi_rs2[28], pcpi_rs2[20:19]);
                         if (funct7 == 7'd1 && funct3 == 3'd3)  // {acc, Kt, C} {B, A} + EX config
                             q_pkt <= pkt_ex(pcpi_rs1[15:0], pcpi_rs1[31:16], pcpi_rs2[15:0], pcpi_rs2[27:16],
                                             pcpi_rs2[28], ex_rep_m1, ex_bstep, ex_cstep, ex_crow);

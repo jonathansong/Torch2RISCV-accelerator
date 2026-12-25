@@ -21,7 +21,8 @@ module sa_sched #(
     parameter integer D          = 8,
     parameter integer SPAD_WORDS = 16384,
     parameter integer ACC_WORDS  = 8192,
-    parameter integer GEMV       = 0               // LD mode GEMV accepted (sa_gemv present)
+    parameter integer GEMV       = 0,              // LD mode GEMV accepted (sa_gemv present)
+    parameter integer GEMV_MR    = 1               // rows of x per GEMV command the unit takes (1 or 2)
 ) (
     input  wire               clk,
     input  wire               resetn,
@@ -107,7 +108,7 @@ module sa_sched #(
     reg [31:0]       d1_span;          // LD/ST words;  EX: Kt*D
     reg [31:0]       d1_bext;          // EX: (repeat-1) * B step
     reg [31:0]       d1_cext;          // EX: (repeat-1) * C step + (D-1) * C row stride
-    reg [11:0]       d1_gext;          // LD GEMV: (strips-1) * C step
+    reg [11:0]       d1_gext;          // LD GEMV: (rows of x * strips - 1) * C step
     wire [3:0]  f_mem = fh[65:62];
     wire [15:0] f_rows = fh[81:66];
     wire [15:0] f_rb   = fh[97:82];
@@ -116,7 +117,9 @@ module sa_sched #(
     wire [15:0] f_crow = fh[122:107] == 0 ? 16'd1 : fh[122:107];
     wire [31:0] f_bext = fh[74:63] * fh[90:75];
     wire [31:0] f_cext = fh[74:63] * fh[106:91] + (D - 1) * f_crow;
-    wire [11:0] f_gext = (fh[69:66] - 4'd1) * fh[156:149];   // strips <= 8 is checked in d2
+    // (strips <= 8 and rows of x <= 2 are checked in d2: (2 x 8 - 1) x 255 fits 12 bits)
+    wire [4:0]  f_gn   = {1'b0, fh[69:66]} << fh[158];
+    wire [11:0] f_gext = (f_gn - 5'd1) * fh[156:149];
     wire [31:0] f_span = fh[1:0] == CMD_EX ? fh[61:50] * D :
                          fh[130] ? (f_rb >> LOGD) * f_rows : f_wpr * f_rows;
 
@@ -138,6 +141,7 @@ module sa_sched #(
     wire [15:0] h_xword = d1[148:133];              // LD GEMV
     wire [7:0]  h_gcstep = d1[156:149];
     wire        h_gacc  = d1[157];
+    wire [1:0]  h_gxm1  = d1[159:158];              // LD GEMV: rows of x - 1
 
     wire        h_ilv     = h_mode[MODE_INTERLEAVE];
     wire [31:0] last_word = h_word + d1_span - 1;
@@ -152,14 +156,18 @@ module sa_sched #(
     wire [31:0] c_last    = h_c + d1_cext;
     wire        ex_range  = h_a + k_words <= SPAD_WORDS && b_last < SPAD_WORDS && c_last < ACC_WORDS;
 
-    // LD mode GEMV (K2b): x = SPAD_A [xword, xword + K/D), results = ACC words
-    // C + s * C step (s < strips <= 8); 16-byte aligned DDR, K a multiple of D
+    // LD mode GEMV (K2b): x = SPAD_A [xword, xword + M*K/D) (M rows of x, each K/D
+    // words), results = ACC words C + (m * strips + s) * C step (s < strips <= 8,
+    // m < M <= GEMV_MR, docs/multirow_gemv_design.md §4.1); 16-byte aligned DDR, K a
+    // multiple of D. M above what the unit takes: a shape error (not run as M = 1)
     wire        h_gemv    = h_type == CMD_LD && h_mode == MODE_GEMV;
-    wire [15:0] g_xlast   = h_xword + (h_rb >> (2 * LOGD)) - 1;
+    wire [15:0] g_xw      = (h_rb >> (2 * LOGD)) << h_gxm1[0];
+    wire [15:0] g_xlast   = h_xword + g_xw - 1;
     wire [31:0] g_clast   = h_word + d1_gext;
     wire        g_shape   = GEMV != 0 && h_ddr[3:0] == 0 && h_pitch[3:0] == 0 && h_rb != 0 &&
-                            h_rb[2*LOGD-1:0] == 0 && h_rows != 0 && h_rows <= 8 && h_gcstep != 0;
-    wire        g_range   = h_mem == MEM_ACC && {16'd0, h_xword} + (h_rb >> (2 * LOGD)) <= SPAD_WORDS &&
+                            h_rb[2*LOGD-1:0] == 0 && h_rows != 0 && h_rows <= 8 && h_gcstep != 0 &&
+                            h_gxm1 <= GEMV_MR - 1;
+    wire        g_range   = h_mem == MEM_ACC && {16'd0, h_xword} + g_xw <= SPAD_WORDS &&
                             g_clast < ACC_WORDS;
 
     // VE command (M3)

@@ -7,6 +7,7 @@
 #   make testhp               the DMA ports on their own clock (future_work.md §1.5 stage 3):
 #                             the async FIFOs and sa_axi_cdc alone, then the unit with HP_ASYNC = 1; GEMV = 2
 #                             (stage 4: two beats per port and cycle; FAST=1 prints its rate)
+#   make testmr               GEMV with two rows of x per command (GEMV_MR = 2, docs/multirow_gemv_design.md §4)
 #   make synth                out-of-context synth/place/route (CLOCK_NS, SYNTH_GEN)
 #   make clean
 
@@ -97,3 +98,11 @@ clean:
 	rm -rf build
 
 .PHONY: sim test test16 test128 testhp clean
+
+testmr:                   # MR = 2: two rows of x per GEMV command; MR = 1 refuses them
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=1 NP=4 MR=2"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=4 HPA=1 MR=2"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=4 HPA=1 HPNS=13.3 MR=2"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=4 HPA=1 HPNS=4.0 FAST=1 MR=2"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=2 HPA=1 HPNS=4.0 MR=2"
+	@$(MAKE) -s sim TB=tb_sa_unit GEN="D=16 DMA_W=128 GEMV=2 NP=4 HPA=1"

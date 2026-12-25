@@ -188,6 +188,47 @@ The plan's URAM options are not needed.
 - MR = 4 does not fit the LUT margin; W4A8 would reuse the same 256 multipliers
   (`future_work.md` §1.5), a choice to make before G2.
 
+### 4.4 Implementation (2026-12-26)
+
+RTL (`rtl/sysarray`), sa_unit parameter `GEMV_MR` (1 or 2, default 1):
+
+- `sa_gemv.v`: the x buffer at 512 words when MR = 2; the load alternates row 0
+  and row 1 words of SPAD_A into the halves of two buffer words (§4.2); a second
+  set of `sa_gemv_mul` per lane (row 1's x from the high half of the word, the
+  same weight bytes) and a second accumulator `am1` sharing the touched mask; the
+  writeback walks row 0's strips then row 1's. The residency tag holds the layout
+  (M) and, at M = 2, Q.
+- `sa_ld.v`: the two-beat pairing at `kh[2:0] != 7` for M = 2.
+- `sa_sched.v`: the result range `(M·S − 1)·cstep`, x range `M·Q`; M > MR is a
+  SHAPE error. `sa_cmdfetch.v`, `sa_pcpi.v`: M − 1 from w3[60:59] and rs2[20:19]
+  into the LD packet's [159:158]. `sa_legacy.v`: CAPS bit 28.
+- `boards/kv260/scripts/build_bitstream.sh -gemv_mr 2` (config suffix `_mr2`).
+
+Software: `llm/sa_funcsim.py` (the oracle: `rows`, `gemv_mr`), the loader's
+CAPS mask, the sim transport (MR = 2), `perf_model.py` (M in the GEMV command,
+x load M·Q, the tag with M).
+
+Verification:
+
+- `make testmr` (xsim, 6 configurations: GEMV 1 and 2, NP 2 and 4, HP_ASYNC at
+  three clock ratios, MR = 1 refusing M = 2): two rows × 3 and 8 strips, K = 64,
+  256 and 2,560, accumulate with x resident, one row after two (x reloaded),
+  through PCPI, the errors. `test`, `test16`, `test128`, `testhp` unchanged.
+  Two rows × 8 strips × K = 256 take 335 cycles against 298 for one row.
+- `llm/test_funcsim.py`: half of the random GEMV cases with two rows; errors for
+  three rows, two rows on an MR = 1 unit, row 1 past SPAD_A.
+- OOC (sa_unit alone, xck26, 100 MHz, GEMV = 2, NP = 4, HP_ASYNC): MR = 1 WNS
+  0.359 ns. Synthesized, MR = 2 adds 2.2k LUT, 148 RAM32M16 (1.2k LUTRAM) and
+  148 DSP multipliers (444 against 296). The OOC run leaves `DSP_COLS`, the
+  scratchpad depths at their defaults, so its totals are above the board's; at
+  MR = 2 it fails placement by 27 CLBs (9,335 of 9,308), MR = 1 just fits. The
+  board's stage 4 overlay uses 100.4k LUT (85.7 %), 98.7 % of the CLBs, 477 DSP.
+- Board overlay `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pcpi` (the
+  stage 4 parameters with `-gemv_mr 2`): routed, setup WNS 0.492 ns (stage 4:
+  0.474), hold WHS 0.011 ns; 105.0k LUT (89.7 %, +4.6k), 6.6k LUTRAM (+1.2k),
+  605 DSP (+128, as §4.3 estimated), 99.8 % of the CLBs. It fits, with little
+  room left for MR = 4 or other units on the same overlay. Board measurement: G4.
+
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
 ### 5.1 What exists

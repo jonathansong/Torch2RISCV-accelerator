@@ -88,6 +88,7 @@ localparam [3:0] XERR_BRESP = 4'd4;   // DMA write response SLVERR/DECERR
 //   [131:130] mode                  (LD)
 //   [132]     internal              (issued by the legacy sequencer; allows MEM_DESC)
 //   [148:133] x word  [156:149] C step  [157] accumulate   (LD mode GEMV, K2b)
+//   [159:158] rows of x - 1 (LD mode GEMV, MR = 2: docs/multirow_gemv_design.md §4.1)
 // VE (M3):
 //   [33:2] src1 LADDR  [65:34] src2 LADDR  [97:66] dst LADDR  [113:98] groups (of VL elements)
 //   [121:114] op byte  [127:122] types {out[3:2], in[1:0]}  [143:128] src2 period
@@ -121,11 +122,12 @@ function [PKT_W-1:0] pkt_ld(input [31:0] ddr, input [31:0] laddr, input [15:0] r
                             input [15:0] rb, input [31:0] pitch, input [1:0] mode);
     pkt_ld = {1'b0, mode, pitch, rb, rows, laddr, ddr, CMD_LD};
 endfunction
-// LD with the GEMV fields (descriptor w3[49:34] x word, [57:50] C step, [58] accumulate)
+// LD with the GEMV fields (descriptor w3[49:34] x word, [57:50] C step, [58] accumulate,
+// [60:59] rows of x - 1)
 function [PKT_W-1:0] pkt_ldg(input [31:0] ddr, input [31:0] laddr, input [15:0] rows,
                              input [15:0] rb, input [31:0] pitch, input [1:0] mode,
-                             input [15:0] xword, input [7:0] cstep, input acc);
-    pkt_ldg = pkt_ld(ddr, laddr, rows, rb, pitch, mode) | ({acc, cstep, xword} << 133);
+                             input [15:0] xword, input [7:0] cstep, input acc, input [1:0] xm1);
+    pkt_ldg = pkt_ld(ddr, laddr, rows, rb, pitch, mode) | ({xm1, acc, cstep, xword} << 133);
 endfunction
 function [PKT_W-1:0] pkt_st(input [31:0] ddr, input [31:0] laddr, input [15:0] rows,
                             input [15:0] rb, input [31:0] pitch);
