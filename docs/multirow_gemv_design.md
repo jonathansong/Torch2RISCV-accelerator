@@ -31,7 +31,7 @@ Order (changed from the plan: the software path before the RTL):
 | G1 | B = 2 on today's hardware: export, two KV slots, Engine API, small-M lowering by serial GEMV | logits of both sequences byte-equal with two single runs; ARM time split per step / per sequence measured |
 | G2 | MR = 2 RTL (§4), funcsim, ISA / CAPS / loader | unit and system tests; OOC timing |
 | G3 | the compiler emits `rows = 2`; kernel selection | golden corpus unchanged for M = 1; dispatch_check |
-| G4 | board: overlay, bwtest, the two-sequence models | bit-exact; measured against §3 |
+| G4 | board: overlay, bwtest, the two-sequence models | bit-exact; measured against §3 (§4.6: bit-exact, 1.26×) |
 | G5+ | paged KV, serving; long-context attention (§3.6) | separate designs |
 
 ## 2. Baseline facts checked in the code
@@ -258,8 +258,33 @@ Two-slot SmolLM2 (`build/hfgen/g3_mr2`, `--slots 2`, D = 16, 4 ports):
 (Per step from the sim's trace, through `perf_model.py`. The GEMV commands
 left at one row under MR = 2 include the attention's p · V.) Oracle: decode2's and the two-row prefill dispatches, 66,
 OK at t = 16, t = 32 dirty and pos 0; S1–S4 byte-equal on the sim. The 1.58×
-is in the range the plan expected (1.4–1.7×); the board measurement is G4 (the
-`_mr2` overlay of §4.4).
+is in the range the plan expected (1.4–1.7×); the board measurement is §4.6.
+
+### 4.6 G4: on the board (2026-12-26)
+
+The `_mr2` overlay of §4.4 (`picorv32.bit` md5 `08c8f6e1ec6808c1`) with the
+`SA_GEMV_MR=2` build (`build/deploy_g3_mr2`, `board_slots.sh 32`; log in its
+`results/`). S1–S4 are byte-equal with slot 0's single-sequence reference, as on
+the sim. S6, 32 steps each after prefills of 5 and 3 tokens:
+
+| | ms per step | ms per token | tokens/s vs one sequence | model (cycles) |
+|---|---:|---:|---:|---:|
+| `main` (slot 0 alone) | 26.98 | 26.98 | 1× | 2.94M |
+| `main_1` (slot 1 alone) | 26.95 | 26.95 | 1× | |
+| `decode2`, MR = 2 | 42.68 | 21.34 | 1.26× | 3.71M |
+| `decode2`, MR = 1, stage 4 overlay (§5.3) | 61.5 | 30.7 | 0.88× | 6.59M |
+
+The two-row unit takes decode2 from 61.5 to 42.68 ms per step: two tokens now
+cost 1.58 single steps. This is short of the model's 1.26 single steps
+(1.58× the tokens per second). Measured against the model at 100 MHz, `main`
+runs 8% under it (26.98 ms against 29.4 ms) and decode2 15% over it (42.68 ms
+against 37.1 ms), so about 8 ms of each decode2 step is not in the model. (The
+MR = 1 row is the earlier build, without the per-row attention and FFN fusion;
+the 5.80M build was not run on the board.) The next step is a per-dispatch
+profile of decode2 on the board, set against the trace, to find where those
+8 ms go: candidates are the commands of two rows (the accumulator write-back
+of 2·S strips, the x load of [2, K]), the per-row dispatches of attention and
+the epilogue, and host time per step.
 
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
