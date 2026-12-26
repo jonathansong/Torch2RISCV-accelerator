@@ -40,6 +40,8 @@ PCPI unchanged; ARM side (psBramController on port B, 0xA001_0000) unchanged.
 
   Firmware detects the router by reading the ID. On the AXI core the address is unmapped, and the read returns something else.
 
+  This describes the router's version 1, which is what the T0b overlay `..._pn` contains. Version 2 (ID `0x7C0B0002`) widens the counter window to 16 words and adds the local memory (`docs/local_memory_t1.md`).
+
 ## 2. Simulation
 
 The system testbench `firmware/sim/tb_system.v` takes `PICO_NATIVE` (in a firmware directory, run `make sim PICO_NATIVE=1`). The core is then `pico_native`, and the program BRAM sits on its port with one cycle of read latency. In this mode, any BRAM access that reaches the AXI model is an error.

@@ -22,7 +22,7 @@ RTL := $(ROOT)/rtl/picorv32/picorv32.v $(wildcard $(SA)/*.v)
 # PICO_NATIVE=1: the core on its native interface behind rtl/pico/pico_native.v (ITCM plan T0b)
 PICO_NATIVE ?= 0
 ifeq ($(PICO_NATIVE),1)
-RTL += $(ROOT)/rtl/pico/pico_native.v
+RTL += $(ROOT)/rtl/pico/pico_native.v $(ROOT)/rtl/pico/pico_lmem.v
 endif
 SIM := $(RVB)/sim_$(RVB_CODE)$(if $(filter 1,$(PICO_NATIVE)),_pn)
 DDR_BYTES = $(shell sed -n 's/#define RVB_DDR_BYTES //p' $(RVB)/rvb_args.h)
@@ -70,7 +70,7 @@ endif
 	cd $(SIM) && bash -c 'source $(VIVADO_SETTINGS) >/dev/null && \
 	  xvlog -i . -i $(SA) -d RVB_TEST $(if $(filter ddr,$(RVB_CODE)),-d RVB_DDR_CODE) $(if $(filter 1,$(PICO_NATIVE)),-d PICO_NATIVE) -d SIM_D=$(SIM_D) -d SIM_DMA_W=$(SIM_DMA_W) -d SIM_GEMV=$(SIM_GEMV) \
 	    -d SIM_DDR_BYTES=$$(( $(DDR_BYTES) + 65536 )) -d SIM_CPU_DDR_LAT=$(SIM_CPU_DDR_LAT) -d SIM_RVB_CODE=$$(( $(CODE_ADDR) )) $(RTL) $(FW_ROOT)/sim/tb_system.v >xvlog.out 2>&1 || { grep ERROR xvlog.out; exit 1; }; \
-	  xelab -debug off tb_system -s tb >xelab.out 2>&1 || { cat xelab.out; exit 1; }; \
+	  xelab -debug off -L xpm tb_system -s tb >xelab.out 2>&1 || { cat xelab.out; exit 1; }; \
 	  xsim tb -R' | grep -E "^(TB|ERROR|FATAL)"
 
 # the board's images (board_rvb.py): fw_bram.bin (rvb_gen in the BRAM image), fw_ddr.bin +

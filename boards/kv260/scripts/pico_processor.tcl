@@ -26,6 +26,11 @@
 # on its native interface, the program BRAM's port A on the router directly
 # (no riscvBramController), DDR and the CSRs through picorv32_axi_adapter and
 # the interconnect (two master ports). The ARM side is unchanged.
+#
+# ::pico_lmem <KiB> (with ::pico_native; the ITCM plan's T1, docs/local_memory_t1.md):
+# the router's local memory, UltraRAM in pico_lmem (LMEM_BYTES, at 0xC002_0000
+# for the core), and a pin S_AXI_LMEM for the ARM: lmemController, an
+# axi_bram_ctrl on its port B (same clock: s_axi_aclk is riscv_clk's pl_clk0).
 ################################################################
 
 set pico_processor_ips {
@@ -72,6 +77,8 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
   create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 M_AXI_DDR
   create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 M_AXI_PERIPH
   create_bd_intf_pin -mode Master -vlnv cliffordwolf:ip:pcpi_rtl:1.0 PCPI
+  set lmem_kb [expr {[info exists ::pico_lmem] ? $::pico_lmem : 0}]
+  if {$lmem_kb} { create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 S_AXI_LMEM }
 
   # Create pins
   create_bd_pin -dir O irq
@@ -91,11 +98,21 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
       add_files -norecurse [list [file join $repo pico pico_native.v] [file join $repo picorv32 picorv32.v]]
       update_compile_order -fileset sources_1
     }
+    if {$lmem_kb && [get_files -quiet pico_lmem.v] eq ""} {
+      add_files -norecurse [file join $repo pico pico_lmem.v]
+      update_compile_order -fileset sources_1
+    }
     set picorv32 [ create_bd_cell -type module -reference pico_native picorv32 ]
     set_property -dict [ list \
      CONFIG.PROGADDR_RESET {0xC0000000} \
      CONFIG.STACKADDR {0xC0002000} \
+     CONFIG.LMEM_BYTES [expr {$lmem_kb * 1024}] \
+     CONFIG.LMEM_LAT {1} \
    ] $picorv32
+    if {$lmem_kb} {
+      set lmemController [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl:4.1 lmemController ]
+      set_property -dict [ list CONFIG.ECC_TYPE {0} CONFIG.SINGLE_PORT_BRAM {1} CONFIG.DATA_WIDTH {32} ] $lmemController
+    }
   } else {
   set picorv32 [ create_bd_cell -type ip -vlnv cliffordwolf:ip:picorv32_axi:1.0 picorv32 ]
   set_property -dict [ list \
@@ -161,6 +178,10 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
   connect_bd_intf_net -intf_net riscvAxiInterconnect_M01_AXI [get_bd_intf_pins riscvAxiInterconnect/M01_AXI] [get_bd_intf_pins M_AXI_PERIPH]
   connect_bd_intf_net -intf_net picorv32_pcpi [get_bd_intf_pins picorv32/pcpi] [get_bd_intf_pins PCPI]
   connect_bd_intf_net -intf_net picorv32_bram [get_bd_intf_pins picorv32/bram] [get_bd_intf_pins riscvBram/BRAM_PORTA]
+  if {$lmem_kb} {
+  connect_bd_intf_net -intf_net Conn_lmem [get_bd_intf_pins S_AXI_LMEM] [get_bd_intf_pins lmemController/S_AXI]
+  connect_bd_intf_net -intf_net lmemController_BRAM_PORTA [get_bd_intf_pins lmemController/BRAM_PORTA] [get_bd_intf_pins picorv32/lmem]
+  }
   } else {
   connect_bd_intf_net -intf_net riscvAxiInterconnect_M00_AXI [get_bd_intf_pins riscvAxiInterconnect/M00_AXI] [get_bd_intf_pins riscvBramController/S_AXI]
   connect_bd_intf_net -intf_net riscvAxiInterconnect_M01_AXI [get_bd_intf_pins riscvAxiInterconnect/M01_AXI] [get_bd_intf_pins M_AXI_DDR]
@@ -183,6 +204,11 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
   }
   connect_bd_net -net riscvReset_interconnect_aresetn [get_bd_pins riscvReset/interconnect_aresetn] [get_bd_pins riscvAxiInterconnect/ARESETN]
   connect_bd_net -net s_axi_aresetn_1 [get_bd_pins s_axi_aresetn] [get_bd_pins psBramController/s_axi_aresetn]
+
+  if {$lmem_kb} {
+  connect_bd_net -net clk_in1_1 [get_bd_pins lmemController/s_axi_aclk]
+  connect_bd_net -net s_axi_aresetn_1 [get_bd_pins lmemController/s_axi_aresetn]
+  }
 
   # Restore current instance
   current_bd_instance $oldCurInst

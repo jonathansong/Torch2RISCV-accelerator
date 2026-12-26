@@ -32,6 +32,12 @@
 `ifndef SIM_DDR_BYTES
 `define SIM_DDR_BYTES 327680   // DDR model size (RVB_TEST: the dispatch's window + its code)
 `endif
+`ifndef SIM_LMEM
+`define SIM_LMEM 0             // PICO_NATIVE: the local memory's bytes (T1; 0: none)
+`endif
+`ifndef SIM_LMEM_LAT
+`define SIM_LMEM_LAT 1         // its read latency on the core's side
+`endif
 `ifndef SIM_CPU_DDR_LAT
 `define SIM_CPU_DDR_LAT 0      // extra cycles of a PicoRV32 read from DDR (HP0; RVB_TEST code in DDR)
 `endif
@@ -77,7 +83,12 @@ module tb_system;
     wire [3:0]  nb_we;
     wire [31:0] nb_addr, nb_din;
     reg  [31:0] nb_dout;
-    pico_native #(.PROGADDR_RESET (32'hC000_0000), .STACKADDR (32'hC000_2000)) cpu (
+    reg         lb_en = 0;                                   // the local memory's port B (the "ARM")
+    reg  [3:0]  lb_we = 0;
+    reg  [31:0] lb_addr = 0, lb_din = 0;
+    wire [31:0] lb_dout;
+    pico_native #(.PROGADDR_RESET (32'hC000_0000), .STACKADDR (32'hC000_2000),
+                  .LMEM_BYTES (`SIM_LMEM), .LMEM_LAT (`SIM_LMEM_LAT)) cpu (
         .clk(clk), .resetn(resetn), .trap(trap),
         .mem_axi_awvalid(c_awvalid), .mem_axi_awready(c_awready),
         .mem_axi_awaddr(c_awaddr),   .mem_axi_awprot(c_awprot),
@@ -90,6 +101,8 @@ module tb_system;
         .mem_axi_rdata(c_rdata),     .mem_axi_rresp(2'b00),
         .bram_clk(), .bram_rst(), .bram_en(nb_en), .bram_we(nb_we), .bram_addr(nb_addr),
         .bram_din(nb_din), .bram_dout(nb_dout),
+        .lmem_clk(clk), .lmem_rst(1'b0), .lmem_en(lb_en), .lmem_we(lb_we), .lmem_addr(lb_addr),
+        .lmem_din(lb_din), .lmem_dout(lb_dout),
         .pcpi_valid(pcpi_valid), .pcpi_insn(pcpi_insn), .pcpi_rs1(pcpi_rs1), .pcpi_rs2(pcpi_rs2),
         .pcpi_wr(pcpi_wr), .pcpi_rd(pcpi_rd), .pcpi_wait(pcpi_wait), .pcpi_ready(pcpi_ready)
     );
@@ -203,7 +216,7 @@ module tb_system;
                     rd_pending <= 1;
                     rd_wait <= `SIM_CPU_DDR_LAT;
                 end
-            end else if (c_araddr[31:5] == 27'h600_0400) begin   // 0xC0008000: the router's counters
+            end else if (c_araddr[31:6] == 26'h300_0200) begin   // 0xC0008000: the router's counters
                 br_rdata <= 0;                                    // (no router: DECERR on the board)
                 br_rvalid <= 1;
             end else if (!in_bram(c_araddr)) begin
@@ -480,9 +493,24 @@ module tb_system;
     // firmware/membench: kernels of 10 instructions per iteration from the BRAM and DDR
     // (SIM_CPU_DDR_LAT: the CPU's DDR read latency); cycles per instruction per test.
     localparam integer MB_N = 64;
-    integer t, mb_c, mb_i;
-    reg [8*24-1:0] mb_name [0:10];
+    localparam integer MB_RES_W = 32'h1000 / 4;          // membench_fw.c MB_RES: BRAM offset 0x1000
+    integer t, mb_c, mb_i, mb_n, lw;
+    reg [31:0] lsum, lrd;
+    reg [8*24-1:0] mb_name [0:15];
+`ifdef PICO_NATIVE
+    task lm_write(input [31:0] a, input [31:0] d);       // one port B write (axi_bram_ctrl-like)
+        begin @(posedge clk); lb_en <= 1; lb_we <= 4'hF; lb_addr <= a; lb_din <= d;
+              @(posedge clk); lb_en <= 0; lb_we <= 0; end
+    endtask
+    task lm_read(input [31:0] a, output [31:0] d);       // read latency 1
+        begin @(posedge clk); lb_en <= 1; lb_we <= 0; lb_addr <= a;
+              @(posedge clk); lb_en <= 0; @(posedge clk); #1 d = lb_dout; end
+    endtask
+`endif
     initial begin
+        mb_name[11] = "ALU 32-bit, code LMEM"; mb_name[12] = "ALU 16-bit, code LMEM";
+        mb_name[13] = "PCPI, code LMEM";       mb_name[14] = "load LMEM";
+        mb_name[15] = "store LMEM";
         mb_name[0] = "ALU 32-bit, code BRAM"; mb_name[1] = "ALU 32-bit, code DDR";
         mb_name[2] = "ALU 16-bit, code BRAM"; mb_name[3] = "ALU 16-bit, code DDR";
         mb_name[4] = "load BRAM";             mb_name[5] = "load DDR";
@@ -494,20 +522,43 @@ module tb_system;
         $readmemh("fw.hex", bram);
         bram[MBOX + 1] = DDR_BASE;                       // MB_DDR
         bram[MBOX + 2] = MB_N;                           // MB_ITERS
+        lsum = 0;
+`ifdef PICO_NATIVE
+        if (`SIM_LMEM != 0)                              // the ARM's pattern at LMEM + 0x10000 (64 words)
+            for (lw = 0; lw < 64; lw = lw + 1) begin
+                lm_write(32'h10000 + 4 * lw, 32'h1234_0000 + lw * 32'h0101_0101);
+                lsum = lsum + 32'h1234_0000 + lw * 32'h0101_0101;
+            end
+`endif
         repeat (20) @(posedge clk);
         resetn <= 1;
         cycles = 0;
         while (!trap && cycles < 4000000) begin @(posedge clk); cycles = cycles + 1; end
         repeat (5) @(posedge clk);
         if (bram[MBOX] !== 32'h600D600D) begin $display("TB ERROR: mailbox status %08x", bram[MBOX]); errors = errors + 1; end
-        if (bram[MBOX + 4] !== 11) begin $display("TB ERROR: %0d tests ran", bram[MBOX + 4]); errors = errors + 1; end
-        $display("TB membench: router ID %08x, %0d iterations, CPU DDR read latency %0d", bram[MBOX + 3], MB_N,
-                 `SIM_CPU_DDR_LAT);
-        for (t = 0; t < 11; t = t + 1) begin
-            mb_c = bram[MBOX + 8 + 5 * t]; mb_i = bram[MBOX + 9 + 5 * t];
+        mb_n = bram[MBOX + 4];
+        if (mb_n !== (`SIM_LMEM != 0 ? 16 : 11)) begin $display("TB ERROR: %0d tests ran", mb_n); errors = errors + 1; end
+        $display("TB membench: router ID %08x, %0d iterations, CPU DDR read latency %0d, local memory %0d bytes (latency %0d)",
+                 bram[MBOX + 3], MB_N, `SIM_CPU_DDR_LAT, `SIM_LMEM, `SIM_LMEM_LAT);
+`ifdef PICO_NATIVE
+        if (`SIM_LMEM != 0) begin                        // the core's sum of the ARM's words; the core's words read back
+            if (bram[MBOX + 5] !== lsum) begin
+                $display("TB ERROR: core's sum of the ARM's words %08x, expected %08x", bram[MBOX + 5], lsum); errors = errors + 1;
+            end
+            for (lw = 0; lw < 64; lw = lw + 1) begin
+                lm_read(32'h10100 + 4 * lw, lrd);
+                if (lrd !== ~(32'h1234_0000 + lw * 32'h0101_0101)) begin
+                    errors = errors + 1;
+                    if (errors <= 5) $display("TB ERROR: port B read %0d: %08x", lw, lrd);
+                end
+            end
+        end
+`endif
+        for (t = 0; t < mb_n; t = t + 1) begin
+            mb_c = bram[MB_RES_W + 5 * t]; mb_i = bram[MB_RES_W + 1 + 5 * t];
             $display("TB   %0s: %0d cycles, %0d instructions, %0d.%02d cycles/instruction; local %0d, AXI %0d, AXI wait %0d",
                      mb_name[t], mb_c, mb_i, mb_c / (mb_i ? mb_i : 1), (100 * mb_c / (mb_i ? mb_i : 1)) % 100,
-                     bram[MBOX + 10 + 5 * t], bram[MBOX + 11 + 5 * t], bram[MBOX + 12 + 5 * t]);
+                     bram[MB_RES_W + 2 + 5 * t], bram[MB_RES_W + 3 + 5 * t], bram[MB_RES_W + 4 + 5 * t]);
         end
         $display("TB %s: membench, %0d errors (simulated memories, not board numbers)", errors ? "FAIL" : "PASS", errors);
         $finish;

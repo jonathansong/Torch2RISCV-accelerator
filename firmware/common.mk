@@ -30,11 +30,14 @@ SIM_DMA_W   ?= 64
 SIM_GEMV    ?= 0
 # PICO_NATIVE=1: the core on its native interface behind rtl/pico/pico_native.v (ITCM plan T0b)
 PICO_NATIVE ?= 0
+# SIM_LMEM=<bytes>: with PICO_NATIVE, the local memory (UltraRAM, XPM; ITCM plan T1), SIM_LMEM_LAT its read latency
+SIM_LMEM ?= 0
+SIM_LMEM_LAT ?= 1
 ifeq ($(PICO_NATIVE),1)
-RTL += $(ROOT)/rtl/pico/pico_native.v
-override SIM_DEFINES += PICO_NATIVE
+RTL += $(ROOT)/rtl/pico/pico_native.v $(ROOT)/rtl/pico/pico_lmem.v
+override SIM_DEFINES += PICO_NATIVE SIM_LMEM=$(SIM_LMEM) SIM_LMEM_LAT=$(SIM_LMEM_LAT)
 endif
-SIM := build/sim$(SIM_D)$(if $(filter 128,$(SIM_DMA_W)),_w128)$(if $(filter 1,$(SIM_GEMV)),_gemv)$(if $(filter 1,$(PICO_NATIVE)),_pn)
+SIM := build/sim$(SIM_D)$(if $(filter 128,$(SIM_DMA_W)),_w128)$(if $(filter 1,$(SIM_GEMV)),_gemv)$(if $(filter 1,$(PICO_NATIVE)),_pn$(if $(filter-out 0,$(SIM_LMEM)),_lm$(SIM_LMEM)_$(SIM_LMEM_LAT)))
 
 all: $(FW).bin
 
@@ -58,7 +61,7 @@ sim: $(SIM)/fw.hex $(SIM)/n_cases.vh
 	$(SIM_PREP)
 	cd $(SIM) && bash -c 'source $(VIVADO_SETTINGS) >/dev/null && \
 	  xvlog -i . -i $(SA) $(addprefix -d ,$(SIM_DEFINES)) -d SIM_D=$(strip $(SIM_D)) -d SIM_DMA_W=$(strip $(SIM_DMA_W)) -d SIM_GEMV=$(strip $(SIM_GEMV)) $(RTL) $(FW_ROOT)/sim/tb_system.v >xvlog.out 2>&1 || { grep ERROR xvlog.out; exit 1; }; \
-	  xelab -debug off tb_system -s tb >xelab.out 2>&1 || { cat xelab.out; exit 1; }; \
+	  xelab -debug off -L xpm tb_system -s tb >xelab.out 2>&1 || { cat xelab.out; exit 1; }; \
 	  xsim tb -R' | grep -E "^(TB|ERROR|FATAL)"
 
 clean:

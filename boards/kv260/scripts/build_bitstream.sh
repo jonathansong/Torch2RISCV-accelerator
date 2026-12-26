@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-click KV260 bitstream build (docs/kv260_upgrade_plan.md K1a / K1b / K1c / K2a). Options are
-# passed to build_bitstream.tcl: [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1|2] [-gemv_mr 1|2] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-hp_mhz MHZ] [-pico_native 0|1] [-tag NAME] [-proj_dir DIR] [-bd_only]
+# passed to build_bitstream.tcl: [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1|2] [-gemv_mr 1|2] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-hp_mhz MHZ] [-pico_native 0|1] [-pico_lmem KIB] [-tag NAME] [-proj_dir DIR] [-bd_only]
 set -euo pipefail
 
 kv_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +19,7 @@ fi
 mkdir -p "$kv_root/build"
 cd "$kv_root/build"
 # the configuration's name for the log (build_bitstream.tcl names its outputs the same way)
-sa_d=8; sa_mhz=50; dma_w=64; vefp_nb=8; gemv=0; gemv_mr=1; nports=1; m1_hp=3; m3_port=hpc0; pico_port=; hp_mhz=0; pico_native=0; tag=
+sa_d=8; sa_mhz=50; dma_w=64; vefp_nb=8; gemv=0; gemv_mr=1; nports=1; m1_hp=3; m3_port=hpc0; pico_port=; hp_mhz=0; pico_native=0; pico_lmem=0; tag=
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
     case ${args[i]} in
@@ -35,10 +35,11 @@ for ((i = 0; i < ${#args[@]}; i++)); do
         -pico_port) pico_port=${args[i+1]:-} ;;
         -hp_mhz) hp_mhz=${args[i+1]:-0} ;;
         -pico_native) pico_native=${args[i+1]:-0} ;;
+        -pico_lmem) pico_lmem=${args[i+1]:-0} ;;
         -tag)    tag=${args[i+1]:-} ;;
     esac
 done
-cfg=d${sa_d}_${sa_mhz}mhz$([ "$dma_w" = 128 ] && echo _w128 || true)$([ "$vefp_nb" != 0 ] && echo _p6 || true)$([ "$gemv" = 1 ] && echo _gemv || true)$([ "$gemv" = 2 ] && echo _gemv2 || true)$([ "$gemv_mr" = 2 ] && echo _mr2 || true)$([ "$nports" != 1 ] && echo _np$nports || true)$([ "$nports" != 1 ] && [ "$m1_hp" = 2 ] && echo _hp2 || true)$([ "$nports" = 4 ] && [ "$m3_port" = hp0 ] && echo _m3hp0 || true)$([ "$pico_port" = hpc1 ] && echo _rvhpc1 || true)$([ "$hp_mhz" != 0 ] && echo _hp$hp_mhz || true)$([ "$pico_native" = 1 ] && echo _pn || true)${tag:+_$tag}
+cfg=d${sa_d}_${sa_mhz}mhz$([ "$dma_w" = 128 ] && echo _w128 || true)$([ "$vefp_nb" != 0 ] && echo _p6 || true)$([ "$gemv" = 1 ] && echo _gemv || true)$([ "$gemv" = 2 ] && echo _gemv2 || true)$([ "$gemv_mr" = 2 ] && echo _mr2 || true)$([ "$nports" != 1 ] && echo _np$nports || true)$([ "$nports" != 1 ] && [ "$m1_hp" = 2 ] && echo _hp2 || true)$([ "$nports" = 4 ] && [ "$m3_port" = hp0 ] && echo _m3hp0 || true)$([ "$pico_port" = hpc1 ] && echo _rvhpc1 || true)$([ "$hp_mhz" != 0 ] && echo _hp$hp_mhz || true)$([ "$pico_native" = 1 ] && echo _pn || true)$([ "$pico_lmem" != 0 ] && echo _lm$pico_lmem || true)${tag:+_$tag}
 cmd=(vivado -mode batch -notrace -log "vivado_$cfg.log" -journal "vivado_$cfg.jou"
      -source "$kv_root/scripts/build_bitstream.tcl" -tclargs "$@")
 

@@ -30,6 +30,9 @@
 #   -pico_native 1: PicoRV32 on its native interface with the router rtl/pico/pico_native.v,
 #            the program BRAM on the router's port (the ITCM plan's T0b,
 #            docs/local_memory_t0b.md; config suffix _pn); default 0: the picorv32_axi IP
+#   -pico_lmem KiB: with -pico_native 1, the router's local memory: KiB of UltraRAM at
+#            0xC002_0000 for the core, 0xA004_0000 for the ARM (the ITCM plan's T1,
+#            docs/local_memory_t1.md; 64 or 128; config suffix _lm<KiB>); default 0
 #   -tag     appended to the configuration's name (_NAME): a new build of the same
 #            parameters next to an accepted one
 #   -bd_only build and validate the block design and write the address map,
@@ -78,6 +81,7 @@ set m3_port  hpc0
 set pico_arg ""
 set hp_mhz   0
 set pico_native 0
+set pico_lmem 0
 set tag      ""
 set bd_only  0
 set synth_only 0
@@ -102,11 +106,12 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -pico_port { set pico_arg [lindex $argv [incr i]] }
         -hp_mhz   { set hp_mhz [lindex $argv [incr i]] }
         -pico_native { set pico_native [lindex $argv [incr i]] }
+        -pico_lmem { set pico_lmem [lindex $argv [incr i]] }
         -tag      { set tag [lindex $argv [incr i]] }
         -proj_dir { set proj_dir [file normalize [lindex $argv [incr i]]] }
         -bd_only  { set bd_only 1 }
         -synth_only { set synth_only 1 }
-        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1|2, -gemv_mr 1|2, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -hp_mhz MHZ, -pico_native 0|1, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
+        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1|2, -gemv_mr 1|2, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -hp_mhz MHZ, -pico_native 0|1, -pico_lmem KIB, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
     }
 }
 if {![string is integer -strict $jobs] || $jobs < 1} { die "-jobs expects a positive integer, got '$jobs'" }
@@ -116,6 +121,8 @@ if {$vefp_nb != 0 && ($vefp_nb < 6 || $vefp_nb > 16)} { die "-vefp_nb expects 0 
 if {$gemv ni {0 1 2}} { die "-gemv expects 0, 1 or 2, got '$gemv'" }
 if {$gemv && ($sa_d != 16 || $dma_w != 128)} { die "-gemv 1 needs -sa_d 16 -dma_w 128" }
 if {$pico_native ni {0 1}} { die "-pico_native expects 0 or 1, got '$pico_native'" }
+if {$pico_lmem ni {0 64 128}} { die "-pico_lmem expects 0, 64 or 128 (KiB), got '$pico_lmem'" }
+if {$pico_lmem && !$pico_native} { die "-pico_lmem needs -pico_native 1" }
 if {$gemv_mr ni {1 2}} { die "-gemv_mr expects 1 or 2, got '$gemv_mr'" }
 if {$gemv_mr == 2 && !$gemv} { die "-gemv_mr 2 needs -gemv 1 or 2" }
 if {$nports != 1 && $nports != 2 && $nports != 4} { die "-nports expects 1, 2 or 4, got '$nports'" }
@@ -145,7 +152,7 @@ if {[string first $vivado_ver [version -short]] == -1} {
 }
 info_msg "KV260: D = $sa_d, pl_clk0 = $sa_mhz MHz, DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv (MR $gemv_mr), NPORTS $nports ($port_desc)"
 
-set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv == 2 ? "_gemv2" : $gemv ? "_gemv" : ""}][expr {$gemv_mr == 2 ? "_mr2" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$hp_mhz ? "_hp$hp_mhz" : ""}][expr {$pico_native ? "_pn" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
+set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv == 2 ? "_gemv2" : $gemv ? "_gemv" : ""}][expr {$gemv_mr == 2 ? "_mr2" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$hp_mhz ? "_hp$hp_mhz" : ""}][expr {$pico_native ? "_pn" : ""}][expr {$pico_lmem ? "_lm$pico_lmem" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
 set out_dir [file join $kv_root build output $cfg]
 if {$proj_dir eq ""} { set proj_dir [file join $kv_root build ${proj_name}_$cfg] }
 info_msg "configuration $cfg -> $out_dir"

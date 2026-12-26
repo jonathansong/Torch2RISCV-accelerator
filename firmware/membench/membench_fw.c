@@ -9,11 +9,19 @@
  * physical address in MB_DDR and the iterations in MB_ITERS, then releases
  * the core. The kernels (bench.S) are copied to MB_DDR + 0; DDR data is at
  * MB_DDR + 32 KB. Each test runs one kernel for MB_ITERS iterations (10
- * instructions each) and writes 5 words at MB_RES + 20 * test: cycles,
- * instructions retired, and the router's local accesses, AXI accesses and
- * cycles waiting on AXI over the run (0 without the router).
- * MB_ROUTER: the router's ID (0x7C0B0001) or what the AXI core reads there.
- * MB_STATUS = 0x600D600D at the end.
+ * instructions each) and writes 5 words at MB_RES + 20 * test (program BRAM
+ * offset 0x1000): cycles, instructions retired, and the router's local
+ * accesses, AXI accesses and cycles waiting on AXI over the run (0 without
+ * the router). MB_ROUTER: the router's ID (0x7C0B000v) or what the AXI core
+ * reads there.
+ *
+ * With a local memory (the router's version 2 and LMEM_BYTES != 0; ITCM plan
+ * T1, docs/local_memory_t1.md) five more tests run the kernels from it
+ * (copied to LMEM + 0) and load / store its data (LMEM + 32 KB). Before the
+ * run the ARM wrote 64 words at LMEM + 64 KB through its port: their sum goes
+ * to MB_LM_SUM; the core writes the complement of each to LMEM + 64 KB +
+ * 256, for the ARM to read back. MB_LMEM: the memory's base, MB_LMEM_BYTES
+ * its size. MB_STATUS = 0x600D600D at the end.
  */
 #include <stdint.h>
 
@@ -23,10 +31,13 @@
 #define MB_ITERS      0x08
 #define MB_ROUTER     0x0C
 #define MB_NTESTS     0x10
-#define MB_RES        0x20   /* 5 words per test, up to 11 tests (0x20..0xFB) */
+#define MB_LM_SUM     0x14
+#define MB_LMEM       0x18
+#define MB_LMEM_BYTES 0x1C
+#define MB_RES        0xC0001000u   /* 5 words per test, up to 16 tests */
 
 #define RT(i)         (*(volatile uint32_t *)(0xC0008000u + 4u * (i)))
-#define ROUTER_ID     0x7C0B0001u
+#define ROUTER_ID     0x7C0B0000u   /* | version */
 
 typedef void (*kernel_t)(uint32_t n, volatile uint32_t *p);
 extern char bench_start[], bench_end[];
@@ -51,7 +62,7 @@ static void run(kernel_t k, volatile uint32_t *p, uint32_t n)
     uint32_t c0 = rdcycle(), i0 = rdinstret();
     k(n, p);
     uint32_t c1 = rdcycle(), i1 = rdinstret();
-    volatile uint32_t *o = &MB(MB_RES + 20u * ntests);
+    volatile uint32_t *o = (volatile uint32_t *)(MB_RES + 20u * ntests);
     o[0] = c1 - c0;
     o[1] = i1 - i0;
     o[2] = has_router ? RT(0) - r0 : 0;
@@ -65,7 +76,10 @@ int main(void)
     uint32_t ddr = MB(MB_DDR), n = MB(MB_ITERS);
     uint32_t id = RT(7);
     MB(MB_ROUTER) = id;
-    has_router = id == ROUTER_ID;
+    has_router = (id & 0xFFFFFFF0u) == ROUTER_ID;
+    uint32_t lmem = has_router && (id & 15u) >= 2u ? RT(8) : 0, lbytes = lmem ? RT(9) : 0;
+    MB(MB_LMEM) = lmem;
+    MB(MB_LMEM_BYTES) = lbytes;
     ntests = 0;
 
     /* the kernels' copy in DDR (position independent; the core has no cache) */
@@ -74,6 +88,7 @@ int main(void)
     const uint32_t *src = (const uint32_t *)bench_start;
     for (uint32_t i = 0; i < size / 4u; i++) dst[i] = src[i];
 #define IN_DDR(f) ((kernel_t)(ddr + (uint32_t)((char *)(f) - bench_start)))
+#define IN_LMEM(f) ((kernel_t)(lmem + (uint32_t)((char *)(f) - bench_start)))
     volatile uint32_t *ddr_data = (volatile uint32_t *)(ddr + 32768u);
 
     run(k_alu32, 0, n);                     /* 0  ALU, 32-bit, code in BRAM  */
@@ -87,6 +102,20 @@ int main(void)
     run(k_pcpi, 0, n);                      /* 8  PCPI, code in BRAM         */
     run(IN_DDR(k_pcpi), 0, n);              /* 9  PCPI, code in DDR          */
     run(IN_DDR(k_load), ddr_data, n);       /* 10 loads from DDR, code in DDR */
+    if (lbytes >= 0x10200u) {
+        volatile uint32_t *ld = (volatile uint32_t *)lmem;
+        for (uint32_t i = 0; i < size / 4u; i++) ld[i] = src[i];
+        volatile uint32_t *lm_data = (volatile uint32_t *)(lmem + 32768u);
+        run(IN_LMEM(k_alu32), 0, n);        /* 11 ALU, 32-bit, code in LMEM  */
+        run(IN_LMEM(k_alu16), 0, n);        /* 12 ALU, 16-bit, code in LMEM  */
+        run(IN_LMEM(k_pcpi), 0, n);         /* 13 PCPI, code in LMEM         */
+        run(k_load, lm_data, n);            /* 14 loads from LMEM            */
+        run(k_store, lm_data, n);           /* 15 stores to LMEM             */
+        volatile uint32_t *arm = (volatile uint32_t *)(lmem + 0x10000u);
+        uint32_t sum = 0;
+        for (uint32_t i = 0; i < 64u; i++) { sum += arm[i]; arm[64u + i] = ~arm[i]; }
+        MB(MB_LM_SUM) = sum;
+    }
     MB(MB_NTESTS) = ntests;
     MB(MB_STATUS) = 0x600D600Du;
     return 0;

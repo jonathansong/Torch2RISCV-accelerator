@@ -88,7 +88,8 @@ if {$::hp_mhz} {
 
 # ---------------------------------------------------------------- PL cells
 set psAxiInterconnect [create_bd_cell -type ip -vlnv [ipdef axi_interconnect] psAxiInterconnect]
-set_property CONFIG.NUM_MI {2} $psAxiInterconnect
+set lmem_on [expr {[info exists ::pico_lmem] && $::pico_lmem}]
+set_property CONFIG.NUM_MI [expr {$lmem_on ? 3 : 2}] $psAxiInterconnect
 
 set psInterruptController [create_bd_cell -type ip -vlnv [ipdef axi_intc] psInterruptController]
 
@@ -131,6 +132,10 @@ set_property -dict [list CONFIG.D $::sa_d \
 connect_bd_intf_net [get_bd_intf_pins $ps/M_AXI_HPM0_FPD] [get_bd_intf_pins psAxiInterconnect/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins psAxiInterconnect/M00_AXI] [get_bd_intf_pins psInterruptController/s_axi]
 connect_bd_intf_net [get_bd_intf_pins psAxiInterconnect/M01_AXI] [get_bd_intf_pins pico_processor_0/S_AXI_MEM]
+if {$lmem_on} {
+    # the core's local memory (::pico_lmem, ITCM plan T1), ARM side
+    connect_bd_intf_net [get_bd_intf_pins psAxiInterconnect/M02_AXI] [get_bd_intf_pins pico_processor_0/S_AXI_LMEM]
+}
 # each used PS slave port: its data width once the port exists (PicoRV32 64 bits, DMA ::dma_w)
 set_property CONFIG.PSU__SAXIGP[ps_port $::pico_port gp]__DATA_WIDTH 64 $ps
 foreach p $::dma_ports { set_property CONFIG.PSU__SAXIGP[ps_port $p gp]__DATA_WIDTH $::dma_w $ps }
@@ -153,6 +158,7 @@ connect_bd_net [get_bd_pins $ps/pl_clk0] \
     [get_bd_pins pico_processor_0/s_axi_aclk] [get_bd_pins pico_processor_0/riscv_clk] \
     [get_bd_pins matmul_0/aclk]
 if {$::hp_mhz} { connect_bd_net [get_bd_pins $ps/pl_clk1] {*}$dma_clks }
+if {$lmem_on} { connect_bd_net [get_bd_pins $ps/pl_clk0] [get_bd_pins psAxiInterconnect/M02_ACLK] }
 
 # resets: power-on (PS pl_resetn0) for the ARM side; the RISC-V side's reset
 # also follows EMIO[0] (pico_processor's riscvReset, aux reset active high)
@@ -162,6 +168,7 @@ connect_bd_net [get_bd_pins porReset/peripheral_aresetn] \
     [get_bd_pins psAxiInterconnect/S00_ARESETN] [get_bd_pins psAxiInterconnect/M00_ARESETN] \
     [get_bd_pins psAxiInterconnect/M01_ARESETN] [get_bd_pins psInterruptController/s_axi_aresetn] \
     [get_bd_pins pico_processor_0/s_axi_aresetn]
+if {$lmem_on} { connect_bd_net [get_bd_pins porReset/peripheral_aresetn] [get_bd_pins psAxiInterconnect/M02_ARESETN] }
 connect_bd_net [get_bd_pins $ps/emio_gpio_o] [get_bd_pins resetSlice/Din]
 connect_bd_net [get_bd_pins resetSlice/Dout] [get_bd_pins pico_processor_0/riscv_resetn]
 connect_bd_net [get_bd_pins pico_processor_0/periph_aresetn] [get_bd_pins matmul_0/aresetn]
@@ -185,6 +192,11 @@ assign_bd_address -offset 0xA0010000 -range 0x00002000 -target_address_space $ps
     [get_bd_addr_segs pico_processor_0/psBramController/S_AXI/Mem0] -force
 assign_bd_address -offset 0xA0020000 -range 0x00010000 -target_address_space $ps_data \
     [get_bd_addr_segs psInterruptController/S_AXI/Reg] -force
+if {$lmem_on} {
+    # the core's local memory (::pico_lmem KiB; the core sees it at 0xC002_0000)
+    assign_bd_address -offset 0xA0040000 -range [expr {$::pico_lmem * 1024}] -target_address_space $ps_data \
+        [get_bd_addr_segs pico_processor_0/lmemController/S_AXI/Mem0] -force
+}
 # RISC-V: DDR identity-mapped (low 2 GB, below the CSRs), CSRs at 0x8000_0000,
 # program BRAM at 0xC000_0000 (reset vector) - as on the Z1
 set rv [get_bd_addr_spaces pico_processor_0/picorv32/mem_axi]
