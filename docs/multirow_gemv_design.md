@@ -510,7 +510,11 @@ G1, where the two rows are two sequences' decode rows.
 
      Llama's `decode2` device time is 14,813k → 14,364k cycles per step (pass 1). The fused pair takes 6,022k cycles for its 16 calls, against 6,116k for the unfused gate / up. It also removes most of the separate amax and output dispatches (`reduction_NxN` 572k → 353k, `elementwise_NxN_fNxfNxiN` 265k → 125k).
 
-     The pair is still 1.6M cycles over its stream (LD busy 4,428k, VE busy 1,910k). The tail's pieces run after the last chunk, while decode's kernel moves the amax into the chunks under the next chunk's stream. Doing the same for the pair (the amax pieces of both rows per chunk; h already reserved whole) is the next step for this export.
+     The pair is still 1.6M cycles over its stream (LD busy 4,428k, VE busy 1,910k).
+
+     Moving the amax into the chunks did not help. Each row's amax piece went right after its chunk's gating, as in decode's kernel. The dispatch passed the oracle, and both models stayed bit-exact on the sim and on the board. Llama's `decode2` was 158.15 ms and 14,392k cycles, against 157.91 ms and 14,364k: the pair's 16 calls took 6,049k cycles, against 6,022k. The tail is about 1% of the dispatch. The change was not kept (2026-12-27).
+
+     The exposed time is the gating itself. One row's gating (VE 825k for 16 calls in `main`) hides under the next chunk's stream. Two rows' gating (1,910k) is about 0.84× serialized with it, although it is only 0.43× of the stream. Finding why (a bank or a hazard between the pair's chunks) is what is left for this export.
    - On today's unit each row streams the weights again, so B = 2 is about 1.0×
      at best ("B2 serial", §3.3). The shared weight stream (G2, §4) is what gives
      the 1.4–1.7×. The software path (export, compiler, engine) is ready for it.
