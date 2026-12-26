@@ -19,6 +19,7 @@ compiler/runtime/tools/make_test_exec.py --d 8).
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -117,6 +118,25 @@ def cma_info():
         return "unknown"
 
 
+LMEM_CORE = 0xC0020000                   # the core's local memory (rtl/pico/pico_native.v LMEM_BASE)
+
+
+def lmem_window(bit):
+    """(ARM physical address, bytes) of the core's local memory (lmemController
+    in the .hwh: overlays _lm<KiB>, docs/local_memory_t1.md), or None."""
+    try:
+        hwh = open(os.path.splitext(bit)[0] + ".hwh").read()
+    except OSError:
+        return None
+    for m in re.finditer(r'<MEMRANGE [^>]*>', hwh):
+        r = m.group(0)
+        if 'INSTANCE="pico_processor_0_lmemController"' in r:
+            lo = int(re.search(r'BASEVALUE="(0x[0-9A-Fa-f]+)"', r).group(1), 16)
+            hi = int(re.search(r'HIGHVALUE="(0x[0-9A-Fa-f]+)"', r).group(1), 16)
+            return lo, hi - lo + 1
+    return None
+
+
 def start(bit, fw, mb=16, ring=16):
     """Overlay + window + ring + rt_fw; returns (mm, buf, env for the program)."""
     mm = MatmulOverlay(bit, fw)
@@ -144,6 +164,12 @@ def start(bit, fw, mb=16, ring=16):
         os.environ.pop("SA_BOARD_MEM_DEV", None)
     env = dict(os.environ, SA_TRANSPORT="board", SA_DEVICE_HZ=f"{mm.riscv_hz:.0f}", SA_BOARD_MEM=f"{phys:#x}:{mb << 20:#x}",
                SA_BOARD_MBOX=f"{mm.bram_base + MBOX:#x}", SA_BOARD_RING=str(ring), SA_BOARD_D=str(mm.d))
+    # the core's local memory, when the overlay has one: the runtime places the
+    # executables' RISC-V code there (SA_RV_LMEM=0: not; SA_BOARD_LMEM set: kept)
+    lm = lmem_window(bit)
+    if lm and "SA_BOARD_LMEM" not in os.environ:
+        env["SA_BOARD_LMEM"] = f"{lm[0]:#x}:{lm[1]:#x}:{LMEM_CORE:#x}"
+        print(f"launcher: local memory {lm[1] >> 10} KiB at {lm[0]:#x} (core {LMEM_CORE:#x})", flush=True)
     return mm, buf, env
 
 

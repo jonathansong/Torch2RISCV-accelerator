@@ -43,6 +43,13 @@ struct sa_transport_t {
   uint32_t caps;          // the unit's CAPS register (0: unknown, executables' required CAPS not checked)
   uint32_t fw_version;    // the core firmware's RT_VERSION (firmware/include/mailbox.h; the sim: the current one)
   iree_string_view_t tag; // the dispatch being run (single-dispatch lists; else empty): sim traces
+  // The core's local memory (the router's UltraRAM, docs/local_memory_t1.md),
+  // mapped into this process (the board with SA_BOARD_LMEM): lmem NULL when
+  // none; lmem_core its address for the core; lmem_used the bytes taken (the
+  // loader places the executables' RISC-V code there first, sa_loader.c);
+  // lmem_exports / ddr_exports the exports placed in each (SA_STATS).
+  volatile uint32_t* lmem;
+  uint32_t lmem_core, lmem_size, lmem_used, lmem_exports, ddr_exports;
   // Runs the descriptor list at |list_phys| and waits for its completion.
   iree_status_t (*run)(sa_transport_t* t, uint32_t list_phys, sa_completion_t* out);
   // Runs the decode schedule (firmware/include/rvsched.h) at |table_phys| on

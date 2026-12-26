@@ -200,6 +200,10 @@ static void sa_device_destroy(iree_hal_device_t* base_device) {
             (unsigned long long)context->lists, (unsigned long long)context->host_dispatches);
     if (context->rv_calls)   // plan A (SA_RV): dispatches run as generated RISC-V code
       fprintf(stderr, ", %llu dispatches as RISC-V code", (unsigned long long)context->rv_calls);
+    if (context->transport && context->transport->lmem)   // (the executables' code placed, sa_loader.c)
+      fprintf(stderr, "; local memory: %u exports' code, %u of %u bytes (%u exports in DDR only)",
+              context->transport->lmem_exports, context->transport->lmem_used, context->transport->lmem_size,
+              context->transport->ddr_exports);
     fprintf(stderr, "\n");
   }
 

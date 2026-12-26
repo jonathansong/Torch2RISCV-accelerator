@@ -503,6 +503,8 @@ For Gemma and Llama only the per-dispatch windows were measured. Their plan B ru
   - The fetch latency, not the instruction count, is still the first lever: the instruction count per command is already near the minimum.
   - Shorter commands are the next lever, for the PV loop and the norms.
 
+With the decode code in the core's local memory (T2, `docs/local_memory_t1.md` §3, 2026-12-27), plan A's gap falls from 27–34 ms to about 2 ms per step on SmolLM2 and Qwen3. Decode is then 1.02–1.19× the lists on the four models.
+
 ### 9.7 Coexistence
 
 Every part is opt-in: the compiler option (off: identical output), the sa-desc section (absent: identical files), `SA_RV` (unset: the list path), rt_fw's new entry (as `RT_RUN_SCHED`), the `_pcpi` overlay (no new bitstream). Existing bundles and board tests are unchanged.

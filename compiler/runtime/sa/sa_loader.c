@@ -96,6 +96,14 @@ typedef struct sa_executable_t {
 
 static const iree_hal_local_executable_vtable_t sa_executable_vtable;
 
+// |name| contains |needle|
+static bool sa_name_has(iree_string_view_t name, const char* needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0; n && i + n <= name.size; ++i)
+    if (memcmp(name.data + i, needle, n) == 0) return true;
+  return false;
+}
+
 static sa_executable_t* sa_executable_cast(iree_hal_executable_t* e) { return (sa_executable_t*)e; }
 
 static void sa_executable_destroy(iree_hal_executable_t* base) {
@@ -503,6 +511,35 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
       memcpy((uint8_t*)e->rvcode + pos, data.data + off, n);
       e->exports[i].rv_embedded = code_phys + pos;
       pos += (n + 63u) & ~63u;
+      // the core's local memory first (docs/local_memory_t1.md §3): the code is
+      // position independent (no relocations, data or calls: SahwToRiscv.cpp),
+      // so the same bytes run there; word writes (the window is a BRAM
+      // controller); the DDR copy above stays (a fallback, and the sim's)
+      sa_transport_t* t = context->transport;
+      const char* use = getenv("SA_RV_LMEM");
+      const char* rv = getenv("SA_RV");                 // (only SA_RV=embedded calls this code)
+      // (exports whose name holds SA_RV_LMEM_SKIP, default "prefill", stay in
+      // DDR: decode's run every step, a prompt's once; "" places every export)
+      const char* skip = getenv("SA_RV_LMEM_SKIP");
+      if (!skip) skip = "prefill";
+      bool skipped = *skip && sa_name_has(e->exports[i].name, skip);
+      if (t->lmem && rv && strcmp(rv, "embedded") == 0 && !(use && strcmp(use, "0") == 0) && !skipped) {
+        uint32_t need = (n + 63u) & ~63u;
+        if (t->lmem_used + need <= t->lmem_size) {
+          volatile uint32_t* dst = t->lmem + t->lmem_used / 4;
+          for (uint32_t w = 0; w < (n + 3u) / 4u; ++w) {
+            uint32_t v = 0;
+            memcpy(&v, data.data + off + 4u * w, (n - 4u * w) < 4u ? n - 4u * w : 4u);
+            dst[w] = v;
+          }
+          for (uint32_t w = 0; w < 8u; ++w) (void)dst[w];    // (read back: the writes have landed)
+          e->exports[i].rv_embedded = t->lmem_core + t->lmem_used;
+          t->lmem_used += need;
+          ++t->lmem_exports;
+        } else {
+          ++t->ddr_exports;
+        }
+      }
     }
   }
   __sync_synchronize();  // the templates are in memory before any list refers to them

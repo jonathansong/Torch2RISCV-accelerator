@@ -28,6 +28,10 @@
 //       O_SYNC: a non-cached mapping), its physical address from sysfs.
 //   SA_BOARD_MBOX=<physical address>          the mailbox (BRAM + 0x1F00)
 //   SA_BOARD_RING=<entries>  SA_BOARD_D=<array size>
+//   SA_BOARD_LMEM=<ARM physical address>:<bytes>:<core address>   optional: the
+//       core's local memory (overlays _lm<KiB>, docs/local_memory_t1.md), mapped
+//       through /dev/mem (a PL window, not RAM); the loader places the
+//       executables' RISC-V code there (SA_RV_LMEM=0: not)
 // O_SYNC makes the DDR mapping non-cacheable (ARM: write-combining normal
 // memory for RAM, strongly ordered for the BRAM), so no cache maintenance.
 //
@@ -358,6 +362,26 @@ iree_status_t sa_transport_board_open(iree_allocator_t host_allocator, sa_transp
   if (mbox_rd(b, MBOX_FW_VERSION) >= 3) t->run_sched = sa_board_run_sched;   // (older rt_fw: no schedules)
   if (mbox_rd(b, MBOX_FW_VERSION) >= 4) t->run_call = sa_board_run_call;     // (older rt_fw: no RT_CALL)
   t->close = sa_board_close;
+  const char* lm = getenv("SA_BOARD_LMEM");
+  if (lm && *lm) {
+    uint64_t arm = 0, bytes = 0, core = 0;
+    const char *c1 = NULL, *c2 = NULL;
+    if (!sa_parse_u64(lm, &arm, &c1) || *c1 != ':' || !sa_parse_u64(c1 + 1, &bytes, &c2) || *c2 != ':' ||
+        !sa_parse_u64(c2 + 1, &core, NULL) || bytes == 0 || bytes > (1u << 20) || (bytes & 3) ||
+        core + bytes > 0x100000000ull) {
+      iree_allocator_free(host_allocator, t);
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "sa board: SA_BOARD_LMEM=<ARM address>:<bytes>:<core address> (got '%s')", lm);
+    }
+    t->lmem = (volatile uint32_t*)sa_devmem_map(arm, bytes);
+    if (!t->lmem) {
+      iree_allocator_free(host_allocator, t);
+      return iree_make_status(IREE_STATUS_PERMISSION_DENIED, "sa board: cannot map the local memory %#llx (/dev/mem)",
+                              (unsigned long long)arm);
+    }
+    t->lmem_core = (uint32_t)core;
+    t->lmem_size = (uint32_t)bytes;
+  }
   t->impl = b;
   *out = t;
   return iree_ok_status();

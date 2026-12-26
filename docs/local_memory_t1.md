@@ -7,7 +7,7 @@ T0b measured what such a memory is worth:
 - From a memory on the router, the core runs at its own CPI: 4.3 for a 32-bit ALU instruction, 3.8 for a 16-bit one, and 5.9 for PCPI.
 - Plan A's generated code runs at 28–37 cycles per instruction from DDR (`riscv_backend_design.md` §9.12).
 
-T1 is the hardware and its check. Loading the decode functions and calling them there is T2.
+T1 is the hardware and its check (§1–2). T2 loads the decode functions there and calls them (§3): plan A's decode is then within 2–19% of the descriptor lists, from 20–101% with the code in DDR.
 
 ## 1. Design
 
@@ -87,14 +87,55 @@ Results of these runs:
 
 These are the `_pn` overlay's numbers (27.8 and 55.5): the router's version 2 changes nothing until code is placed in the local memory (T2).
 
-## 3. Next: T2, the decode code in the local memory
+## 3. T2: the decode code in the local memory (2026-12-27)
 
-Every generated export is position independent (`riscv_backend_design.md` §9.11 and the checks in `SahwToRiscv.cpp`): it uses no relocations, data or calls. The runtime can therefore copy each function into the local memory and call it there, unchanged.
+Every generated export is position independent (`riscv_backend_design.md` §9.11 and the checks in `SahwToRiscv.cpp`): it uses no relocations, data or calls. The runtime copies each function into the local memory and calls it there, unchanged.
 
-The decode working set after kernel sharing is 20–41 KiB per model (§9.11), so it fits 64 KiB, and 128 KiB leaves room for prefill and the two-row variants.
+### 3.1 Runtime
 
-T2 needs:
-- a placement table: which exports go to the local memory, and their addresses;
-- `RT_CALL` and the rvsched tables pointing at the local copies;
-- a fallback to DDR when the overlay has no memory or a function does not fit;
-- a test that runs the same function from two addresses and checks the results are bit-identical.
+- **The window.** `board_launcher.py` finds `lmemController` in the overlay's `.hwh` and passes `SA_BOARD_LMEM=<ARM address>:<bytes>:<core address>` (core address `0xC0020000`). The board transport maps it through `/dev/mem`: it is a PL window, not RAM. Overlays without the memory get no variable, and nothing changes.
+- **Placement** (`sa_loader.c`, with `SA_RV=embedded`). When an executable is loaded, each export's code is copied to DDR as before. It is also written into the local memory, in word writes, while it fits. The export's code address then points there, so `RT_CALL` and plan B's tables (`RVS_CALL`) call the local copy with no other change.
+- **What goes there.** Exports whose name holds `SA_RV_LMEM_SKIP` (default `prefill`) stay in DDR: decode's run every step, a prompt's once. `SA_RV_LMEM=0` turns placement off.
+- **Fallback.** A function that does not fit stays in DDR. `SA_STATS` prints the split.
+
+The decode working set, all of it in the local memory:
+
+| | exports | bytes |
+|---|---:|---:|
+| SmolLM2-135M | 46 | 25,728 |
+| Gemma-3-270M | 37 | 21,376 |
+| Qwen3-0.6B | 45 | 34,112 |
+| Llama-3.2-1B | 32 | 44,928 |
+
+### 3.2 Board results
+
+The `_s4f` bundles run on the `_lm128` overlay with the new `sa-llm-run` and launcher (`build/t2/<model>`). `board_run.py rvcode --embedded` runs every dispatch as generated code. It ran twice on each model: code in the local memory, then `SA_RV_LMEM=0` (code in DDR). `board_run.py llm` gives the lists on the same overlay.
+
+All runs are bit-exact with the functional simulator in 17/17 decode steps, and the generated tokens are identical.
+
+Decode, ms per step:
+
+| | lists (`llm`) | plan A, code in DDR | plan A, code in the local memory | plan A / lists |
+|---|---:|---:|---:|---|
+| SmolLM2-135M | 27.7 | 55.6 | **33.0** | 2.01× → **1.19×** |
+| Gemma-3-270M | 36.8 | 55.1 | **40.9** | 1.50× → **1.11×** |
+| Qwen3-0.6B | 80.5 | 115.9 | **85.7** | 1.44× → **1.06×** |
+| Llama-3.2-1B | 119.9 | 144.1 | **122.9** | 1.20× → **1.02×** |
+
+`board_rvperf.py` (`compiler/tests/rv_perf.py`, one decode step, unit cycles in ms):
+
+| | window, lists → plan A | gap (§9.12: code in DDR) | idle + starve added | core CPI (§9.12) | plan B loop, lists → plan A |
+|---|---|---|---|---|---|
+| SmolLM2-135M | 23.8 → 25.7 | +1.9 (+27.0) | +3.6 | 15.0 (29.8) | 23.7 → 25.9 |
+| Qwen3-0.6B | 76.6 → 78.4 | +1.8 (+34.3) | +3.1 | 26.5 (37.5) | 78.3 → 80.4 |
+
+- **The fetch latency was the gap.** The unit's work did not change, and neither did the instruction count (9.7–11.0 per command). The idle and starve time plan A adds fell from 31–53 ms per step to about 3.5 ms.
+- **The remaining gap is about 2 ms per step.** The short commands cost the most: attention's P·V loop (`matmul_like_*xD`, +0.4–0.5 ms) and the norms and element-wise kernels (+0.1–0.2 ms each, 18–25 instructions per command). There the core still issues slower than the unit finishes a command.
+- **With code in the local memory, the core is mostly waiting on the unit.** On Qwen3 it stalls 46 ms per step on a full queue and 13 ms on fences. CPI 26.5 includes those stalls; on the small kernels it is 9–13.
+- **Prefill** stays in DDR: 25–45 KiB of decode leaves 85–105 KiB for prefill, but a prompt calls each of its exports once, and SmolLM2 has 845 of them.
+
+### 3.3 Next
+
+- **Plan B on the core with the code in the local memory** is within 3–9% of the lists (SmolLM2 25.9 against 23.7 ms, Qwen3 80.4 against 78.3) with no ARM in the decode loop. This makes the core's own decode loop (`riscv_backend_design.md` §7) a practical path.
+- **Shorter commands** for the P·V loop and the norms are what is left of plan A's gap (§9.12).
+- The other local memory uses (`docs/local_memory_planning.md`: data, the two-row variants, prefill's hot exports) are open.
