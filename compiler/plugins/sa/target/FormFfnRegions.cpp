@@ -80,18 +80,20 @@ bool isVector(Value v, int64_t d) {
 }
 
 // h, the gating's [rows, N] f32, fits the kernel of fewer than D rows:
-// expandFfnFewRows reserves it whole in one ACC bank beside the chunks' buffers,
-// which leave about an eighth of ACC for it (a decode row of N = 8192 at 256 KiB,
-// Llama's, is that bound: bank 1's last 512 rows of D = 16). Two rows of that N
-// (Llama's prefill chunk of 2, decode2) went to the host fallback (ACC full),
-// whose libm exp / division differ from the device's: prefill no longer
-// bit-exact with decode only. A larger h stays unfused (each row on the device).
+// expandFfnFewRows reserves it whole in ACC, beside the chunks' buffers, and
+// expands what follows it (the per-row amax, the int8 output) in pieces of a
+// row's slice. Two rows of N = 8192 (Llama-3.2-1B's prefill chunk of 2 and
+// decode2, 64 KiB: a quarter of ACC) fit; a larger h stays unfused (each row on
+// the device). Before the pieces, the generic lowering of the whole [rows, N]
+// tail took ACC beside h ("ACC full") and the dispatch ran on the host
+// fallback, whose libm exp / division differ from the device's
+// (docs/multirow_gemv_design.md §5.3).
 bool hFits(Value acc, int64_t accKB) {
   auto t = dyn_cast<RankedTensorType>(acc.getType());
   if (!t || !t.hasStaticShape()) return false;
   int64_t rows = 1;
   for (int64_t i = 0; i + 1 < t.getRank(); ++i) rows *= t.getDimSize(i);
-  return rows <= 1 || t.getNumElements() * 4 <= accKB * 1024 / 8;
+  return rows <= 1 || t.getNumElements() * 4 <= accKB * 1024 / 4;
 }
 
 // a and b compute the same value: the same SSA value, or the same operation
@@ -231,7 +233,7 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
           if (taken.contains(cs[i]) || taken.contains(cs[j])) continue;
           if (cs[i]->getResult(0).getType() != cs[j]->getResult(0).getType()) continue;
           if (!hFits(cs[i]->getResult(0), accKB)) {
-            if (dbg) llvm::errs() << "ffn: pair " << i << "," << j << " rows' h larger than ACC / 8: unfused\n";
+            if (dbg) llvm::errs() << "ffn: pair " << i << "," << j << " rows' h larger than ACC / 4: unfused\n";
             continue;
           }
           Value x1 = cs[i].getDpsInputs()[0], x2 = cs[j].getDpsInputs()[0];

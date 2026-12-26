@@ -489,6 +489,28 @@ G1, where the two rows are two sequences' decode rows.
      - Llama's prefill chunk of 2 is bit-exact with decode only for 2–5 tokens.
 
      Fusing such rows would need the per-row amax and int8 output inside the kernel, as decode's `expandFfn` has them, so that only one row's h is live at a time.
+
+     **The tail in pieces (2026-12-26).** The ACC that was missing was not h's. The generic lowering of the tail over the whole `[M, N]` (the amax, then the int8 output) takes a temporary of M·N / D words for each fp32 operation, beside h.
+
+     `ffnRowTail` (`SahlExpandKernels.cpp`) now expands the tail after the rows' gating, in pieces of 128·D elements of one row, each piece a scope as in decode's chunks:
+     - the amax pieces come first, filled per row and combined with `sahl.accumulate`;
+     - IREE's scale work on the `[M]` amax is then copied per row into scalars, which the output pieces read. The whole op is kept for the scale's store, because DDR stores are 8-byte words. Both copies are the same operation on the same value, so they give the same bits;
+     - the int8 output pieces come last.
+
+     h is still reserved whole. Two rows of N = 8192 (64 KiB, a quarter of ACC) fit, so `FormFfnRegions`' bound is now `M · N · 4 ≤ ACC / 4`.
+
+     The two-row fused FFN of Llama compiles and passes the oracle at T = 16 and 64, with `--dirty` and `--full-i8`. With MR = 2 it issues 128 weight-stream commands, against 256 with MR = 1.
+
+     Two-slot exports compiled with `SA_GEMV_MR=2` (`build/deploy_g4_{qwen3,llama}`): every dispatch is on the device, and slots S1–S4 are byte-equal on the sim and on the board. Board S6:
+
+     | | `decode2` ms per step, before → after | tokens/s vs one sequence |
+     |---|---:|---:|
+     | Qwen3-0.6B (already fused; only the tail changed) | 114.73 → 114.49 | 1.36× |
+     | Llama-3.2-1B (unfused → fused) | 162.67 → 157.91 | 1.49× → 1.53× |
+
+     Llama's `decode2` device time is 14,813k → 14,364k cycles per step (pass 1). The fused pair takes 6,022k cycles for its 16 calls, against 6,116k for the unfused gate / up. It also removes most of the separate amax and output dispatches (`reduction_NxN` 572k → 353k, `elementwise_NxN_fNxfNxiN` 265k → 125k).
+
+     The pair is still 1.6M cycles over its stream (LD busy 4,428k, VE busy 1,910k). The tail's pieces run after the last chunk, while decode's kernel moves the amax into the chunks under the next chunk's stream. Doing the same for the pair (the amax pieces of both rows per chunk; h already reserved whole) is the next step for this export.
    - On today's unit each row streams the weights again, so B = 2 is about 1.0×
      at best ("B2 serial", §3.3). The shared weight stream (G2, §4) is what gives
      the 1.4–1.7×. The software path (export, compiler, engine) is ready for it.

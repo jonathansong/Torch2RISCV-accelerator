@@ -2,9 +2,9 @@
 // two projections of one x_q, the gating, the amax and the int8 output, in one
 // flow.dispatch.region; the down projection (a contraction) stays outside.
 // RUN: iree-opt --split-input-file --iree-sa-form-ffn-regions="force=true" %s | FileCheck %s
-// With an ACC of 2 KiB, a few rows' h (2 x 64 f32, 512 bytes) is larger than
-// ACC / 8 and those rows stay unfused; one row's is not bounded:
-// RUN: iree-opt --split-input-file --iree-sa-form-ffn-regions="force=true acc-kb=2" %s | FileCheck %s --check-prefix=SMALL
+// With an ACC of 1 KiB, a few rows' h (2 x 64 f32, 512 bytes) is larger than
+// ACC / 4 and those rows stay unfused; one row's is not bounded:
+// RUN: iree-opt --split-input-file --iree-sa-form-ffn-regions="force=true acc-kb=1" %s | FileCheck %s --check-prefix=SMALL
 
 #x = affine_map<(d0, d1, d2) -> (d2)>
 #w = affine_map<(d0, d1, d2) -> (d0, d2, d1)>

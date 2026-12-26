@@ -906,6 +906,173 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   return true;
 }
 
+// What follows h in a few-row gated FFN, the per-row amax ([M, N] -> [M]) and
+// the int8 output ([M, N] of h and the amax), in pieces of a row's slice of P
+// elements, each a scope, as decode's chunks have them (expandFfn's pieces): the
+// amax's pieces first (combined over a row's pieces with sahl.accumulate), then
+// the output's. The generic lowering of the whole [M, N] took a temporary of
+// M N / D words per fp32 operation, which with h left no room in ACC for
+// Llama's N = 8192 (docs/multirow_gemv_design.md §5.3). Left to the lowering
+// when they have another form.
+static void ffnRowTail(sahl::KernelOp k, const FfnPlan &p, int64_t d) {
+  auto ht = cast<MemRefType>(p.out.getType());
+  if (ht.getRank() != 2) return;
+  const int64_t M = ht.getDimSize(0), N = ht.getDimSize(1);
+  MLIRContext *ctx = k.getContext();
+  AffineExpr d0 = getAffineDimExpr(0, ctx), d1 = getAffineDimExpr(1, ctx);
+  AffineMap idm = AffineMap::get(2, 0, {d0, d1}, ctx), rowm = AffineMap::get(2, 0, {d0}, ctx),
+            scm = AffineMap::get(2, 0, {}, ctx);
+  auto rowVec = [&](Value v) {
+    auto t = cast<MemRefType>(v.getType());
+    return t.getRank() == 1 && t.getDimSize(0) == M;
+  };
+  linalg::GenericOp red, ew;
+  for (Operation *u : p.out.getUsers()) {
+    auto g = dyn_cast<linalg::GenericOp>(u);
+    if (!g || g == p.epi || g->getBlock() != k->getBlock() || g->isBeforeInBlock(k) || g.getNumDpsInits() != 1 ||
+        g.getNumLoops() != 2)
+      continue;
+    auto maps = g.getIndexingMapsArray();
+    auto it = g.getIteratorTypesArray();
+    bool ok = it[0] == utils::IteratorType::parallel;
+    for (int i = 0; i < g.getNumDpsInputs(); ++i) {
+      Value v = g.getDpsInputs()[i];
+      ok &= v == p.out ? maps[i] == idm : rowVec(v) ? maps[i] == rowm : cast<MemRefType>(v.getType()).getRank() == 0 && maps[i] == scm;
+    }
+    Value o = g.getDpsInits()[0];
+    if (ok && it[1] == utils::IteratorType::reduction && g.getNumDpsInputs() == 1 && rowVec(o) && maps.back() == rowm)
+      red = g;
+    else if (ok && it[1] == utils::IteratorType::parallel && maps.back() == idm &&
+             cast<MemRefType>(o.getType()).getShape() == ht.getShape())
+      ew = g;
+  }
+  if (!red || !ew || ew->isBeforeInBlock(red)) return;
+  // nothing between the kernel and the output reads h but the two; the amax
+  // only by element-wise work on [M] vectors and scalars (its scale, IREE's:
+  // row by row, decode's scalar form, between the amax's pieces and the output's)
+  SmallVector<linalg::GenericOp> mids;
+  for (Operation *o = k->getNextNode(); o && o != ew.getOperation(); o = o->getNextNode()) {
+    if (o == red.getOperation()) continue;
+    bool readsMax = false;
+    for (Value v : o->getOperands()) {
+      if (v == p.out) return;
+      readsMax |= v == red.getDpsInits()[0];
+    }
+    if (!readsMax) continue;
+    auto g = dyn_cast<linalg::GenericOp>(o);
+    if (!g || g.getNumLoops() != 1 || g.getNumReductionLoops() || !llvm::all_of(o->getOperands(), [&](Value v) {
+          auto t = dyn_cast<MemRefType>(v.getType());
+          return t && (t.getRank() == 0 || rowVec(v));
+        }))
+      return;
+    mids.push_back(g);
+  }
+  // the amax's identity, its fill (the lowering reads a reduction's init from
+  // the fill of the same value: each row's view filled again)
+  Value ident;
+  linalg::FillOp fill0;
+  for (Operation *u : red.getDpsInits()[0].getUsers())
+    if (auto fl = dyn_cast<linalg::FillOp>(u); fl && fl->getBlock() == k->getBlock() && fl->isBeforeInBlock(red))
+      ident = fl.getInputs()[0], fill0 = fl;
+  if (!ident || !ident.getDefiningOp<arith::ConstantOp>()) return;
+  // its other uses: the fill, the amax, then the scale work and the output
+  for (Operation *u : red.getDpsInits()[0].getUsers())
+    if (u != fill0.getOperation() && u->getBlock() == k->getBlock() && u->isBeforeInBlock(red)) return;
+  int64_t P = std::min<int64_t>(N, 128 * d);
+  while (P > d && (N % P || P % d)) P -= d;
+  if (N % P || P % d) return;
+  // a 1-D view: row r of v (rank-reduced), elements [off, off + P) of it
+  auto rowSlice = [&](OpBuilder &b, Location loc, Value v, int64_t r, int64_t off) -> Value {
+    auto t = cast<MemRefType>(v.getType());
+    SmallVector<OpFoldResult> o{b.getIndexAttr(r)}, sz{b.getIndexAttr(1)}, st{b.getIndexAttr(1)};
+    if (t.getRank() == 2) {
+      o.push_back(b.getIndexAttr(off));
+      sz.push_back(b.getIndexAttr(P));
+      st.push_back(b.getIndexAttr(1));
+    }
+    auto shape = t.getRank() == 2 ? SmallVector<int64_t>{P} : SmallVector<int64_t>{};
+    auto rt = memref::SubViewOp::inferRankReducedResultType(shape, t, o, sz, st);
+    return memref::SubViewOp::create(b, loc, rt, v, o, sz, st);
+  };
+  AffineMap id1 = AffineMap::get(1, 0, {getAffineDimExpr(0, ctx)}, ctx), sc1 = AffineMap::get(1, 0, {}, ctx);
+  // row r of an [M] vector: one view for all its uses (an element-wise result
+  // written into a broadcast buffer gets a packed buffer of its own, which the
+  // lowering binds to the value written: every later reader reads that value)
+  llvm::DenseMap<std::pair<Value, int64_t>, Value> rv;
+  OpBuilder vb(red);
+  auto rview = [&](Value v, int64_t r) {
+    auto [it, fresh] = rv.try_emplace({v, r}, Value());
+    if (fresh) it->second = rowSlice(vb, red.getLoc(), v, r, 0);
+    return it->second;
+  };
+  // (the whole vector's fill allocated it before the pieces, packed: each row's
+  // fill instead, the reserve allocating it one word a row)
+  fill0.erase();
+  // the scale work: kept whole for its other readers (the store of the scale,
+  // [M] in one piece: DDR stores are of 8-byte words), and row by row before it
+  // into scalars of their own, which the output's pieces read (the same
+  // operation on the same value: the same bits)
+  llvm::DenseMap<std::pair<Value, int64_t>, Value> tmap;
+  auto rin = [&](Value v, int64_t r) {
+    auto it = tmap.find({v, r});
+    return it != tmap.end() ? it->second : rview(v, r);
+  };
+  for (linalg::GenericOp g : mids) {
+    OpBuilder mb(g);
+    for (int64_t r = 0; r < M; ++r) {
+      SmallVector<Value> ins, outs;
+      for (Value v : g.getDpsInputs()) ins.push_back(rowVec(v) ? rin(v, r) : v);
+      for (Value v : g.getDpsInits()) {
+        if (!rowVec(v)) return;                    // (checked: every operand [M] or a scalar)
+        auto t = memref::AllocOp::create(mb, g.getLoc(), MemRefType::get({}, cast<MemRefType>(v.getType()).getElementType()));
+        t->setAttr("sa.mem", mb.getStringAttr("acc"));
+        t->setAttr("sa.layout", mb.getStringAttr("packed"));
+        outs.push_back(t);
+      }
+      SmallVector<AffineMap> maps(ins.size() + outs.size(), AffineMap::get(0, 0, {}, ctx));
+      auto c = linalg::GenericOp::create(mb, g.getLoc(), TypeRange{}, ins, outs, maps,
+                                         ArrayRef<utils::IteratorType>{});
+      IRMapping map;
+      g.getRegion().cloneInto(&c.getRegion(), map);
+      for (auto [v, t] : llvm::zip(g.getDpsInits(), outs)) tmap[{v, r}] = t;
+    }
+  }
+  auto pieces = [&](linalg::GenericOp g, bool reduce) {
+    OpBuilder pb(g);
+    Location loc = g.getLoc();
+    sahl::ReserveOp::create(pb, loc, g.getDpsInits()[0], reduce);
+    for (int64_t r = 0; r < M; ++r) {
+      Value ro;                                    // (the amax: row r's element, filled)
+      if (reduce) {
+        ro = rview(g.getDpsInits()[0], r);
+        linalg::FillOp::create(pb, loc, ValueRange{ident}, ValueRange{ro});
+      }
+      for (int64_t off = 0; off < N; off += P) {
+        auto sc = sahl::ScopeOp::create(pb, loc, /*keep=*/true, /*spad_from=*/IntegerAttr());
+        OpBuilder ib = OpBuilder::atBlockEnd(&sc.getBody().emplaceBlock());
+        SmallVector<Value> ins;
+        SmallVector<AffineMap> maps;
+        for (Value v : g.getDpsInputs()) {
+          bool whole = cast<MemRefType>(v.getType()).getRank() == 0;
+          ins.push_back(whole ? v : v == p.out ? rowSlice(ib, loc, v, r, off) : rin(v, r));
+          maps.push_back(v == p.out ? id1 : sc1);
+        }
+        Value o = reduce ? ro : rowSlice(ib, loc, g.getDpsInits()[0], r, off);
+        maps.push_back(reduce ? sc1 : id1);
+        auto c = linalg::GenericOp::create(
+            ib, loc, TypeRange{}, ins, ValueRange{o}, maps,
+            ArrayRef<utils::IteratorType>{reduce ? utils::IteratorType::reduction : utils::IteratorType::parallel});
+        IRMapping map;
+        g.getRegion().cloneInto(&c.getRegion(), map);
+        if (reduce && off > 0) c->setAttr("sahl.accumulate", UnitAttr::get(ctx));
+      }
+    }
+    g.erase();
+  };
+  pieces(red, true);
+  pieces(ew, false);
+}
+
 // A gated FFN of M < D rows of x (FfnPlan::rows; decodeS's sequences, a small
 // prefill chunk): each row decode's kernel over its slices (x[r], h[r], a
 // per-row input's element r as a scalar, the per-column scales as they are),
@@ -962,6 +1129,7 @@ bool expandFfnFewRows(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int6
     if (!expandFfn(k, q, lay, d, gemvPorts, &row)) return false;
     ++r;
   }
+  ffnRowTail(k, p, d);
   eraseKernel(k);
   return true;
 }
