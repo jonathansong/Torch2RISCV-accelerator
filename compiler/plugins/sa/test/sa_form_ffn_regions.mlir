@@ -2,12 +2,17 @@
 // two projections of one x_q, the gating, the amax and the int8 output, in one
 // flow.dispatch.region; the down projection (a contraction) stays outside.
 // RUN: iree-opt --split-input-file --iree-sa-form-ffn-regions="force=true" %s | FileCheck %s
+// With an ACC of 2 KiB, a few rows' h (2 x 64 f32, 512 bytes) is larger than
+// ACC / 8 and those rows stay unfused; one row's is not bounded:
+// RUN: iree-opt --split-input-file --iree-sa-form-ffn-regions="force=true acc-kb=2" %s | FileCheck %s --check-prefix=SMALL
 
 #x = affine_map<(d0, d1, d2) -> (d2)>
 #w = affine_map<(d0, d1, d2) -> (d0, d2, d1)>
 #o = affine_map<(d0, d1, d2) -> (d0, d1)>
 #id = affine_map<(d0) -> (d0)>
 #sc = affine_map<(d0) -> ()>
+// SMALL-LABEL: func.func @ffn
+// SMALL:       flow.dispatch.region
 // CHECK-LABEL: func.func @ffn
 // CHECK:       %[[R:.+]]:2 = flow.dispatch.region -> (tensor<64xi8>, tensor<f32>)
 // CHECK-COUNT-2: arith.muli
@@ -127,6 +132,8 @@ func.func @kv(%x: tensor<32xi8>, %w1: tensor<4x32x16xi8>, %w2: tensor<4x32x16xi8
 #w = affine_map<(d0, d1, d2, d3) -> (d1, d3, d2)>
 #o = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2)>
 #id = affine_map<(d0, d1) -> (d0, d1)>
+// SMALL-LABEL: func.func @ffn_rows
+// SMALL-NOT:   flow.dispatch.region
 // CHECK-LABEL: func.func @ffn_rows
 // CHECK:       flow.dispatch.region -> (tensor<2x64xi8>)
 // CHECK-COUNT-2: arith.muli

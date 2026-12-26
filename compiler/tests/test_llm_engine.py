@@ -120,6 +120,12 @@ class Sim:
         if not ok:
             self.p.kill()
         self.p.wait(timeout=300)
+        # the server's DDR file (sa_sim_server's default, by its pid): a killed
+        # server leaves it, 1-2 GB of /dev/shm each, which fills after a dozen runs
+        # (the next simulator's writes then fail with SIGBUS)
+        shm = f"/dev/shm/sa_ddr_{self.p.pid}"
+        if os.path.exists(shm):
+            os.remove(shm)
 
 
 class Served:

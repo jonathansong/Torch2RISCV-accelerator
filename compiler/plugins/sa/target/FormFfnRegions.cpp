@@ -79,6 +79,21 @@ bool isVector(Value v, int64_t d) {
   return rows < d;
 }
 
+// h, the gating's [rows, N] f32, fits the kernel of fewer than D rows:
+// expandFfnFewRows reserves it whole in one ACC bank beside the chunks' buffers,
+// which leave about an eighth of ACC for it (a decode row of N = 8192 at 256 KiB,
+// Llama's, is that bound: bank 1's last 512 rows of D = 16). Two rows of that N
+// (Llama's prefill chunk of 2, decode2) went to the host fallback (ACC full),
+// whose libm exp / division differ from the device's: prefill no longer
+// bit-exact with decode only. A larger h stays unfused (each row on the device).
+bool hFits(Value acc, int64_t accKB) {
+  auto t = dyn_cast<RankedTensorType>(acc.getType());
+  if (!t || !t.hasStaticShape()) return false;
+  int64_t rows = 1;
+  for (int64_t i = 0; i + 1 < t.getRank(); ++i) rows *= t.getDimSize(i);
+  return rows <= 1 || t.getNumElements() * 4 <= accKB * 1024 / 8;
+}
+
 // a and b compute the same value: the same SSA value, or the same operation
 // (regions included) on equivalent operands. Each linear layer quantizes its
 // input itself, so the two projections' x_q are two identical chains here.
@@ -104,9 +119,10 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FormFfnRegionsPass)
 
   FormFfnRegionsPass() = default;
-  explicit FormFfnRegionsPass(bool enabled, int64_t d) {
+  explicit FormFfnRegionsPass(bool enabled, int64_t d, int64_t accKB) {
     this->enabled = enabled;
     this->d = d;
+    this->accKB = accKB;
   }
   FormFfnRegionsPass(const FormFfnRegionsPass &other) : PassWrapper(other) {}
 
@@ -214,6 +230,10 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
         for (size_t j = i + 1; j < cs.size(); ++j) {
           if (taken.contains(cs[i]) || taken.contains(cs[j])) continue;
           if (cs[i]->getResult(0).getType() != cs[j]->getResult(0).getType()) continue;
+          if (!hFits(cs[i]->getResult(0), accKB)) {
+            if (dbg) llvm::errs() << "ffn: pair " << i << "," << j << " rows' h larger than ACC / 8: unfused\n";
+            continue;
+          }
           Value x1 = cs[i].getDpsInputs()[0], x2 = cs[j].getDpsInputs()[0];
           bool eq = equivalent(x1, x2);
           if (dbg) llvm::errs() << "ffn: pair " << i << "," << j << " lhs equivalent " << eq << "\n";
@@ -263,13 +283,15 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
   Option<bool> force{*this, "force", llvm::cl::desc("Run without an sa device target (tests)"), llvm::cl::init(false)};
   Option<int64_t> d{*this, "d", llvm::cl::desc("The array size D (x of fewer rows: per-row kernels)"),
                     llvm::cl::init(16)};
+  Option<int64_t> accKB{*this, "acc-kb", llvm::cl::desc("ACC size in KiB (bounds h of fewer than D rows)"),
+                        llvm::cl::init(256)};
   Option<bool> report{*this, "report", llvm::cl::desc("Print how many chains were wrapped"), llvm::cl::init(false)};
 };
 
 }  // namespace
 
-std::unique_ptr<Pass> createFormFfnRegionsPass(bool enabled, int64_t d) {
-  return std::make_unique<FormFfnRegionsPass>(enabled, d);
+std::unique_ptr<Pass> createFormFfnRegionsPass(bool enabled, int64_t d, int64_t accKB) {
+  return std::make_unique<FormFfnRegionsPass>(enabled, d, accKB);
 }
 
 void registerFormFfnRegionsPass() { PassRegistration<FormFfnRegionsPass>(); }

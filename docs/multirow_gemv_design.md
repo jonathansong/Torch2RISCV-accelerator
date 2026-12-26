@@ -436,6 +436,16 @@ G1, where the two rows are two sequences' decode rows.
      int8 output after it left to the generic lowering. decode2 is then 5.80M
      cycles against 5.88M for two `main` steps (oracle: the 65 dispatches of
      decode2 and the two-row FFN; S1–S4 byte-equal on the sim).
+
+     **Bound (2026-12-26).** `expandFfnFewRows` reserves h, `[M, N]` f32, whole in one ACC bank. The chunks' buffers leave about an eighth of ACC for it.
+
+     A decode row of Llama-3.2-1B (N = 8192, 32 KiB) is exactly that much: bank 1's last 512 rows at D = 16. Two such rows failed in `sahl-to-sahw` ("ACC full"). The dispatch then ran on the host fallback, whose libm exp and division differ from the device's SFU by a rounding unit. This hit Llama's two-slot export: `decode2` and the prefill chunk of 2. Prefill was no longer bit-exact with decode only (max |Δlogit| 0.3–2.0), while the chunk of 16 rows (unfused) and Qwen3 / SmolLM2 (2 × 3072 and 2 × 1536) were.
+
+     `FormFfnRegions` now fuses fewer than D rows only when `M · N · 4 ≤ ACC / 8` (`--iree-sa-acc-kb`). A larger h stays unfused and runs on the device. Results:
+     - the golden corpus is byte-identical;
+     - Llama's prefill chunk of 2 is bit-exact with decode only for 2–5 tokens.
+
+     Fusing such rows would need the per-row amax and int8 output inside the kernel, as decode's `expandFfn` has them, so that only one row's h is live at a time.
    - On today's unit each row streams the weights again, so B = 2 is about 1.0×
      at best ("B2 serial", §3.3). The shared weight stream (G2, §4) is what gives
      the 1.4–1.7×. The software path (export, compiler, engine) is ready for it.
