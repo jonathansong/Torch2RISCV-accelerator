@@ -458,6 +458,51 @@ The merged code costs a little: about 60 more commands per layer (the scales' PA
 - One fix was needed on the D = 8 path without the GEMV unit: a contraction whose input stays in ACC expands only if no operation before it emits commands (`firstToEmit`, `SahlExpandKernels`). The scale's `arith.bitcast` of a push constant emits none but was not in that list, so stories15M's attention contractions failed to expand (with `SA_HOST_FALLBACK=0` the compile failed, with the fallback two dispatches went to the host). With the fix stories15M compiles with 147 executables instead of 176, all on the accelerator. The three board models' per-dispatch binaries are identical with and without the fix (2102, 1478 and 1330 files), so the board results above stand.
 - `compile_sa.sh` now clears `<dir>/sa_sources` before it compiles. A source left there by an earlier compile with more executables has no binary, and `dispatch_check.py` reported it as a failure.
 
+### 9.12 Plan A on the stage 4 overlay (2026-12-26)
+
+These runs use the stage 4 overlay of record (`d16_100mhz_w128_p6_gemv2_np4_m3hp0_rvhpc1_hp250_pcpi_fifo2`), the bundles `deploy_hfgen_*c_s4f` and IREE v3.14. Two board tests ran on each model: `board_run.py rvcode --embedded` and `board_rvperf.py`. The logs and the `rvperf_*` files are in `build/t0a/`.
+
+All four models pass `rvcode --embedded`: the decode logits are bit-exact in 17/17 steps, and the generated tokens are identical.
+
+From `_pcpi` to stage 4, the descriptor path became 1.7–2.5× faster (GEMV at 128 B/cycle, a 250 MHz read path). The core's issue rate did not change. Decode, ms per step:
+
+| | lists (`llm`) | plan A (`rvcode --embedded`) | plan A / lists | old `_pcpi` overlay: plan B loop, lists → S4 |
+|---|---|---|---|---|
+| SmolLM2-135M | 27.7 | 60.2 | **2.17×** | |
+| Gemma-3-270M | 36.9 | 59.2 | 1.60× | 61.0 → 75.6 (1.24×) |
+| Qwen3-0.6B | 80.6 | 120.4 | 1.49× | 136.0 → 162.8 (1.20×) |
+| Llama-3.2-1B | 120.0 | 146.7 | 1.22× | 225.2 → 249.3 (1.11×) |
+
+The counters come from `compiler/tests/rv_perf.py`. Each row is one decode step, with every dispatch in its own window. All times are the unit's cycles, in ms:
+
+| | window: lists → S4 | gap | ALL_IDLE + STARVE: lists → S4 | hazard | commands | core instructions per command | core CPI | core stalled on PCPI (queue full + fences) |
+|---|---|---|---|---|---|---|---|---|
+| SmolLM2-135M | 24.5 → 51.5 | +27.0 | 3.5 → 41.7 (+38.3) | −6.2 | 15,296 | 11.0 | 29.8 | 0.4 + 1.8 |
+| Gemma-3-270M | 34.3 → 52.2 | +17.9 | 3.0 → 38.0 (+35.1) | −13.3 | 16,255 | 9.9 | 31.7 | 0.7 + 2.9 |
+| Qwen3-0.6B | 77.3 → 111.5 | +34.3 | 4.3 → 57.1 (+52.8) | −16.6 | 30,418 | 9.7 | 37.5 | 14.3 + 8.4 |
+| Llama-3.2-1B | 118.0 → 141.8 | +23.8 | 2.7 → 33.9 (+31.2) | −5.3 | 23,507 | 9.3 | 64.5 | 67.5 + 8.3 |
+
+For Gemma and Llama only the per-dispatch windows were measured. Their plan B runs need `argmax.vmfb`, which those bundles do not have. For SmolLM2 and Qwen3, the plan B loops agree with the windows within 1 ms (lists → S4: 24.2 → 50.4 and 79.8 → 113.5).
+
+- **The gap is still issue latency, and it grew.**
+  - The unit's own work is the same in both runs.
+  - The S4 runs add 31–53 ms of `ALL_IDLE` + `STARVE` per step. As before, the slower issuer removes some hazard time.
+  - Two figures did not change: the core's 9–11 instructions per command, and its CPI with stalls removed (about 25–31 cycles on the small kernels, as in §9.10).
+  - The CPI over a whole window rises where the core waits on a full queue: Llama's is 64.5, and 87–96 on its GEMVs.
+- **About 300 cycles per command, against faster engines.**
+  - On `_pcpi`, the engines' work hid most of the issue time.
+  - Stage 4 shortened the work but not the issue time: Qwen3's list window fell from 134 to 77 ms. The part of the issue time the work leaves uncovered doubled.
+  - In the small models, most commands are short, and plan A is 1.6–2.2× slower than the lists.
+- **The biggest losses: attention's PV loop and the small kernels.**
+  - The decode attention kernels (`matmul_like_*xD`, the fused P·V over T) lose the most, +12 to +18 ms per step. Qwen3 goes from 16.8 to 35.1 ms and Llama from 8.6 to 26.4 ms, each with 22–25 ms of idle time.
+  - The norms and elementwise kernels (`reduction_*`, `elementwise_*`, 17–25 instructions per command) come next, at +1 to +2 ms each.
+  - The large weight GEMVs lose little (Llama's 512×16×2048: 45.2 → 46.1 ms), because there the core waits on a full queue.
+- **Consequence for an instruction memory (§8).**
+  - If an instruction takes a few cycles to fetch instead of about 27–30, the active issue time falls by about 5–8×.
+  - Qwen3's idle plus starve time, about 57 ms per step, would then drop below 10 ms. The engines' work would again hide most of that.
+  - The fetch latency, not the instruction count, is still the first lever: the instruction count per command is already near the minimum.
+  - Shorter commands are the next lever, for the PV loop and the norms.
+
 ### 9.7 Coexistence
 
 Every part is opt-in: the compiler option (off: identical output), the sa-desc section (absent: identical files), `SA_RV` (unset: the list path), rt_fw's new entry (as `RT_RUN_SCHED`), the `_pcpi` overlay (no new bitstream). Existing bundles and board tests are unchanged.
