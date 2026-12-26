@@ -416,9 +416,13 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
   const int64_t kBlock = std::min<int64_t>(K, 65535 / d / d * d);
   int64_t ncg = std::min<int64_t>(nc, 8);
   while (nc % ncg) --ncg;
-  // a pair: one K block (x's rows contiguous in SPAD_A), int8 x, row 1's
-  // output and chunked inputs in the free words [2 nc, D nc) of the bank
-  if (pair && (!useGemv || kBlock != K || !xet.isInteger(8) || int64_t(3 + p.chunked.size()) > d))
+  // a pair: int8 x, row 1's output and chunked inputs in the free words
+  // [2 nc, D nc) of the bank. The unit reads row 1's x Q words after row 0's
+  // (Q: the command's K / D), so with more than one K block (K > 4080 at D = 16:
+  // Llama's down_proj) each block's two rows get a [2, kb] buffer of their own
+  // in SPAD_A, one MR = 2 command per block as one row has (G4,
+  // docs/multirow_gemv_design.md §4.6)
+  if (pair && (!useGemv || !xet.isInteger(8) || int64_t(3 + p.chunked.size()) > d))
     return false;
   const bool hoist = firstToEmit(k) && !useGemv;
   Expander e{OpBuilder(k), k.getLoc(), d};
@@ -430,9 +434,21 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
     strip = e.alloc({d, K}, i8, "spad_a", "strip");
     sahl::ReserveOp::create(e.b, e.loc, strip, false);
   }
-  Value xl = pair ? e.alloc({2, K}, xet, "spad_a", "packed")
-                  : e.alloc({K}, xet, xet.isInteger(8) ? "spad_a" : "acc", "packed");
-  sahl::LoadOp::create(e.b, e.loc, pair ? pair->x : p.x, xl);
+  Value xl;
+  SmallVector<Value> xpb;                         // (a pair over K blocks: block b's [2, kb])
+  if (pair && kBlock != K) {
+    for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
+      const int64_t kb = std::min(kBlock, K - k0);
+      Value xb = e.alloc({2, kb}, xet, "spad_a", "packed");
+      for (int r = 0; r < 2; ++r)
+        sahl::LoadOp::create(e.b, e.loc, e.sub(pair->x, {r, k0}, {1, kb}), e.sub(xb, {r, 0}, {1, kb}));
+      xpb.push_back(xb);
+    }
+  } else {
+    xl = pair ? e.alloc({2, K}, xet, "spad_a", "packed")
+              : e.alloc({K}, xet, xet.isInteger(8) ? "spad_a" : "acc", "packed");
+    sahl::LoadOp::create(e.b, e.loc, pair ? pair->x : p.x, xl);
+  }
   if (!useGemv) {
     sahl::StripOp::create(e.b, e.loc, xl, strip);
   } else if (!xet.isInteger(8)) {
@@ -499,7 +515,7 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
       for (int64_t g = 0; g < nc; g += ncg)
         for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
           const int64_t kb = std::min(kBlock, K - k0);
-          Value xs = kb == K ? xl : e.sub(xl, {k0}, {kb});
+          Value xs = !xpb.empty() ? xpb[k0 / kBlock] : kb == K ? xl : e.sub(xl, {k0}, {kb});
           Value as = R == 1 ? e.sub(acc[bank], {g, 0}, {ncg, d}) : e.sub(acc[bank], {R * g, 0}, {R * ncg, d});
           adv(sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w, {i * nc + g, k0, 0}, {ncg, kb, d}), as, k0 > 0),
               dyn, 0);

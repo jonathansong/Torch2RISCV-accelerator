@@ -351,6 +351,22 @@ Every other shape's LD busy is within 4% of `main`'s.
 
 The unit needs no change. Row 1's x is read Q words after row 0's, so x can be laid out in SPAD_A per K block as row 0's block followed by row 1's. That makes each block one MR = 2 command, as the MR = 1 path already issues one command per block. Model: about −2.2M cycles per decode2 step (183 → about 161 ms), 1.32× → about 1.50×.
 
+**Done (2026-12-26).** `expandLinear` takes a pair over several K blocks. Each block's two rows are loaded into a `[2, kb]` buffer of their own in SPAD_A (two loads, one per row), and the block's GEMV reads it.
+
+Llama's two-row `down_proj` now has 24 weight-stream commands instead of 48. Checks:
+- oracle at T = 16 and 64, `--dirty`, `--full-i8`;
+- lit, and the golden corpus identical (it has no MR = 2 export with K blocks);
+- sim slots S1–S4 byte-equal.
+
+On the board (same overlay; S1–S4 byte-equal):
+
+| Llama-3.2-1B | before | after |
+|---|---:|---:|
+| `decode2` ms per step (S6) | 183.47 | 162.67 |
+| tokens/s vs one sequence | 1.32× | 1.49× |
+| `down_proj` pair, cycles / LD busy per step | 4,617k / 4,582k | 2,531k / 2,456k |
+| `decode2` device cycles per step (pass 1) | 16,898k | 14,813k |
+
 Without the bound of §5.3, Llama's two-row gated FFN is unfused: the gate / up `matmul_like_2x512x16x2048`, 32 per step, add about 0.76M cycles of VE beside a shared stream. That is the second item for this model.
 
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
