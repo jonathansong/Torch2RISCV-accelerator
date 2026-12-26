@@ -20,6 +20,12 @@
 #   irq           PicoRV32 trap
 #   periph_aresetn  riscv_clk-domain peripheral reset (held while the ARM
 #                   holds the RISC-V in reset)
+#
+# ::pico_native 1 (the ITCM plan's T0b, docs/local_memory_t0b.md): the core is
+# rtl/pico/pico_native.v (a module reference, still named picorv32): PicoRV32
+# on its native interface, the program BRAM's port A on the router directly
+# (no riscvBramController), DDR and the CSRs through picorv32_axi_adapter and
+# the interconnect (two master ports). The ARM side is unchanged.
 ################################################################
 
 set pico_processor_ips {
@@ -76,7 +82,21 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
   create_bd_pin -dir I -type clk s_axi_aclk
   create_bd_pin -dir I -type rst s_axi_aresetn
 
+  set native [expr {[info exists ::pico_native] && $::pico_native}]
+
   # Create instance: picorv32, and set properties
+  if {$native} {
+    set repo [file normalize [file join [file dirname [info script]] .. .. .. rtl]]
+    if {[get_files -quiet pico_native.v] eq ""} {
+      add_files -norecurse [list [file join $repo pico pico_native.v] [file join $repo picorv32 picorv32.v]]
+      update_compile_order -fileset sources_1
+    }
+    set picorv32 [ create_bd_cell -type module -reference pico_native picorv32 ]
+    set_property -dict [ list \
+     CONFIG.PROGADDR_RESET {0xC0000000} \
+     CONFIG.STACKADDR {0xC0002000} \
+   ] $picorv32
+  } else {
   set picorv32 [ create_bd_cell -type ip -vlnv cliffordwolf:ip:picorv32_axi:1.0 picorv32 ]
   set_property -dict [ list \
    CONFIG.COMPRESSED_ISA {true} \
@@ -86,11 +106,12 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
    CONFIG.PROGADDR_RESET {0xC0000000} \
    CONFIG.STACKADDR {0xC0002000} \
  ] $picorv32
+  }
 
   # Create instance: riscvAxiInterconnect, and set properties
   set riscvAxiInterconnect [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect:2.1 riscvAxiInterconnect ]
   set_property -dict [ list \
-   CONFIG.NUM_MI {3} \
+   CONFIG.NUM_MI [expr {$native ? 2 : 3}] \
  ] $riscvAxiInterconnect
 
   # Create instance: psBramController, and set properties
@@ -114,12 +135,14 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
  ] $riscvBram
 
   # Create instance: riscvBramController, and set properties
+  if {!$native} {
   set riscvBramController [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl:4.1 riscvBramController ]
   set_property -dict [ list \
    CONFIG.ECC_TYPE {0} \
    CONFIG.PROTOCOL {AXI4LITE} \
    CONFIG.SINGLE_PORT_BRAM {1} \
  ] $riscvBramController
+  }
 
   # Create instance: riscvReset, and set properties
   set riscvReset [ create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 riscvReset ]
@@ -132,21 +155,33 @@ proc create_hier_cell_pico_processor { parentCell nameHier } {
   # Create interface connections
   connect_bd_intf_net -intf_net Conn2 [get_bd_intf_pins S_AXI_MEM] [get_bd_intf_pins psBramController/S_AXI]
   connect_bd_intf_net -intf_net picorv32_mem_axi [get_bd_intf_pins picorv32/mem_axi] [get_bd_intf_pins riscvAxiInterconnect/S00_AXI]
+  connect_bd_intf_net -intf_net psBramController_BRAM_PORTA [get_bd_intf_pins psBramController/BRAM_PORTA] [get_bd_intf_pins riscvBram/BRAM_PORTB]
+  if {$native} {
+  connect_bd_intf_net -intf_net riscvAxiInterconnect_M00_AXI [get_bd_intf_pins riscvAxiInterconnect/M00_AXI] [get_bd_intf_pins M_AXI_DDR]
+  connect_bd_intf_net -intf_net riscvAxiInterconnect_M01_AXI [get_bd_intf_pins riscvAxiInterconnect/M01_AXI] [get_bd_intf_pins M_AXI_PERIPH]
+  connect_bd_intf_net -intf_net picorv32_pcpi [get_bd_intf_pins picorv32/pcpi] [get_bd_intf_pins PCPI]
+  connect_bd_intf_net -intf_net picorv32_bram [get_bd_intf_pins picorv32/bram] [get_bd_intf_pins riscvBram/BRAM_PORTA]
+  } else {
   connect_bd_intf_net -intf_net riscvAxiInterconnect_M00_AXI [get_bd_intf_pins riscvAxiInterconnect/M00_AXI] [get_bd_intf_pins riscvBramController/S_AXI]
   connect_bd_intf_net -intf_net riscvAxiInterconnect_M01_AXI [get_bd_intf_pins riscvAxiInterconnect/M01_AXI] [get_bd_intf_pins M_AXI_DDR]
   connect_bd_intf_net -intf_net picorv32_pcpi [get_bd_intf_pins picorv32/ip_pcpi] [get_bd_intf_pins PCPI]
   connect_bd_intf_net -intf_net riscvAxiInterconnect_M02_AXI [get_bd_intf_pins riscvAxiInterconnect/M02_AXI] [get_bd_intf_pins M_AXI_PERIPH]
-  connect_bd_intf_net -intf_net psBramController_BRAM_PORTA [get_bd_intf_pins psBramController/BRAM_PORTA] [get_bd_intf_pins riscvBram/BRAM_PORTB]
   connect_bd_intf_net -intf_net riscvBramController_BRAM_PORTA [get_bd_intf_pins riscvBram/BRAM_PORTA] [get_bd_intf_pins riscvBramController/BRAM_PORTA]
+  }
 
   # Create port connections
   connect_bd_net -net aux_reset_in_1 [get_bd_pins riscv_resetn] [get_bd_pins riscvReset/aux_reset_in]
   connect_bd_net -net clk_in1_1 [get_bd_pins s_axi_aclk] [get_bd_pins psBramController/s_axi_aclk]
   connect_bd_net -net ext_reset_in_1 [get_bd_pins por_resetn] [get_bd_pins riscvReset/ext_reset_in]
   connect_bd_net -net picorv32_axi_0_trap [get_bd_pins irq] [get_bd_pins picorv32/trap]
+  if {$native} {
+  connect_bd_net -net riscvReset_peripheral_aresetn [get_bd_pins picorv32/resetn] [get_bd_pins riscvReset/peripheral_aresetn] [get_bd_pins riscvAxiInterconnect/S00_ARESETN] [get_bd_pins riscvAxiInterconnect/M00_ARESETN] [get_bd_pins riscvAxiInterconnect/M01_ARESETN] [get_bd_pins periph_aresetn]
+  connect_bd_net -net riscv_clk_1subprocessorClk [get_bd_pins riscv_clk] [get_bd_pins picorv32/clk] [get_bd_pins riscvReset/slowest_sync_clk] [get_bd_pins riscvAxiInterconnect/ACLK] [get_bd_pins riscvAxiInterconnect/S00_ACLK] [get_bd_pins riscvAxiInterconnect/M00_ACLK] [get_bd_pins riscvAxiInterconnect/M01_ACLK]
+  } else {
   connect_bd_net -net riscvReset_peripheral_aresetn [get_bd_pins picorv32/resetn] [get_bd_pins riscvBramController/s_axi_aresetn] [get_bd_pins riscvReset/peripheral_aresetn] [get_bd_pins riscvAxiInterconnect/S00_ARESETN] [get_bd_pins riscvAxiInterconnect/M00_ARESETN] [get_bd_pins riscvAxiInterconnect/M01_ARESETN] [get_bd_pins riscvAxiInterconnect/M02_ARESETN] [get_bd_pins periph_aresetn]
-  connect_bd_net -net riscvReset_interconnect_aresetn [get_bd_pins riscvReset/interconnect_aresetn] [get_bd_pins riscvAxiInterconnect/ARESETN]
   connect_bd_net -net riscv_clk_1subprocessorClk [get_bd_pins riscv_clk] [get_bd_pins picorv32/clk] [get_bd_pins riscvBramController/s_axi_aclk] [get_bd_pins riscvReset/slowest_sync_clk] [get_bd_pins riscvAxiInterconnect/ACLK] [get_bd_pins riscvAxiInterconnect/S00_ACLK] [get_bd_pins riscvAxiInterconnect/M00_ACLK] [get_bd_pins riscvAxiInterconnect/M01_ACLK] [get_bd_pins riscvAxiInterconnect/M02_ACLK]
+  }
+  connect_bd_net -net riscvReset_interconnect_aresetn [get_bd_pins riscvReset/interconnect_aresetn] [get_bd_pins riscvAxiInterconnect/ARESETN]
   connect_bd_net -net s_axi_aresetn_1 [get_bd_pins s_axi_aresetn] [get_bd_pins psBramController/s_axi_aresetn]
 
   # Restore current instance

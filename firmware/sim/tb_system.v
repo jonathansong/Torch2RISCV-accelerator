@@ -70,6 +70,30 @@ module tb_system;
     wire        pcpi_valid, pcpi_wr, pcpi_wait, pcpi_ready;   // CPU <-> sa_unit
     wire [31:0] pcpi_insn, pcpi_rs1, pcpi_rs2, pcpi_rd;
 
+`ifdef PICO_NATIVE
+    // the core on its native interface (rtl/pico/pico_native.v, the ITCM plan's T0b): the
+    // program BRAM through the router's port, everything else through the adapter's AXI
+    wire        nb_en;
+    wire [3:0]  nb_we;
+    wire [31:0] nb_addr, nb_din;
+    reg  [31:0] nb_dout;
+    pico_native #(.PROGADDR_RESET (32'hC000_0000), .STACKADDR (32'hC000_2000)) cpu (
+        .clk(clk), .resetn(resetn), .trap(trap),
+        .mem_axi_awvalid(c_awvalid), .mem_axi_awready(c_awready),
+        .mem_axi_awaddr(c_awaddr),   .mem_axi_awprot(c_awprot),
+        .mem_axi_wvalid(c_wvalid),   .mem_axi_wready(c_wready),
+        .mem_axi_wdata(c_wdata),     .mem_axi_wstrb(c_wstrb),
+        .mem_axi_bvalid(c_bvalid),   .mem_axi_bready(c_bready), .mem_axi_bresp(2'b00),
+        .mem_axi_arvalid(c_arvalid), .mem_axi_arready(c_arready),
+        .mem_axi_araddr(c_araddr),   .mem_axi_arprot(c_arprot),
+        .mem_axi_rvalid(c_rvalid),   .mem_axi_rready(c_rready),
+        .mem_axi_rdata(c_rdata),     .mem_axi_rresp(2'b00),
+        .bram_clk(), .bram_rst(), .bram_en(nb_en), .bram_we(nb_we), .bram_addr(nb_addr),
+        .bram_din(nb_din), .bram_dout(nb_dout),
+        .pcpi_valid(pcpi_valid), .pcpi_insn(pcpi_insn), .pcpi_rs1(pcpi_rs1), .pcpi_rs2(pcpi_rs2),
+        .pcpi_wr(pcpi_wr), .pcpi_rd(pcpi_rd), .pcpi_wait(pcpi_wait), .pcpi_ready(pcpi_ready)
+    );
+`else
     picorv32_axi #(
         .COMPRESSED_ISA (1), .ENABLE_MUL (1), .ENABLE_DIV (1), .ENABLE_PCPI (1),
         .PROGADDR_RESET (32'hC000_0000), .STACKADDR (32'hC000_2000)
@@ -88,6 +112,8 @@ module tb_system;
         .pcpi_wr(pcpi_wr), .pcpi_rd(pcpi_rd), .pcpi_wait(pcpi_wait), .pcpi_ready(pcpi_ready),
         .irq(32'b0)
     );
+
+`endif
 
     // ------------------------------------ address decode: BRAM vs CSR
     // PicoRV32 keeps awaddr/araddr stable for the whole transaction.
@@ -124,6 +150,17 @@ module tb_system;
     reg [3:0]  w_strb;
     integer    q;
 
+`ifdef PICO_NATIVE
+    // the router's port A of the program BRAM
+    integer nq;
+    always @(posedge clk)                                    // blk_mem_gen: read latency 1, read-first
+        if (nb_en) begin
+            nb_dout <= bram[nb_addr[12:2]];
+            for (nq = 0; nq < 4; nq = nq + 1)
+                if (nb_we[nq]) bram[nb_addr[12:2]][8*nq +: 8] <= nb_din[8*nq +: 8];
+        end
+`endif
+
     function in_bram(input [31:0] a);
         in_bram = a >= BRAM_BASE && a < BRAM_BASE + 4 * BRAM_WORDS;
     endfunction
@@ -144,9 +181,13 @@ module tb_system;
                     if (w_strb[q]) ddr[c_awaddr - DDR_BASE + q] = w_data[8*q +: 8];
             end else if (!in_bram(c_awaddr)) begin
                 $display("TB ERROR: CPU store to unmapped %08x", c_awaddr); errors = errors + 1;
-            end else
+            end else begin
+`ifdef PICO_NATIVE
+                $display("TB ERROR: BRAM store %08x over AXI (native router)", c_awaddr); errors = errors + 1;
+`endif
                 for (q = 0; q < 4; q = q + 1)
                     if (w_strb[q]) bram[(c_awaddr - BRAM_BASE) >> 2][8*q +: 8] <= w_data[8*q +: 8];
+            end
             br_bvalid <= 1; aw_seen <= 0; w_seen <= 0;
         end
 
@@ -162,11 +203,17 @@ module tb_system;
                     rd_pending <= 1;
                     rd_wait <= `SIM_CPU_DDR_LAT;
                 end
+            end else if (c_araddr[31:5] == 27'h600_0400) begin   // 0xC0008000: the router's counters
+                br_rdata <= 0;                                    // (no router: DECERR on the board)
+                br_rvalid <= 1;
             end else if (!in_bram(c_araddr)) begin
                 $display("TB ERROR: CPU load from unmapped %08x", c_araddr); errors = errors + 1;
                 br_rdata <= 32'hXXXXXXXX;
                 br_rvalid <= 1;
             end else begin
+`ifdef PICO_NATIVE
+                $display("TB ERROR: BRAM load %08x over AXI (native router)", c_araddr); errors = errors + 1;
+`endif
                 br_rdata <= bram[(c_araddr - BRAM_BASE) >> 2];
                 br_rvalid <= 1;
             end
@@ -426,6 +473,43 @@ module tb_system;
         end
         $display("TB %s: bandwidth test, %0d errors (simulated DDR model, not board numbers)",
                  errors ? "FAIL" : "PASS", errors);
+        $finish;
+    end
+`elsif MEMBENCH_TEST
+    // --------------------------------------------------- MEMBENCH_TEST
+    // firmware/membench: kernels of 10 instructions per iteration from the BRAM and DDR
+    // (SIM_CPU_DDR_LAT: the CPU's DDR read latency); cycles per instruction per test.
+    localparam integer MB_N = 64;
+    integer t, mb_c, mb_i;
+    reg [8*24-1:0] mb_name [0:10];
+    initial begin
+        mb_name[0] = "ALU 32-bit, code BRAM"; mb_name[1] = "ALU 32-bit, code DDR";
+        mb_name[2] = "ALU 16-bit, code BRAM"; mb_name[3] = "ALU 16-bit, code DDR";
+        mb_name[4] = "load BRAM";             mb_name[5] = "load DDR";
+        mb_name[6] = "store BRAM";            mb_name[7] = "store DDR";
+        mb_name[8] = "PCPI, code BRAM";       mb_name[9] = "PCPI, code DDR";
+        mb_name[10] = "load DDR, code DDR";
+        for (i = 0; i < DDR_BYTES; i = i + 1) ddr[i] = 0;
+        for (i = 0; i < BRAM_WORDS; i = i + 1) bram[i] = 0;
+        $readmemh("fw.hex", bram);
+        bram[MBOX + 1] = DDR_BASE;                       // MB_DDR
+        bram[MBOX + 2] = MB_N;                           // MB_ITERS
+        repeat (20) @(posedge clk);
+        resetn <= 1;
+        cycles = 0;
+        while (!trap && cycles < 4000000) begin @(posedge clk); cycles = cycles + 1; end
+        repeat (5) @(posedge clk);
+        if (bram[MBOX] !== 32'h600D600D) begin $display("TB ERROR: mailbox status %08x", bram[MBOX]); errors = errors + 1; end
+        if (bram[MBOX + 4] !== 11) begin $display("TB ERROR: %0d tests ran", bram[MBOX + 4]); errors = errors + 1; end
+        $display("TB membench: router ID %08x, %0d iterations, CPU DDR read latency %0d", bram[MBOX + 3], MB_N,
+                 `SIM_CPU_DDR_LAT);
+        for (t = 0; t < 11; t = t + 1) begin
+            mb_c = bram[MBOX + 8 + 5 * t]; mb_i = bram[MBOX + 9 + 5 * t];
+            $display("TB   %0s: %0d cycles, %0d instructions, %0d.%02d cycles/instruction; local %0d, AXI %0d, AXI wait %0d",
+                     mb_name[t], mb_c, mb_i, mb_c / (mb_i ? mb_i : 1), (100 * mb_c / (mb_i ? mb_i : 1)) % 100,
+                     bram[MBOX + 10 + 5 * t], bram[MBOX + 11 + 5 * t], bram[MBOX + 12 + 5 * t]);
+        end
+        $display("TB %s: membench, %0d errors (simulated memories, not board numbers)", errors ? "FAIL" : "PASS", errors);
         $finish;
     end
 `elsif RVB_TEST

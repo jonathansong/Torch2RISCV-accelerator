@@ -15,11 +15,16 @@ CC      := clang
 OBJCOPY := llvm-objcopy
 CFLAGS  := --target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32 -O2 -ffreestanding -fno-builtin -nostdlib \
            -Wall -I$(FW_ROOT)/include -I$(RVB) $(if $(filter ddr,$(RVB_CODE)),-DRVB_CODE_DDR)
-VIVADO_SETTINGS ?= /home/jon/Projects/Vivado/Vivado/2024.1/settings64.sh
+VIVADO_SETTINGS ?= /home/jon/Projects/Vivado2024/Vivado/2024.1/settings64.sh
 PYTHON ?= python3
 SA  := $(ROOT)/rtl/sysarray
 RTL := $(ROOT)/rtl/picorv32/picorv32.v $(wildcard $(SA)/*.v)
-SIM := $(RVB)/sim_$(RVB_CODE)
+# PICO_NATIVE=1: the core on its native interface behind rtl/pico/pico_native.v (ITCM plan T0b)
+PICO_NATIVE ?= 0
+ifeq ($(PICO_NATIVE),1)
+RTL += $(ROOT)/rtl/pico/pico_native.v
+endif
+SIM := $(RVB)/sim_$(RVB_CODE)$(if $(filter 1,$(PICO_NATIVE)),_pn)
 DDR_BYTES = $(shell sed -n 's/#define RVB_DDR_BYTES //p' $(RVB)/rvb_args.h)
 CODE_ADDR = $(shell printf '0x%x' $$((0x18000000 + $(DDR_BYTES))))
 
@@ -63,7 +68,7 @@ endif
 	cp $(RVB)/rvb_ddr.hex $(RVB)/rvb_expect.hex $(RVB)/rvb_cmp.txt $(SIM)/
 	$(PYTHON) $(SA)/sim/gen_vectors.py --out $(SIM) >/dev/null
 	cd $(SIM) && bash -c 'source $(VIVADO_SETTINGS) >/dev/null && \
-	  xvlog -i . -i $(SA) -d RVB_TEST $(if $(filter ddr,$(RVB_CODE)),-d RVB_DDR_CODE) -d SIM_D=$(SIM_D) -d SIM_DMA_W=$(SIM_DMA_W) -d SIM_GEMV=$(SIM_GEMV) \
+	  xvlog -i . -i $(SA) -d RVB_TEST $(if $(filter ddr,$(RVB_CODE)),-d RVB_DDR_CODE) $(if $(filter 1,$(PICO_NATIVE)),-d PICO_NATIVE) -d SIM_D=$(SIM_D) -d SIM_DMA_W=$(SIM_DMA_W) -d SIM_GEMV=$(SIM_GEMV) \
 	    -d SIM_DDR_BYTES=$$(( $(DDR_BYTES) + 65536 )) -d SIM_CPU_DDR_LAT=$(SIM_CPU_DDR_LAT) -d SIM_RVB_CODE=$$(( $(CODE_ADDR) )) $(RTL) $(FW_ROOT)/sim/tb_system.v >xvlog.out 2>&1 || { grep ERROR xvlog.out; exit 1; }; \
 	  xelab -debug off tb_system -s tb >xelab.out 2>&1 || { cat xelab.out; exit 1; }; \
 	  xsim tb -R' | grep -E "^(TB|ERROR|FATAL)"

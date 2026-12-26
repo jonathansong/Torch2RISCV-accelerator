@@ -17,7 +17,7 @@ CFLAGS  := --target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32 \
            -I$(FW_ROOT)/include
 LDFLAGS := -fuse-ld=lld -T $(FW_ROOT)/common/link.ld -Wl,--gc-sections
 
-VIVADO_SETTINGS ?= /home/jon/Projects/Vivado/Vivado/2024.1/settings64.sh
+VIVADO_SETTINGS ?= /home/jon/Projects/Vivado2024/Vivado/2024.1/settings64.sh
 PYTHON          ?= python3
 
 SA  := $(ROOT)/rtl/sysarray
@@ -28,7 +28,13 @@ SIM_DEFINES ?=
 SIM_D       ?= 8
 SIM_DMA_W   ?= 64
 SIM_GEMV    ?= 0
-SIM := build/sim$(SIM_D)$(if $(filter 128,$(SIM_DMA_W)),_w128)$(if $(filter 1,$(SIM_GEMV)),_gemv)
+# PICO_NATIVE=1: the core on its native interface behind rtl/pico/pico_native.v (ITCM plan T0b)
+PICO_NATIVE ?= 0
+ifeq ($(PICO_NATIVE),1)
+RTL += $(ROOT)/rtl/pico/pico_native.v
+override SIM_DEFINES += PICO_NATIVE
+endif
+SIM := build/sim$(SIM_D)$(if $(filter 128,$(SIM_DMA_W)),_w128)$(if $(filter 1,$(SIM_GEMV)),_gemv)$(if $(filter 1,$(PICO_NATIVE)),_pn)
 
 all: $(FW).bin
 

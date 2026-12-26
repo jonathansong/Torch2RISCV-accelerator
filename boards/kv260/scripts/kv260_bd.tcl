@@ -190,8 +190,11 @@ assign_bd_address -offset 0xA0020000 -range 0x00010000 -target_address_space $ps
 set rv [get_bd_addr_spaces pico_processor_0/picorv32/mem_axi]
 assign_bd_address -offset 0x00000000 -range 0x80000000 -target_address_space $rv \
     [ddr_low_seg $ps/[ps_port $::pico_port intf]] -force
-assign_bd_address -offset 0xC0000000 -range 0x00002000 -target_address_space $rv \
-    [get_bd_addr_segs pico_processor_0/riscvBramController/S_AXI/Mem0] -force
+# (::pico_native: the program BRAM is on the core's router, not in this address space)
+if {![info exists ::pico_native] || !$::pico_native} {
+    assign_bd_address -offset 0xC0000000 -range 0x00002000 -target_address_space $rv \
+        [get_bd_addr_segs pico_processor_0/riscvBramController/S_AXI/Mem0] -force
+}
 assign_bd_address -offset 0x80000000 -range 0x00001000 -target_address_space $rv [get_bd_addr_segs matmul_0/s_axi/reg0] -force
 # accelerator DMA: DDR identity-mapped (low 2 GB)
 foreach p $::dma_ports i [lsearch -all $::dma_ports *] {
