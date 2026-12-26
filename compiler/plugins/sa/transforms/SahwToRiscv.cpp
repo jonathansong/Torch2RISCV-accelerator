@@ -285,6 +285,9 @@ struct RvEmitter {
     };
     if (opc == 0x01 && isGemv()) {
       if (((word(row, 2) >> 28) & 0xF) != 3) return fail(op, "a GEMV result outside ACC (gemv_run takes ACC words)");
+      // (two rows of x, GEMV_MR = 2, w3[60:59]: gemv_run's rs2[20:19], which the
+      // runtime shims and the intrinsic do not pass yet; refused, not run as one row)
+      if ((word(row, 3) >> 59) & 3) return fail(op, "a GEMV of two rows of x (GEMV_MR = 2) on the RISC-V path");
       cfg(2, 0, bits(w[2], 48, 16));            // SA_GCFG_KBYTES
       cfg(2, 1, bits(w[3], 0, 32));             // SA_GCFG_PITCH
       cfg(2, 2, bits(w[3], 34, 16));            // SA_GCFG_XWORD
