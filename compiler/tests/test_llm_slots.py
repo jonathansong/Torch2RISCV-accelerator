@@ -17,6 +17,12 @@ must give the same bytes:
   S5  a third session: BUSY; a session given twice: INVALID_ARG;
   S6  (timing, --time N) N decode steps of each session alone (main, main_1)
       against N decode2 steps of both: the wall time per step and per token.
+  S7  (profile, --profile N, run with SA_PROFILE=1 or batch in the environment)
+      after fresh prefills of 5 and 3 tokens, N main steps on slot 0, then
+      (slot 0 prefilled again) N decode2 steps: libsa_llm's per-export device
+      profile of each (SA_PROFILE_PERF=<csv>: sections "main", "decode2"), the
+      device time per step against the wall time. --only-profile skips S1-S4;
+      --trace FILE (the simulator) traces the commands for perf_model.py.
 
     test_llm_slots.py --dir build/hfgen/g1_s2 [--steps 4]          # the simulator
     test_llm_slots.py --board --bundle DIR --lib DIR/libsa_llm.so --time 32
@@ -108,6 +114,37 @@ class Slots:
         self.check("reset", self.L.sa_llm_reset(s))
 
 
+def profile(E, a, b, xp, yq, n, rng, n_vocab):
+    """S7: the device profile of n main steps and of n decode2 steps."""
+    L = E.L
+    L.sa_llm_profile_report.argtypes = [ctypes.c_double, ctypes.c_char_p]
+    L.sa_llm_profile_totals.argtypes = [ctypes.POINTER(ctypes.c_uint64)] * 3
+    mode = os.environ.get("SA_PROFILE")
+    print(f"S7 profile, {n} steps each (after prefills of {len(xp)} and {len(yq)}), SA_PROFILE={mode}:")
+    Z = [int(t) for t in rng.integers(1, n_vocab, 2 * n)]
+    for s, t in ((a, xp), (b, yq)):
+        E.reset(s)
+        E.eval(s, t)
+
+    def phase(label, step):
+        L.sa_llm_profile_reset()
+        t1 = time.perf_counter()
+        for i in range(n):
+            step(i)
+        wall = (time.perf_counter() - t1) / n
+        nd, cyc, ns = (ctypes.c_uint64() for _ in range(3))
+        L.sa_llm_profile_totals(ctypes.byref(nd), ctypes.byref(cyc), ctypes.byref(ns))
+        print(f"== {label}: wall {1e3 * wall:.2f} ms per step; {nd.value / n:.1f} "
+              f"{'lists' if mode == 'batch' else 'dispatches'}, device {cyc.value / n / 1e3:.0f} k cycles, "
+              f"submissions (host) {ns.value / n / 1e6:.2f} ms per step")
+        L.sa_llm_profile_report(n, label.encode())
+
+    phase("main", lambda i: E.eval(a, [Z[i]]))
+    E.reset(a)
+    E.eval(a, xp)
+    phase("decode2", lambda i: E.batch([a, b], [Z[n + i], Z[n + i]]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dir", help="hf_generic --slots 2 export, compiled (sa.vmfb, sa_packed.irpa): staged "
@@ -124,6 +161,9 @@ def main():
     ap.add_argument("--mb", type=int, default=1100)
     ap.add_argument("--steps", type=int, default=4, help="decode2 steps (S3)")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--profile", type=int, default=0, help="S7: profiled steps of main and of decode2 (0: none)")
+    ap.add_argument("--only-profile", action="store_true", help="skip S1-S4 (and S6)")
+    ap.add_argument("--trace", help="the simulator's command trace (sa_sim_server.py --trace)")
     args = ap.parse_args()
     if args.bundle:
         bundle = args.bundle
@@ -136,7 +176,7 @@ def main():
     Y = [int(t) for t in rng.integers(1, args.n_vocab, q + k)]
     sim = None
     if not args.board:
-        sim = TE.Sim(args.d, args.mb)
+        sim = TE.Sim(args.d, args.mb, ("--trace", args.trace) if args.trace else ())
         os.environ["SA_SIM_SOCKET"] = sim.sock
     t0 = time.time()
     ok = True
@@ -147,65 +187,68 @@ def main():
         E.session(want=8)                           # S5: BUSY
         E.batch([a, a], [X[0], X[0]], want=1)       # S5: INVALID_ARG
 
-        def ref(s, seq):
-            out = [E.eval(s, [t]) for t in seq]
-            E.reset(s)
-            return out
-        RX, RY = ref(a, X), ref(a, Y)
-        print(f"reference: {len(RX)} + {len(RY)} decode steps on slot 0 ({time.time() - t0:.0f} s)")
+        if not args.only_profile:
+            def ref(s, seq):
+                out = [E.eval(s, [t]) for t in seq]
+                E.reset(s)
+                return out
+            RX, RY = ref(a, X), ref(a, Y)
+            print(f"reference: {len(RX)} + {len(RY)} decode steps on slot 0 ({time.time() - t0:.0f} s)")
 
-        def same(what, got, want):
-            nonlocal ok
-            eq = got.tobytes() == want.tobytes()
-            ok &= eq
-            print(f"  {what}: {'bit-exact' if eq else 'DIFFER, max |diff| %.4g' % np.abs(got - want).max()}")
-        R1 = ref(b, Y)                                                  # S1
-        print("S1 slot 1 alone, decode only:")
-        same(f"{len(R1)} steps", np.stack(R1), np.stack(RY))
-        print(f"S2 prefill (X {p} tokens on slot 0, Y {q} on slot 1):")
-        same("slot 0", E.eval(a, X[:p]), RX[p - 1])
-        same("slot 1", E.eval(b, Y[:q]), RY[q - 1])
-        print(f"S3 decode2, {k} steps:")
-        for t in range(k - 1):
-            o = E.batch([a, b], [X[p + t], Y[q + t]])
-            same(f"step {t}, row X", o[0], RX[p + t])
-            same(f"step {t}, row Y", o[1], RY[q + t])
-        # the last step with the sessions in the other order (rows follow the slots, not the argument order)
-        o = E.batch([b, a], [Y[q + k - 1], X[p + k - 1]])
-        same(f"step {k - 1} (sessions reversed), row Y", o[0], RY[q + k - 1])
-        same(f"step {k - 1} (sessions reversed), row X", o[1], RX[p + k - 1])
-        print("S4 a batch of one session:")
-        E.reset(a)
-        E.eval(a, X[:p])
-        same("slot 0", E.batch([a], [X[p]])[0], RX[p])
-        if args.time:
-            n = args.time
-            Z = [int(t) for t in rng.integers(1, args.n_vocab, 3 * n)]
-            print(f"S6 timing, {n} steps each (after prefills of {p} and {q}):")
+            def same(what, got, want):
+                nonlocal ok
+                eq = got.tobytes() == want.tobytes()
+                ok &= eq
+                print(f"  {what}: {'bit-exact' if eq else 'DIFFER, max |diff| %.4g' % np.abs(got - want).max()}")
+            R1 = ref(b, Y)                                                  # S1
+            print("S1 slot 1 alone, decode only:")
+            same(f"{len(R1)} steps", np.stack(R1), np.stack(RY))
+            print(f"S2 prefill (X {p} tokens on slot 0, Y {q} on slot 1):")
+            same("slot 0", E.eval(a, X[:p]), RX[p - 1])
+            same("slot 1", E.eval(b, Y[:q]), RY[q - 1])
+            print(f"S3 decode2, {k} steps:")
+            for t in range(k - 1):
+                o = E.batch([a, b], [X[p + t], Y[q + t]])
+                same(f"step {t}, row X", o[0], RX[p + t])
+                same(f"step {t}, row Y", o[1], RY[q + t])
+            # the last step with the sessions in the other order (rows follow the slots, not the argument order)
+            o = E.batch([b, a], [Y[q + k - 1], X[p + k - 1]])
+            same(f"step {k - 1} (sessions reversed), row Y", o[0], RY[q + k - 1])
+            same(f"step {k - 1} (sessions reversed), row X", o[1], RX[p + k - 1])
+            print("S4 a batch of one session:")
             E.reset(a)
-            E.reset(b)
             E.eval(a, X[:p])
-            E.eval(b, Y[:q])
-            tm = {}
-            t1 = time.perf_counter()
-            for i in range(n):
-                E.eval(a, [Z[i]])
-            tm["slot 0 alone (main)"] = time.perf_counter() - t1
-            t1 = time.perf_counter()
-            for i in range(n):
-                E.eval(b, [Z[n + i]])
-            tm["slot 1 alone (main_1)"] = time.perf_counter() - t1
-            t1 = time.perf_counter()
-            for i in range(n):
-                E.batch([a, b], [Z[2 * n + i], Z[2 * n + i]])
-            tm["both (decode2)"] = time.perf_counter() - t1
-            for name, sec in tm.items():
-                toks = 2 * n if name.startswith("both") else n
-                print(f"  {name}: {1e3 * sec / n:.2f} ms per step, {1e3 * sec / toks:.2f} ms per token")
-            one = (tm["slot 0 alone (main)"] + tm["slot 1 alone (main_1)"]) / (2 * n)
-            two = tm["both (decode2)"] / n
-            print(f"  decode2 step / single step: {two / one:.3f} (two tokens per step: "
-                  f"{2 * one / two:.2f}x the tokens per second)")
+            same("slot 0", E.batch([a], [X[p]])[0], RX[p])
+            if args.time:
+                n = args.time
+                Z = [int(t) for t in rng.integers(1, args.n_vocab, 3 * n)]
+                print(f"S6 timing, {n} steps each (after prefills of {p} and {q}):")
+                E.reset(a)
+                E.reset(b)
+                E.eval(a, X[:p])
+                E.eval(b, Y[:q])
+                tm = {}
+                t1 = time.perf_counter()
+                for i in range(n):
+                    E.eval(a, [Z[i]])
+                tm["slot 0 alone (main)"] = time.perf_counter() - t1
+                t1 = time.perf_counter()
+                for i in range(n):
+                    E.eval(b, [Z[n + i]])
+                tm["slot 1 alone (main_1)"] = time.perf_counter() - t1
+                t1 = time.perf_counter()
+                for i in range(n):
+                    E.batch([a, b], [Z[2 * n + i], Z[2 * n + i]])
+                tm["both (decode2)"] = time.perf_counter() - t1
+                for name, sec in tm.items():
+                    toks = 2 * n if name.startswith("both") else n
+                    print(f"  {name}: {1e3 * sec / n:.2f} ms per step, {1e3 * sec / toks:.2f} ms per token")
+                one = (tm["slot 0 alone (main)"] + tm["slot 1 alone (main_1)"]) / (2 * n)
+                two = tm["both (decode2)"] / n
+                print(f"  decode2 step / single step: {two / one:.3f} (two tokens per step: "
+                      f"{2 * one / two:.2f}x the tokens per second)")
+        if args.profile:
+            profile(E, a, b, X[:p], Y[:q], args.profile, rng, args.n_vocab)
         E.L.sa_llm_session_destroy(a)
         E.L.sa_llm_session_destroy(b)
         E.L.sa_llm_close(E.e)

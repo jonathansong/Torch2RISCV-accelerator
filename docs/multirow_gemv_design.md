@@ -31,7 +31,7 @@ Order (changed from the plan: the software path before the RTL):
 | G1 | B = 2 on today's hardware: export, two KV slots, Engine API, small-M lowering by serial GEMV | logits of both sequences byte-equal with two single runs; ARM time split per step / per sequence measured |
 | G2 | MR = 2 RTL (§4), funcsim, ISA / CAPS / loader | unit and system tests; OOC timing |
 | G3 | the compiler emits `rows = 2`; kernel selection | golden corpus unchanged for M = 1; dispatch_check |
-| G4 | board: overlay, bwtest, the two-sequence models | bit-exact; measured against §3 (§4.6: bit-exact, 1.26×) |
+| G4 | board: overlay, bwtest, the two-sequence models | bit-exact; measured against §3 (§4.6: bit-exact, 1.26×; the model corrected) |
 | G5+ | paged KV, serving; long-context attention (§3.6) | separate designs |
 
 ## 2. Baseline facts checked in the code
@@ -255,7 +255,8 @@ Two-slot SmolLM2 (`build/hfgen/g3_mr2`, `--slots 2`, D = 16, 4 ports):
 | `decode2`, MR = 1 (§5.3) | 4,068 | 5.80M | 274.1 MB | 1.01× |
 | `decode2`, MR = 2 | 2,304 | 3.71M | 138.8 MB | 1.58× |
 
-(Per step from the sim's trace, through `perf_model.py`. The GEMV commands
+(Per step from the sim's trace, through `perf_model.py` at `Arch`'s defaults,
+4 ports of 16 B / cycle and uncalibrated VE: an error, corrected in §4.6. The GEMV commands
 left at one row under MR = 2 include the attention's p · V.) Oracle: decode2's and the two-row prefill dispatches, 66,
 OK at t = 16, t = 32 dirty and pos 0; S1–S4 byte-equal on the sim. The 1.58×
 is in the range the plan expected (1.4–1.7×); the board measurement is §4.6.
@@ -275,16 +276,52 @@ the sim. S6, 32 steps each after prefills of 5 and 3 tokens:
 | `decode2`, MR = 1, stage 4 overlay (§5.3) | 61.5 | 30.7 | 0.88× | 6.59M |
 
 The two-row unit takes decode2 from 61.5 to 42.68 ms per step: two tokens now
-cost 1.58 single steps. This is short of the model's 1.26 single steps
-(1.58× the tokens per second). Measured against the model at 100 MHz, `main`
-runs 8% under it (26.98 ms against 29.4 ms) and decode2 15% over it (42.68 ms
-against 37.1 ms), so about 8 ms of each decode2 step is not in the model. (The
-MR = 1 row is the earlier build, without the per-row attention and FFN fusion;
-the 5.80M build was not run on the board.) The next step is a per-dispatch
-profile of decode2 on the board, set against the trace, to find where those
-8 ms go: candidates are the commands of two rows (the accumulator write-back
-of 2·S strips, the x load of [2, K]), the per-row dispatches of attention and
-the epilogue, and host time per step.
+cost 1.58 single steps, against the 1.26 that §4.5's model gave.
+
+**Profile** (test_llm_slots.py S7, `board_profile.sh` in the bundle; the
+simulator's trace of the same steps in `build/perfmodel/g4`;
+`compiler/tests/slots_profile_compare.py`). Pass 1 submits the steps as in
+service (`SA_PROFILE=batch`, 32 steps); pass 2 one list per dispatch with the
+event counters (2 steps, the trace's steps):
+
+| per step (pass 1) | wall | device | rest of the runtime | lists |
+|---|---:|---:|---:|---:|
+| `main` | 26.92 ms | 20.52 ms (2.052M) | 6.40 ms | 1 |
+| `decode2` | 41.35 ms | 31.65 ms (3.165M) | 9.70 ms | 3 |
+| ratio | 1.54 | 1.54 | 1.52 | |
+
+The submissions (list build, ring, wait) take the device time and almost
+nothing more; the rest is the runtime outside them (the module's VM, command
+buffer recording of 548 or 728 dispatches, the logits). Device and host grow
+alike: the gap is not one of them.
+
+The model was wrong, not the unit. §4.5's figures used `perf_model.Arch`'s
+defaults at 4 ports (64 B / cycle, uncalibrated VE), which doubles the weight
+stream's time and so overstates what sharing it saves. With G0's settings
+(§3: 128 B / cycle, `qwen3g_cal.json`; 400 cycles per list) against pass 2:
+
+| per step (pass 2, one list per dispatch) | model | board | decode2 / main |
+|---|---:|---:|---:|
+| `main` | 2.405M | 2.122M | |
+| `decode2` | 3.843M | 3.243M | model 1.60, board 1.53 |
+
+Per kind, board main → decode2 (cycles per step; LD busy, VE busy):
+
+| | main | decode2 | ratio | LD busy | VE busy |
+|---|---:|---:|---:|---|---|
+| Linear (GEMV, 181 dispatches) | 1,487k | 2,096k | 1.41 | 1,250k → 1,310k | 403k → 880k |
+| decode attention (30 → 60) | 326k | 549k | 1.68 | | 270k → 435k |
+| norms, elementwise, rest | 309k | 597k | 1.93 | | |
+
+The weights stream once (LD busy +5%); what doubles is the work per row: the
+Linear epilogues' VE (quantize, gating, 2.2×), attention, norms. A Linear
+export is no longer bound by its stream alone: LD and VE busy add up to about
+its time (2,190k against 2,096k), so the two rows' VE work runs mostly beside
+the stream rather than under it. Corrected, B = 2 at short context gives
+about 1.3× (board 1.30× in pass 1, 1.26× in S6), not 1.58×. The next steps
+for two sequences are on that per-row work: the epilogue's VE commands for both
+rows as one (half the per-command cost), overlapping them with the stream of the
+next group, and the runtime's 9.7 ms (728 dispatches recorded per step, 3 lists).
 
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 

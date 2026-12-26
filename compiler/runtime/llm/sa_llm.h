@@ -88,6 +88,16 @@ SA_LLM_API uint32_t sa_llm_n_past(const sa_llm_session_t* s);
 SA_LLM_API const char* sa_llm_last_error(const sa_llm_engine_t* e);
 SA_LLM_API const char* sa_llm_status_name(sa_llm_status_t status);
 
+// Diagnostics (local engine; no-ops in libsa_llm_remote). With SA_PROFILE set
+// in the environment the device context counts, per export, the dispatches,
+// device cycles and host time of the submissions (SA_PROFILE=batch: per list).
+// _reset clears the counts; _report prints them to stdout divided by per_step
+// (with SA_PROFILE_PERF=<csv> also appends the raw sums as section |label|);
+// _totals gives the sums since the last reset (each pointer may be NULL).
+SA_LLM_API void sa_llm_profile_reset(void);
+SA_LLM_API void sa_llm_profile_report(double per_step, const char* label);
+SA_LLM_API void sa_llm_profile_totals(uint64_t* dispatches, uint64_t* cycles, uint64_t* host_ns);
+
 #ifdef __cplusplus
 }
 #endif

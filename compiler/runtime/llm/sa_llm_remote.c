@@ -257,6 +257,18 @@ static sa_llm_status_t take_result(sa_llm_engine_t* e, const char* p, uint32_t l
 
 SA_LLM_API uint32_t sa_llm_abi_version(void) { return SA_LLM_ABI_VERSION; }
 
+// Diagnostics of the local engine only (sa_llm.h): no device context here.
+SA_LLM_API void sa_llm_profile_reset(void) {}
+SA_LLM_API void sa_llm_profile_report(double per_step, const char* label) {
+  (void)per_step;
+  (void)label;
+}
+SA_LLM_API void sa_llm_profile_totals(uint64_t* dispatches, uint64_t* cycles, uint64_t* host_ns) {
+  if (dispatches) *dispatches = 0;
+  if (cycles) *cycles = 0;
+  if (host_ns) *host_ns = 0;
+}
+
 SA_LLM_API const char* sa_llm_status_name(sa_llm_status_t s) {
   static const char* names[] = {"OK",           "INVALID_ARG",  "CONTEXT_FULL", "INCOMPATIBLE", "DEVICE_ERROR",
                                 "DEVICE_LOST",  "DISCONNECTED", "CANCELLED",    "BUSY"};

@@ -25,12 +25,29 @@
 #include "iree/base/tooling/flags.h"
 #include "iree/modules/hal/types.h"
 #include "sa_llm_internal.h"
+#include "sa_context.h"
 
 #define SA_LLM_LOCK_PATH "/tmp/sa_llm_device.lock"
 
 static bool sa_llm_opened = false;  // one engine per process (the device context is a singleton)
 
 uint32_t sa_llm_abi_version(void) { return SA_LLM_ABI_VERSION; }
+
+void sa_llm_profile_reset(void) { sa_context_profile_reset(); }
+
+void sa_llm_profile_report(double per_step, const char* label) {
+  fflush(stdout);
+  sa_context_profile_report(stdout, per_step, label);
+  fflush(stdout);
+}
+
+void sa_llm_profile_totals(uint64_t* dispatches, uint64_t* cycles, uint64_t* host_ns) {
+  uint64_t n = 0, c = 0, h = 0;
+  sa_context_profile_totals(&n, &c, &h);
+  if (dispatches) *dispatches = n;
+  if (cycles) *cycles = c;
+  if (host_ns) *host_ns = h;
+}
 
 const char* sa_llm_status_name(sa_llm_status_t s) {
   static const char* names[] = {"OK",           "INVALID_ARG", "CONTEXT_FULL", "INCOMPATIBLE", "DEVICE_ERROR",

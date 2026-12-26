@@ -106,10 +106,10 @@ def bundle_args(bundle, prefill=True):
 class Sim:
     """A simulator server for one process (--once)."""
 
-    def __init__(self, d, mb):
+    def __init__(self, d, mb, extra=()):
         self.sock = os.path.join(tempfile.gettempdir(), f"sa_llm_engine_{os.getpid()}_{time.monotonic_ns()}.sock")
         self.p = subprocess.Popen([sys.executable, os.path.join(ROOT, "compiler/sim/sa_sim_server.py"), "--d", str(d),
-                                   "--mb", str(mb), "--socket", self.sock, "--once"],
+                                   "--mb", str(mb), "--socket", self.sock, "--once", *extra],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             if os.path.exists(self.sock):
