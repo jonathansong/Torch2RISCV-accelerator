@@ -322,6 +322,9 @@ about 1.3× (board 1.30× in pass 1, 1.26× in S6), not 1.58×. The next steps
 for two sequences are on that per-row work: the epilogue's VE commands for both
 rows as one (half the per-command cost), overlapping them with the stream of the
 next group, and the runtime's 9.7 ms (728 dispatches recorded per step, 3 lists).
+The VE side was studied further in `docs/ve_pipeline_design.md` (most VE work
+is dependent chains; pipelining plus interleaving about −5%, with an A operand
+from local memory about −8% for decode2, model).
 
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 

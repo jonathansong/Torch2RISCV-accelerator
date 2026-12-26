@@ -75,6 +75,10 @@ class Arch:
     ooo: bool = False           # H2: a blocked command does not block later independent ones (per-engine windows)
     gemv_ports: int = 2         # LD mode GEMV (K2b streaming unit): 16 B / cycle per read port
     gemv_wscale: float = 1.0    # GEMV weight bytes scale (W4A8: 1 / 2)
+    ve_pipe: int = 0            # VE takes the next command once the previous one's reads are issued, unless
+                                # their address ranges conflict (the fixed cost b then overlaps it): 1 any
+                                # commands, 2 only a stream-mode command after a stream-mode one (fp, no
+                                # EXP / RECIP / RSQRT / REDUCE), 0 off
 
 
 def field(x, lo, n):
@@ -275,6 +279,7 @@ def run_list(arch, cmds, gemv=False):
     t_disp = 0.0                            # last dispatch
     disp_hist = []
     last_done = 0.0
+    ve_prev = None                          # ve_pipe: (command, done) of the last VE command
     for i, c in enumerate(cmds):
         tf = c.n * arch.f_desc
         if len(disp_hist) >= 10:            # input FIFO (8) + d1 + d2
@@ -313,6 +318,13 @@ def run_list(arch, cmds, gemv=False):
             start = max(t + 1, eng_free[e] - arch.ld_lat)
         done = start + cy
         eng_free[e] = done
+        if c.op == OP_VE and arch.ve_pipe:
+            stream = arch.ve_pipe == 1 or (c.kind == 2 and ve_prev is not None and ve_prev[0].kind == 2)
+            if ve_prev and (conflict(ve_prev[0], c) or not stream):   # wait for the previous one's writes
+                start = max(start, ve_prev[1])
+                done = start + cy
+            eng_free[e] = done - arch.ve_b[c.kind]  # the next independent command issues after these reads
+            ve_prev = (c, done)
         if c.op == OP_EX:                    # the drain overlaps the next command's streaming
             done += 2 * arch.d
         busy[e] += cy
@@ -361,6 +373,13 @@ def run_list_ooo(arch, cmds, gemv=False, window=16):
             start = max(t + 1, eng_free[e] - arch.ld_lat)
         done = start + cy
         eng_free[e] = done
+        if c.op == OP_VE and arch.ve_pipe:
+            stream = arch.ve_pipe == 1 or (c.kind == 2 and ve_prev is not None and ve_prev[0].kind == 2)
+            if ve_prev and (conflict(ve_prev[0], c) or not stream):   # wait for the previous one's writes
+                start = max(start, ve_prev[1])
+                done = start + cy
+            eng_free[e] = done - arch.ve_b[c.kind]  # the next independent command issues after these reads
+            ve_prev = (c, done)
         last_start[e] = start
         if c.op == OP_EX:
             done += 2 * arch.d
