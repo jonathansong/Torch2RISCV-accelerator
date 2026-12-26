@@ -26,6 +26,9 @@ def line(i, w):
     M = 0xFFFFFFFF
     if op in (1, 2):
         body = f"ddr={w[1] & M:#x} la={w[2] & M:#x} rows={(w[2] >> 32) & 0xFFFF} rb={w[2] >> 48} pitch={w[3] & M}"
+        if op == 1 and (w[3] >> 32) & 3 == 2:      # mode GEMV: x word, C step, accumulate, rows of x, row pitch
+            body += (f" GEMV x={(w[3] >> 34) & 0xFFFF:#x} cstep={(w[3] >> 50) & 0xFF}{' acc' if (w[3] >> 58) & 1 else ''}"
+                     f" m={((w[3] >> 59) & 3) + 1}" + (f" rpitch={w[4] & 0xFFFF}" if w[4] & 0xFFFF else ""))
     elif op == 3:
         body = (f"a={w[1] & 0xFFFF:#x} b={(w[1] >> 16) & 0xFFFF:#x} c={(w[1] >> 32) & 0xFFFF:#x} kt={(w[1] >> 48) & 0xFFF}"
                 f"{' acc' if (w[1] >> 60) & 1 else ''} rep={w[2] & 0xFFFF} bstep={(w[2] >> 16) & 0xFFFF} "

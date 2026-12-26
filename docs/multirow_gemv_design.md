@@ -369,6 +369,43 @@ On the board (same overlay; S1–S4 byte-equal):
 
 Without the bound of §5.3, Llama's two-row gated FFN is unfused: the gate / up `matmul_like_2x512x16x2048`, 32 per step, add about 0.76M cycles of VE beside a shared stream. That is the second item for this model.
 
+### 4.7 A row pitch for the GEMV results (2026-12-27)
+
+**Why.** §5.3 left the pair's gating exposed. An MR = 2 command writes its S strips of row 0, then its S strips of row 1 (`C + (m S + s) cstep`). A chunk of nc strips therefore lays out as nc / ncg groups, each holding row 0's ncg strips followed by row 1's. Every element-wise operation of the epilogue then covers one row and one group (8 strips, 128 elements) instead of one row's chunk. Llama's FFN pair had 8 groups of about 11 VE commands per chunk, against 11 for one row: the chains through the temporaries (`HAZ_VE` 6.8M of the pair's 10.9M cycles) and the in-order dispatch behind them were what remained.
+
+**The unit.** One more command field, the row pitch P (ACC words). Row 1's strip s goes to `C + P + s cstep`. P = 0 keeps the old layout.
+- Descriptor: LD w4[15:0], a word no LD used (fetched with every descriptor). Packet bits [175:160] carry it to `sa_gemv`.
+- `sa_gemv`: at the switch to row 1 the writeback address restarts from `C + P` instead of continuing. One 16-bit register and a mux, no new state.
+- `sa_sched`: the result range ends at `C + P + (S − 1) cstep`; it is checked against ACC and its bank halves feed the scoreboard, which tracks hazards per bank half, so the strips between the rows add nothing.
+- CAPS bit 29 (with GEMV_MR = 2); the loader refuses a bundle that needs it on an overlay without it. PCPI's `gemv_run` passes P = 0, since the RISC-V path does not emit two-row GEMVs yet.
+
+**The compiler.** `--iree-sa-gemv-row-pitch` (`SA_GEMV_RPITCH=1`, target configuration `gemv_rpitch`).
+- `sahl.gemv` takes acc as `[M, S, D]`, rows a static stride apart; `sahl-to-sahw` turns that stride into `gemv_rpitch` (lit `sahl_gemv_rpitch.mlir`). A contiguous `[M, S, D]` needs no pitch; a pitched one on a unit without it is refused.
+- `expandFfn` and `expandLinear`, pairs only: the chunk's accumulator is `[2, nc, D]`. The GEMV of group g writes the view `[2, ncg, D]` at strip g, row 1 nc words after row 0. The epilogue (the gating, the linear's requantization) runs once per row over the whole chunk, as one row's does. The next chunk's GEMVs are spread before the two rows' epilogues (§5.3's interleaving, with two pieces instead of 8).
+
+**Checks.**
+- RTL: `make testmr` (6 configurations): two commands put each row's 6 results contiguous; accumulate through the pitch; a pitch below the strips' span (rows interleaved); row 1 past ACC (range error). `test`, `test16`, `test128`, `testhp` pass.
+- Oracle: `llm/sa_funcsim.py` takes the field; `test_funcsim.py` gives every fourth random GEMV a pitch, plus a range error.
+- Llama's FFN pair dispatch (`matmul_like_2x512x16x2048`, nc = 64): 1,359 → 272 VE commands, 128 GEMV commands with `rpitch=64`; oracle OK (T 16 and 3, dirty, full-i8).
+- Two-slot Qwen3 and Llama (`build/hfgen/g4x/{qwen3,llama}_s2rp`, `SA_GEMV_RPITCH=1`): every paired dispatch takes the pitch except Qwen3's lm-head pair, a single group whose rows are contiguous anyway. Oracle OK on every paired dispatch (T 16, T 3 dirty; Llama also T 64 full-i8). The whole-model oracle's other failures are the oracle's (`arith.maxsi` in `slow_memcpy`; TRANSPOSE shape in decode attention at T 3), as in earlier runs. Lit, golden identical, sim slots S1–S4 bit-exact.
+
+**Overlay** `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pcpi_rp` (`picorv32.bit` md5 `f58b92e97a8571c8`): routed, setup WNS 0.191 ns, hold WHS 0.010 ns; 105,037 LUT (89.7 %, the same as `_mr2`), 99.4 % of the CLBs.
+
+**Board** (bundles `build/deploy_g4rp_{qwen3,llama}`; S1–S4 bit-exact on both):
+
+| | before (interleaved, §5.3) | row pitch |
+|---|---:|---:|
+| Llama `decode2` ms per step (S6) | 152.28 | **149.76** |
+| Llama tokens/s vs one sequence | 1.59× | **1.62×** |
+| Llama `decode2` device cycles per step | 13,797k | 13,484k |
+| Llama FFN pair, 32 calls: cycles / LD idle | 10.91M / 2.04M | 10.53M / 1.68M |
+| Llama FFN pair: VE commands / VE active / `HAZ_VE` | / 3.85M / 6.8M | 8,704 / 3.35M / 4.38M |
+| Qwen3 `decode2` ms per step (S6) | 110.34 | 110.37 |
+| Qwen3 `decode2` device cycles per step | 8,876k | 8,758k |
+| Qwen3 FFN pair, 56 calls: VE commands / VE active / LD idle | 25,760 / 2.39M / 0.72M | 9,128 / 2.20M / 0.67M |
+
+The commands went down 3× and the chains (`HAZ_VE`) by a third, but the time much less. The VE's active time hardly changed: the pair's epilogue is bounded by the fp32 VE's element throughput (two rows' gating, about 0.7 of the weight stream for Qwen3), not by the commands or their dependences. Qwen3's 1.2 ms of device time per step does not show in its wall-clock step, which is within noise of before. What is left of the pair's exposed time is the VE work itself (fewer fp32 operations per element in the gating, or more VE throughput) and the tail after the stream (the last chunk's gating, the amax and int8 output pieces of `ffnRowTail`).
+
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
 ### 5.1 What exists
@@ -529,7 +566,7 @@ G1, where the two rows are two sequences' decode rows.
 
      Device time per `decode2` step: Llama 14,370k → 13,797k cycles, Qwen3 9,393k → 8,876k.
 
-     2.0M of the pair's 10.9M cycles are still exposed. Now the VE waits on hazards (`HAZ_VE` 6.8M): each group's ten commands are a chain through its temporaries. Fewer commands per group (one row's 512 elements per operation would need the accumulator's rows contiguous, a GEMV output pitch for row 1) and the VE pipelining of `docs/ve_pipeline_design.md` are what is left.
+     2.0M of the pair's 10.9M cycles are still exposed. Now the VE waits on hazards (`HAZ_VE` 6.8M): each group's ten commands are a chain through its temporaries. Fewer commands per group (one row's 512 elements per operation would need the accumulator's rows contiguous, a GEMV output pitch for row 1) and the VE pipelining of `docs/ve_pipeline_design.md` are what is left. The row pitch is §4.7: Llama 149.76 ms (1.62×), Qwen3 unchanged; the epilogue is now bounded by the VE's fp32 throughput.
    - On today's unit each row streams the weights again, so B = 2 is about 1.0×
      at best ("B2 serial", §3.3). The shared weight stream (G2, §4) is what gives
      the 1.4–1.7×. The software path (export, compiler, engine) is ready for it.

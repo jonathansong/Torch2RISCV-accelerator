@@ -37,7 +37,10 @@
 //              exactly (row 1's words follow row 0's).
 //   TWO        the pair of beats k, k + 1 must share an x word: k % 8 != 7 at
 //              two rows (sa_ld).
-//   writeback  2 x S strips: row 0's, then row 1's (C + (S + s) * cstep).
+//   writeback  2 x S strips: row 0's, then row 1's (C + (S + s) * cstep), or,
+//              with a row pitch P != 0 (cmd_rpitch, CAPS bit 29), row 1's at
+//              C + P + s * cstep: each row's results contiguous over several
+//              commands (docs/multirow_gemv_design.md §4.7).
 // A one-row command runs as at MR = 1.
 //
 // D = 16 only (a beat of the 128-bit DMA is one k row). The ACC port is the
@@ -65,6 +68,7 @@ module sa_gemv #(
     input  wire [7:0]           cmd_cstep,
     input  wire                 cmd_acc,
     input  wire                 cmd_xm1,             // MR = 2: two rows of x
+    input  wire [15:0]          cmd_rpitch,          // MR = 2: ACC words from row 0's results to row 1's (0: S * cstep)
     output reg                  busy,                // start .. results written
     output wire                 xready,              // beats may be taken
 
@@ -101,6 +105,7 @@ module sa_gemv #(
     reg         acc;
     reg  [15:0] beats_left;                         // beats not yet accumulated
     reg         m2;                                 // the command has two rows of x
+    reg  [15:0] rpitch;                             // row 1's results at c_word + rpitch (0: after row 0's)
     wire        c_m2 = MR > 1 && cmd_xm1;
     wire [15:0] c_nb = (cmd_rb >> LOGD) * cmd_strips;   // K beats per strip
     wire [7:0]  c_q  = cmd_rb >> (2 * LOGD);            // a row's x words (K / D <= 255)
@@ -322,6 +327,7 @@ module sa_gemv #(
                 cstep      <= cmd_cstep;
                 acc        <= cmd_acc;
                 m2         <= c_m2;
+                rpitch     <= MR > 1 ? cmd_rpitch : 16'd0;
                 beats_left <= c_nb;
             end else if (busy && !wb) begin
                 beats_left <= beats_left - cnt;
@@ -341,7 +347,7 @@ module sa_gemv #(
                     end
                     if (wb_s == s_last) wb_m <= 1;          // (two rows: row 1's strips next)
                     wb_s    <= wb_s == s_last ? 3'd0 : wb_s + 1;
-                    wb_word <= wb_word + cstep;
+                    wb_word <= MR > 1 && wb_s == s_last && !wb_m && rpitch != 0 ? c_word + rpitch : wb_word + cstep;
                 end
             end
         end

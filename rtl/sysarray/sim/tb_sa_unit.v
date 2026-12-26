@@ -1462,6 +1462,24 @@ module tb_sa_unit;
         d_put(DS_LD, 8'd0, {32'd0, ddr}, {k[11:0] * 16'd16, strips[15:0], la(M_C, c)},
               {3'd0, rows[1:0] - 2'd1, acc, cs[7:0], xw[15:0], 2'd2, pitch}, 0, 0);
     endtask
+    // with a row pitch rp (descriptor w4[15:0], CAPS bit 29): row 1's results at c + rp + s * cs
+    task d_gemv_p(input [31:0] ddr, input integer c, input integer strips, input integer k,
+                  input [31:0] pitch, input integer xw, input integer cs, input acc, input integer rp);
+        d_put(DS_LD, 8'd0, {32'd0, ddr}, {k[11:0] * 16'd16, strips[15:0], la(M_C, c)},
+              {3'd0, 2'd1, acc, cs[7:0], xw[15:0], 2'd2, pitch}, {48'd0, rp[15:0]}, 0);
+    endtask
+    task gemv_check_p(input integer c, input integer strips, input integer cs, input integer rp,
+                      input [8*48-1:0] what);
+        integer mm, ss, bad;
+        begin
+            bad = xst[1];
+            for (mm = 0; mm < 2; mm = mm + 1)
+                for (ss = 0; ss < strips; ss = ss + 1)
+                    if (hw_c(c + mm * rp + ss * cs) !== g_exp[mm * strips + ss]) bad = bad + 1;
+            gemv_checks = gemv_checks + 1;
+            if (bad) fail(what);
+        end
+    endtask
     task gemv_ref_m(input [31:0] w, input [31:0] x, input integer strips, input integer k,
                     input [31:0] pitch, input acc, input integer rows);
         integer mm, ss, jj, kk, sum;
@@ -1577,6 +1595,30 @@ module tb_sa_unit;
             fence(0);
             gemv_ref_m(GW, GX2, 3, 64, 1040, 0, 2);
             gemv_check_m(40, 3, 2, 2, "PCPI GEMV MR: two rows, 3 strips");
+            // a row pitch: two commands of 3 strips put each row's 6 results contiguous
+            // (row 0 at 40..45, row 1 at 46..51); then the second accumulates
+            dl_begin(DL);
+            d_ld(GX2, la(M_A, 500), 1, 128, 128, 0, 0);
+            d_gemv_p(GW, 40, 3, 64, 1040, 500, 1, 0, 6);
+            d_gemv_p(GW + 3 * 1040, 43, 3, 64, 1040, 500, 1, 0, 6);
+            d_end(0);
+            submit(DL, 0); fence(0);
+            gemv_ref_m(GW, GX2, 3, 64, 1040, 0, 2);
+            gemv_check_p(40, 3, 1, 6, "GEMV MR: row pitch, first command");
+            gemv_ref_m(GW + 3 * 1040, GX2, 3, 64, 1040, 0, 2);
+            gemv_check_p(43, 3, 1, 6, "GEMV MR: row pitch, second command");
+            dl_begin(DL); d_gemv_p(GW + 16, 43, 3, 64, 1040, 500, 1, 1, 6); d_end(0);
+            submit(DL, 0); fence(0);
+            gemv_ref_m(GW + 16, GX2, 3, 64, 1040, 1, 2);
+            gemv_check_p(43, 3, 1, 6, "GEMV MR: row pitch, accumulate");
+            // C step 2, a pitch below the strips' span (rows interleaved: 60, 62 / 61, 63)
+            dl_begin(DL); d_gemv_p(GW, 60, 2, 64, 1040, 500, 2, 0, 1); d_end(0);
+            submit(DL, 0); fence(0);
+            gemv_ref_m(GW, GX2, 2, 64, 1040, 0, 2);
+            gemv_check_p(60, 2, 2, 1, "GEMV MR: row pitch 1, C step 2");
+            // row 1 past ACC through the pitch: a range error
+            dl_begin(DL); d_gemv_p(GW, CW - 4, 1, 64, 1040, 500, 1, 0, 8); d_end(0);
+            submit(DL, 0); desc_expect_err(4'd2, 4'd0, "GEMV MR err: row pitch past ACC");
             // errors: rows - 1 = 2 (three rows); two rows past the end of SPAD_A
             dl_begin(DL); d_gemv_m(GW, 40, 3, 64, 1040, 500, 2, 0, 3); d_end(0);
             submit(DL, 0); desc_expect_err(4'd1, 4'd0, "GEMV MR err: three rows");
@@ -2108,7 +2150,7 @@ module tb_sa_unit;
         mat_op(F_RESET, 0, 0);
         // (funct7 = 1 uses all funct3 values: 5 mat_perf, 6 mat_submit, 7 mat_notify)
         expect_csr(8'h24, 32'h01E0_0000 + (PERF != 0 ? 32'h0010_0000 : 32'd0) + (GEMV ? 32'h0600_0000 : 32'd0) +
-                   (GEMV == 2 ? 32'h0800_0000 : 32'd0) + (GEMV != 0 && MR >= 2 ? 32'h1000_0000 : 32'd0) + NP * 32'h0001_0000 + D * 256 + D,
+                   (GEMV == 2 ? 32'h0800_0000 : 32'd0) + (GEMV != 0 && MR >= 2 ? 32'h3000_0000 : 32'd0) + NP * 32'h0001_0000 + D * 256 + D,
                    "CAPS");     // [27] GEMV two beats per port, [26] GEMV over PCPI, [25] GEMV, [24] command ext., [23] fp32 VE, [22] notify, [21] desc, [20] perf, 1 port, VL = D, D
         csr_read(8'h28, ext_rd);
         if (ext_rd[0] !== 1'b1 || ext_rd[1] !== 1'b0) fail("EXT_STATUS not idle/ok at the end");

@@ -368,11 +368,15 @@ struct LinearRow {
 // row->maps the epilogue's. The accumulator of a chunk [2 nc, D]: per group of
 // ncg strips row 0's then row 1's (one GEMV command's results); the epilogue
 // per row and group. Row 1's buffers in the bank's words the GEMV path leaves
-// free (the A strip's, nc to D nc).)
+// free (the A strip's, nc to D nc). rpitch (the unit takes a GEMV row pitch,
+// CAPS bit 29, §4.7): the accumulator [2, nc, D], row r's strips contiguous
+// (the GEMV commands write row 1's nc words after row 0's), the epilogue per
+// row over the chunk, as one row's.)
 struct LinearPair {
   Value x;
   LinearPlan q[2];
   Value y[2];
+  bool rpitch = false;
 };
 
 bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
@@ -478,9 +482,11 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
   SmallVector<Value> colss[2][2];
   // (a pair: row 1's chunked input m shared with row 0's when the same, a per-column one)
   auto shared = [&](size_t m) { return pair && pair->q[1].chunked[m].second == pair->q[0].chunked[m].second; };
+  const bool rp = pair && pair->rpitch;
   for (int bank = 0; bank < 2; ++bank) {
     const int64_t c = bank * cb;
-    acc[bank] = placed({R * nc, d}, cast<MemRefType>(p.acc.getType()).getElementType(), c);
+    Type aet = cast<MemRefType>(p.acc.getType()).getElementType();
+    acc[bank] = rp ? placed({R, nc, d}, aet, c) : placed({R * nc, d}, aet, c);
     for (int r = 0; r < R; ++r) {
       outs[r][bank] = i8Out ? e.alloc({nc, d}, i8, "spad_a", "packed") : placed({nc, d}, f32, r ? c + 2 * nc : c + oY);
       for (size_t m = 0; m < p.chunked.size(); ++m) {
@@ -516,29 +522,37 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
         for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
           const int64_t kb = std::min(kBlock, K - k0);
           Value xs = !xpb.empty() ? xpb[k0 / kBlock] : kb == K ? xl : e.sub(xl, {k0}, {kb});
-          Value as = R == 1 ? e.sub(acc[bank], {g, 0}, {ncg, d}) : e.sub(acc[bank], {R * g, 0}, {R * ncg, d});
+          Value as = R == 1 ? e.sub(acc[bank], {g, 0}, {ncg, d})
+                     : rp     ? e.sub(acc[bank], {0, g, 0}, {R, ncg, d})
+                              : e.sub(acc[bank], {R * g, 0}, {R * ncg, d});
           adv(sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w, {i * nc + g, k0, 0}, {ncg, kb, d}), as, k0 > 0),
               dyn, 0);
         }
     else
       sahl::MmaOp::create(e.b, e.loc, strip, tiles[bank], acc[bank], false);
     if (prefetch) loadChunk(i + 1, dyn);
-    // (a pair: row r's results of group g at acc words R g + r ncg ..., the epilogue per row and group)
-    auto accOf = [&](int r, int64_t g, int64_t n) {
-      return R == 1 ? acc[bank] : e.sub(acc[bank], {R * g + r * ncg, 0}, {n, d});
+    // (a pair: row r's results of group g at acc words R g + r ncg ..., the epilogue per row and group;
+    // with a row pitch row r's at r nc, the epilogue per row)
+    auto accOf = [&](int r, int64_t g, int64_t n) -> Value {
+      if (R == 1) return acc[bank];
+      if (rp)
+        return memref::CollapseShapeOp::create(e.b, e.loc, e.sub(acc[bank], {r, 0, 0}, {1, nc, d}),
+                                               ArrayRef<ReassociationIndices>{{0, 1}, {2}});
+      return e.sub(acc[bank], {R * g + r * ncg, 0}, {n, d});
     };
+    const bool perRow = R == 1 || rp;             // (the epilogue over the chunk)
     for (int r = 0; r < R; ++r) {
       Value ys = e.sub(yOf(r), {i * nc, 0}, {nc, d});
       if (!epi) {
-        if (R == 1) adv(sahl::StoreOp::create(e.b, e.loc, acc[bank], ys), dyn, 1);
+        if (perRow) adv(sahl::StoreOp::create(e.b, e.loc, accOf(r, 0, nc), ys), dyn, 1);
         else
           for (int64_t g = 0; g < nc; g += ncg)
             adv(sahl::StoreOp::create(e.b, e.loc, accOf(r, g, ncg), e.sub(yOf(r), {i * nc + g, 0}, {ncg, d})), dyn, 1);
         continue;
       }
-      const int64_t gs = R == 1 ? nc : ncg;
+      const int64_t gs = perRow ? nc : ncg;
       for (int64_t g = 0; g < nc; g += gs) {
-        auto part = [&](Value v) { return R == 1 ? v : e.sub(v, {g, 0}, {gs, d}); };
+        auto part = [&](Value v) { return perRow ? v : e.sub(v, {g, 0}, {gs, d}); };
         SmallVector<Value> ins;
         int cm = 0;
         for (int in = 0; in < epi.getNumDpsInputs(); ++in) {
@@ -609,7 +623,7 @@ static Value rowOf(OpBuilder &b, Location loc, Value v, int64_t r) {
 // once per row (one row per GEMV command on today's unit), the array's pass of
 // D rows avoided. The rows' arithmetic is decode's (bit-exact with it).
 bool expandLinearFewRows(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
-                         int64_t gemvMr) {
+                         int64_t gemvMr, bool gemvRp = false) {
   if (!gemvPorts || !p.rows || p.rows >= d) return false;
   if (cast<MemRefType>(p.store.getDst().getType()).getRank() != 3) return false;
   OpBuilder b(k);
@@ -651,6 +665,7 @@ bool expandLinearFewRows(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay
     if (gemvMr >= 2 && r + 1 < p.rows) {
       LinearPair pr;
       pr.x = rowsOf(b, loc, p.x, r, 2);
+      pr.rpitch = gemvRp;
       for (int m = 0; m < 2; ++m) {
         pr.q[m] = planOf(r + m);
         pr.y[m] = rowOf(b, loc, p.store.getDst(), r + m);
@@ -702,11 +717,15 @@ struct FfnRow {
 // docs/multirow_gemv_design.md §4.1: x the two rows [2, K] (DDR), out[r] row
 // r's h, whole[r] its scalar inputs. Each accumulator [2 nc, D]: per group of
 // ncg strips row 0's then row 1's; the gating per row and group; the scales
-// (per column) shared.)
+// (per column) shared. rpitch (the unit takes a GEMV row pitch, CAPS bit 29, §4.7):
+// each accumulator [2, nc, D], row r's strips contiguous, the GEMV commands
+// writing row 1's a pitch of nc words after row 0's; the gating per row over
+// the chunk, as one row's.)
 struct FfnPair {
   Value x;
   Value out[2];
   SmallVector<std::pair<int, Value>> whole[2];
+  bool rpitch = false;
 };
 
 bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
@@ -788,32 +807,32 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
         scs[r][bank][wh[q].first] = v;
       }
   }
+  const bool rp = pair && pair->rpitch;
   Value acc[2][2], hb[2];
   SmallVector<Value> cols[2];
   for (int bank = 0; bank < 2; ++bank) {
-    for (int j = 0; j < 2; ++j) acc[bank][j] = placed({R * nc, d}, i32, bank * cb + j * R * nc);
+    for (int j = 0; j < 2; ++j)
+      acc[bank][j] = rp ? placed({R, nc, d}, i32, bank * cb + j * R * nc) : placed({R * nc, d}, i32, bank * cb + j * R * nc);
     for (int64_t m = 0; m < nch_; ++m) cols[bank].push_back(placed({nc * d}, f32, bank * cb + (2 * R + m) * nc));
     if (split) hb[bank] = placed({(nch + 1) / 2 * nc * d}, f32, bank * cb + oH);
   }
   auto hSlice = [&](Expander &x, int64_t i) {
     return split ? x.sub(hb[i & 1], {i / 2 * nc * d}, {nc * d}) : x.sub(p.out, {i * nc * d}, {nc * d});
   };
+  // group g's results: [R ncg, D] at word R g (row 1's after row 0's), or with a
+  // row pitch [2, ncg, D], row r's at word r nc + g
+  auto accOf = [&](int64_t i, int j, int64_t g) {
+    return rp ? e.sub(acc[i & 1][j], {0, g, 0}, {R, ncg, d}) : e.sub(acc[i & 1][j], {R * g, 0}, {R * ncg, d});
+  };
   auto gemvGroup = [&](int64_t i, int j, int64_t g) {
     for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
       const int64_t kb = std::min(kBlock, K - k0);
       Value xs = kb == K ? xl : e.sub(xl, {k0}, {kb});
-      sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w[j], {i * nc + g, k0, 0}, {ncg, kb, d}),
-                           e.sub(acc[i & 1][j], {R * g, 0}, {R * ncg, d}), k0 > 0);
+      sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w[j], {i * nc + g, k0, 0}, {ncg, kb, d}), accOf(i, j, g), k0 > 0);
     }
   };
   auto gemvs = [&](int64_t i, int j) {
-    for (int64_t g = 0; g < nc; g += ncg)
-      for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
-        const int64_t kb = std::min(kBlock, K - k0);
-        Value xs = kb == K ? xl : e.sub(xl, {k0}, {kb});
-        sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w[j], {i * nc + g, k0, 0}, {ncg, kb, d}),
-                             e.sub(acc[i & 1][j], {R * g, 0}, {R * ncg, d}), k0 > 0);
-      }
+    for (int64_t g = 0; g < nc; g += ncg) gemvGroup(i, j, g);
   };
   auto scales = [&](int64_t i) {
     for (int64_t m = 0; m < nch_; ++m)
@@ -861,7 +880,34 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
       }
     };
     auto scope = sahl::ScopeOp::create(e.b, e.loc, /*keep=*/true, /*spad_from=*/IntegerAttr());
-    if (pair) {
+    if (rp) {
+      // per row: its accumulators' strips, the scales, row r's scalars, h[r]'s slice;
+      // the next chunk's GEMV commands spread before the two
+      OpBuilder::InsertionGuard guard(e.b);
+      e.b.setInsertionPointToEnd(&scope.getBody().emplaceBlock());
+      for (int64_t r = 0; r < R; ++r) {
+        const size_t upTo = (nextG.size() * size_t(r + 1) + R - 1) / R;
+        while (nextAt < upTo) nextGemv();
+        SmallVector<Value> ins;
+        for (int in = 0; in < p.epi.getNumDpsInputs(); ++in) {
+          if (in == p.accIn[0] || in == p.accIn[1]) {
+            Value a = e.sub(acc[bank][in == p.accIn[0] ? 0 : 1], {r, 0, 0}, {1, nc, d});
+            ins.push_back(memref::CollapseShapeOp::create(e.b, e.loc, a, ArrayRef<ReassociationIndices>{{0, 1, 2}}));
+          } else if (scs[r][bank].count(in)) {
+            ins.push_back(scs[r][bank][in]);
+          } else {
+            auto it = llvm::find_if(p.chunked, [&](auto &c) { return c.first == in; });
+            if (it == p.chunked.end()) return false;
+            ins.push_back(cols[bank][it - p.chunked.begin()]);
+          }
+        }
+        Value o = e.sub(pair->out[r], {i * nc * d}, {nc * d});
+        auto gn = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{o}, row->maps, row->iters);
+        IRMapping map;
+        p.epi.getRegion().cloneInto(&gn.getRegion(), map);
+        gn->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
+      }
+    } else if (pair) {
       // per row and group: the accumulators' rows, the scales' slice, row r's scalars, h[r]'s slice
       OpBuilder::InsertionGuard guard(e.b);
       e.b.setInsertionPointToEnd(&scope.getBody().emplaceBlock());
@@ -1113,7 +1159,7 @@ static void ffnRowTail(sahl::KernelOp k, const FfnPlan &p, int64_t d) {
 // (the per-row amax, the int8 output) left to the lowering. The rows'
 // arithmetic is decode's (docs/multirow_gemv_design.md §5.3).
 bool expandFfnFewRows(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
-                      int64_t gemvMr) {
+                      int64_t gemvMr, bool gemvRp = false) {
   if (!gemvPorts || !p.rows || p.rows >= d) return false;
   OpBuilder b(k);
   Location loc = k.getLoc();
@@ -1153,6 +1199,7 @@ bool expandFfnFewRows(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int6
       pr.out[1] = q1.out;
       pr.whole[0] = q0.whole;
       pr.whole[1] = q1.whole;
+      pr.rpitch = gemvRp;
       if (expandFfn(k, q0, lay, d, gemvPorts, &row, &pr)) {
         r += 2;
         continue;
@@ -2528,6 +2575,7 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
       cfg.accBytes = optAccKB * 1024;
       cfg.gemvPorts = optGemvPorts;
       cfg.gemvMr = optGemvMr;
+      cfg.gemvRpitch = optGemvRpitch;
       cfg.maxDynamic = optMaxDynamic;
       cfg.attnBlock = optAttnBlock;
     }
@@ -2589,7 +2637,7 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
             notExpanded(k, __LINE__);
           } else {
             FfnPlan &fp = km.ffns[g.getOperation()];
-            if (!(fp.rows ? expandFfnFewRows(k, fp, lay, cfg.d, cfg.gemvPorts, cfg.gemvMr)
+            if (!(fp.rows ? expandFfnFewRows(k, fp, lay, cfg.d, cfg.gemvPorts, cfg.gemvMr, cfg.gemvRpitch)
                           : expandFfn(k, fp, lay, cfg.d, cfg.gemvPorts)))
               notExpanded(k, __LINE__);
           }
@@ -2605,7 +2653,7 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
         if (!km.matchLinear(g)) break;
         LinearPlan p = km.linears[g.getOperation()];
         if (p.rows && p.rows % cfg.d) {
-          if (!expandLinearFewRows(k, p, lay, cfg.d, cfg.gemvPorts, cfg.gemvMr)) notExpanded(k, __LINE__);
+          if (!expandLinearFewRows(k, p, lay, cfg.d, cfg.gemvPorts, cfg.gemvMr, cfg.gemvRpitch)) notExpanded(k, __LINE__);
         } else if (p.rows) {
           expandLinearRows(k, p, lay, cfg.d);
         } else {
@@ -2632,6 +2680,8 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
                                llvm::cl::init(0)};
   Option<int64_t> optGemvMr{*this, "gemv-mr", llvm::cl::desc("rows of x per GEMV command (GEMV_MR)"),
                             llvm::cl::init(1)};
+  Option<int64_t> optGemvRpitch{*this, "gemv-rpitch", llvm::cl::desc("the GEMV unit takes a row pitch (CAPS bit 29)"),
+                                llvm::cl::init(0)};
   Option<int64_t> optMaxDynamic{*this, "max-dynamic", llvm::cl::desc("upper bound of a dynamic dimension"),
                                 llvm::cl::init(256)};
   Option<int64_t> optAttnBlock{*this, "attn-block", llvm::cl::desc("rows of T per block of the tiled q . K^T (0: 128)"),

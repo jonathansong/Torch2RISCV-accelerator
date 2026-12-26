@@ -655,6 +655,7 @@ module sa_unit #(
             .start(ld_v && ld_r && ld_pkt[131:130] == MODE_GEMV),
             .cmd_xword(ld_pkt[148:133]), .cmd_c(ld_pkt[49:34]), .cmd_strips(ld_pkt[81:66]),
             .cmd_rb(ld_pkt[97:82]), .cmd_cstep(ld_pkt[156:149]), .cmd_acc(ld_pkt[157]), .cmd_xm1(ld_pkt[158]),
+            .cmd_rpitch(ld_pkt[175:160]),
             .busy(g_busy), .xready(g_xready),
             .b_valid(g_valid), .b_data(g_data), .b_s(g_s), .b_k(g_k), .b_two(g_two), .b_data1(g_data1),
             .x_inval(g_xinval),

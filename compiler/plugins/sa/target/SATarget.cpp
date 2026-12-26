@@ -67,6 +67,7 @@ struct SAOptions {
   // WP6: decode's GEMV over K > 4080 in K blocks (off: those layers on EX, the ablation's baseline).
   bool gemvKSplit = true;
   int gemvMr = 1;
+  bool gemvRpitch = false;
   // C6.5: rows of T per block of the tiled decode q . K^T (0: 128, at most what one SPAD_B bank holds).
   int attnBlock = 0;
   // Keys per block of a prefill chunk's attention kernel (0: 64; docs/fusion_design.md §6.7).
@@ -115,6 +116,9 @@ struct SAOptions {
     binder.opt<int>("iree-sa-gemv-mr", gemvMr, llvm::cl::cat(category),
                     llvm::cl::desc("Rows of x per GEMV command the unit takes (GEMV_MR, 1 or 2): two rows of a "
                                    "few-row linear layer or FFN share one weight stream."));
+    binder.opt<bool>("iree-sa-gemv-row-pitch", gemvRpitch, llvm::cl::cat(category),
+                     llvm::cl::desc("The GEMV unit takes a row pitch (CAPS bit 29, with GEMV_MR = 2): a pair's "
+                                    "results per row contiguous, its epilogue per row."));
     binder.opt<bool>("iree-sa-gemv-k-split", gemvKSplit, llvm::cl::cat(category),
                      llvm::cl::desc("Decode's GEMV over a K beyond 4080 in K blocks (WP6; false: such layers on EX)."));
     binder.opt<int>("iree-sa-attn-block", attnBlock, llvm::cl::cat(category),
@@ -156,6 +160,7 @@ getSAExecutableTarget(MLIRContext *context, const SAOptions &options) {
   tc.gemvPorts = options.gemvPorts;
   tc.gemvKSplit = options.gemvKSplit;
   tc.gemvMr = options.gemvMr;
+  tc.gemvRpitch = options.gemvRpitch;
   tc.attnBlock = options.attnBlock;
   tc.chunkBlock = options.chunkBlock;
   tc.addTo(b, config);
@@ -300,9 +305,11 @@ public:
     // table, templates (64-byte aligned), names, register setup tables, the
     // export extensions (prefix, head, bindings read / written, SPAD_B use)
     // required CAPS: DESC, FPVE, CMDX; [25] LD mode GEMV when the target has the unit;
-    // [28] GEMV commands of two rows (GEMV_MR = 2) when the target takes them
+    // [28] GEMV commands of two rows (GEMV_MR = 2) when the target takes them;
+    // [29] the GEMV row pitch
     const uint32_t CAPS = (1u << 21) | (1u << 23) | (1u << 24) | (tc.gemvPorts ? 1u << 25 : 0u) |
-                          (tc.gemvPorts && tc.gemvMr > 1 ? 1u << 28 : 0u);
+                          (tc.gemvPorts && tc.gemvMr > 1 ? 1u << 28 : 0u) |
+                          (tc.gemvPorts && tc.gemvMr > 1 && tc.gemvRpitch ? 1u << 29 : 0u);
     uint32_t n = exports.size(), expOff = 64;
     uint32_t tmplOff = (expOff + 32 * n + 63) / 64 * 64;
     std::string tmpl, strings, table, setups;

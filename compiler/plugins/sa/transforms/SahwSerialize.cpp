@@ -109,6 +109,7 @@ struct Serializer {
         w[3] = (uint64_t(o.getPitch()) & M32) | uint64_t(o.getMode()) << 32 |
                uint64_t(o.getXword() & 0xFFFF) << 34 | uint64_t(o.getCstep() & 0xFF) << 50 |
                uint64_t(o.getGemvAcc()) << 58 | uint64_t((o.getGemvRows() - 1) & 3) << 59;
+        w[4] = uint64_t(o.getGemvRpitch()) & 0xFFFF;   // (GEMV: row 1's results, CAPS bit 29)
         put(DescList::LD);
       } else if (auto o = dyn_cast<sahw::StOp>(op)) {
         if (inPrefix) return fail(op, "a store in the prefix");

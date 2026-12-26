@@ -108,7 +108,7 @@ module sa_sched #(
     reg [31:0]       d1_span;          // LD/ST words;  EX: Kt*D
     reg [31:0]       d1_bext;          // EX: (repeat-1) * B step
     reg [31:0]       d1_cext;          // EX: (repeat-1) * C step + (D-1) * C row stride
-    reg [11:0]       d1_gext;          // LD GEMV: (rows of x * strips - 1) * C step
+    reg [16:0]       d1_gext;          // LD GEMV: the last result word - C
     wire [3:0]  f_mem = fh[65:62];
     wire [15:0] f_rows = fh[81:66];
     wire [15:0] f_rb   = fh[97:82];
@@ -117,9 +117,12 @@ module sa_sched #(
     wire [15:0] f_crow = fh[122:107] == 0 ? 16'd1 : fh[122:107];
     wire [31:0] f_bext = fh[74:63] * fh[90:75];
     wire [31:0] f_cext = fh[74:63] * fh[106:91] + (D - 1) * f_crow;
-    // (strips <= 8 and rows of x <= 2 are checked in d2: (2 x 8 - 1) x 255 fits 12 bits)
+    // (strips <= 8 and rows of x <= 2 are checked in d2: (2 x 8 - 1) x 255 fits 12 bits;
+    // two rows with a row pitch P != 0: row 1's last strip at P + (strips - 1) x C step)
     wire [4:0]  f_gn   = {1'b0, fh[69:66]} << fh[158];
-    wire [11:0] f_gext = (f_gn - 5'd1) * fh[156:149];
+    wire        f_grp  = GEMV_MR > 1 && fh[158] && fh[175:160] != 0;
+    wire [16:0] f_gext = f_grp ? {1'b0, fh[175:160]} + ({1'b0, fh[69:66]} - 5'd1) * fh[156:149]
+                               : (f_gn - 5'd1) * fh[156:149];
     wire [31:0] f_span = fh[1:0] == CMD_EX ? fh[61:50] * D :
                          fh[130] ? (f_rb >> LOGD) * f_rows : f_wpr * f_rows;
 

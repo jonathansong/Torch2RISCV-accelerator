@@ -1213,11 +1213,27 @@ bool Lowerer::gemv(sahl::GemvOp g) {
   auto xt = cast<MemRefType>(g.getX().getType());
   const int64_t mrows = xt.getRank() == 2 ? xt.getDimSize(0) : 1;
   if (xt.getRank() > 2 || mrows < 1 || mrows > cfg.gemvMr) return fail("gemv: rows of x beyond the unit's GEMV_MR");
+  // (or acc [M, S, D] with row m's strips a row pitch apart, CAPS bit 29, §4.7: each
+  // row's results contiguous over several commands)
+  int64_t rpitch = 0;
   if (mrows > 1) {
     auto ct = cast<MemRefType>(g.getAcc().getType());
+    const int64_t S = cast<MemRefType>(g.getW().getType()).getDimSize(0);
     if (!xt.hasStaticShape() || !xt.getLayout().isIdentity() || x->n != xt.getNumElements() ||
-        ct.getNumElements() != mrows * cast<MemRefType>(g.getW().getType()).getDimSize(0) * d)
-      return fail("gemv: two rows of x (x [M, K] contiguous, acc [M S, D])");
+        ct.getNumElements() != mrows * S * d)
+      return fail("gemv: two rows of x (x [M, K] contiguous, acc [M S, D] or [M, S, D])");
+    if (ct.getRank() == 3) {
+      SmallVector<int64_t> st;
+      int64_t off;
+      if (ct.getDimSize(0) != mrows || ct.getDimSize(1) != S || ct.getDimSize(2) != d ||
+          failed(ct.getStridesAndOffset(st, off)) || st[2] != 1 || st[1] != d || ShapedType::isDynamic(st[0]) ||
+          st[0] % d || st[0] <= 0 || st[0] / d > 0xFFFF)
+        return fail("gemv: acc [M, S, D] (strips contiguous, rows a static pitch apart)");
+      if (st[0] != S * d) {
+        if (!cfg.gemvRpitch) return fail("gemv: a row pitch on a unit without it (CAPS bit 29)");
+        rpitch = st[0] / d;
+      }
+    }
   }
   if ((c->la >> 28) != uint32_t(::sa::MEM_ACC)) return fail("gemv: accumulator");
   auto wt = cast<MemRefType>(g.getW().getType());
@@ -1252,6 +1268,7 @@ bool Lowerer::gemv(sahl::GemvOp g) {
   if (mrows > 1) {
     if (r->dynMid || xt.getDimSize(1) != k) return fail("gemv: two rows of x need a static K of x's rows");
     ld.setGemvRows(mrows);
+    if (rpitch) ld.setGemvRpitch(rpitch);
   }
   advanced(ld, adv);
   return true;
@@ -1453,6 +1470,7 @@ struct SahlToSahwPass : public PassWrapper<SahlToSahwPass, OperationPass<ModuleO
       cfg.accBytes = optAccKB * 1024;
       cfg.gemvPorts = optGemvPorts;
       cfg.gemvMr = optGemvMr;
+      cfg.gemvRpitch = optGemvRpitch;
       cfg.ukernels = optUkernels;
       cfg.maxDynamic = optMaxDynamic;
     }
@@ -1490,6 +1508,8 @@ struct SahlToSahwPass : public PassWrapper<SahlToSahwPass, OperationPass<ModuleO
                                   llvm::cl::init("all")};
   Option<int64_t> optGemvMr{*this, "gemv-mr", llvm::cl::desc("rows of x per GEMV command (GEMV_MR)"),
                             llvm::cl::init(1)};
+  Option<int64_t> optGemvRpitch{*this, "gemv-rpitch", llvm::cl::desc("the GEMV unit takes a row pitch (CAPS bit 29)"),
+                                llvm::cl::init(0)};
   Option<int64_t> optGemvPorts{*this, "gemv-ports", llvm::cl::desc("read ports of the GEMV unit (0: none)"),
                                llvm::cl::init(0)};
   Option<int64_t> optMaxDynamic{*this, "max-dynamic", llvm::cl::desc("upper bound of a dynamic dimension"),

@@ -166,8 +166,9 @@ def decode(arch, r):
         if mode == 2:                                  # GEMV: x in SPAD_A, one ACC word per strip and row of x
             c.gemv, c.xw, c.k = True, field(w[3], 34, 16), rb // d
             c.m = field(w[3], 59, 2) + 1                   # rows of x (MR = 2: docs/multirow_gemv_design.md §4.1)
-            cstep = field(w[3], 50, 8)
-            xl, cl = c.xw + c.m * c.k // d - 1, word + (c.m * rows - 1) * cstep
+            cstep, rp = field(w[3], 50, 8), field(w[4], 0, 16)   # (row pitch: §4.7)
+            xl = c.xw + c.m * c.k // d - 1
+            cl = word + (c.m - 1) * rp + (rows - 1) * cstep if c.m > 1 and rp else word + (c.m * rows - 1) * cstep
             c.r = banks(arch, MEM_SPAD_A, c.xw, xl)
             c.w = banks(arch, MEM_ACC, word, cl)
             c.rng = [(MEM_SPAD_A, c.xw, xl, False), (MEM_ACC, word, cl, True)]

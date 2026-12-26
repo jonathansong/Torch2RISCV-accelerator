@@ -171,7 +171,7 @@ module sa_pcpi #(
                         if (funct7 == 7'd3 && funct3 == 3'd1)  // gemv_run: strips at rs1, {acc, strips - 1, C}
                             q_pkt <= pkt_ldg(pcpi_rs1, {MEM_ACC, 12'd0, pcpi_rs2[15:0]},
                                              {13'd0, pcpi_rs2[18:16]} + 16'd1, g_kbytes, g_pitch, MODE_GEMV,
-                                             g_xword, g_cstep, pcpi_rs2[28], pcpi_rs2[20:19]);
+                                             g_xword, g_cstep, pcpi_rs2[28], pcpi_rs2[20:19], 16'd0);
                         if (funct7 == 7'd1 && funct3 == 3'd3)  // {acc, Kt, C} {B, A} + EX config
                             q_pkt <= pkt_ex(pcpi_rs1[15:0], pcpi_rs1[31:16], pcpi_rs2[15:0], pcpi_rs2[27:16],
                                             pcpi_rs2[28], ex_rep_m1, ex_bstep, ex_cstep, ex_crow);
