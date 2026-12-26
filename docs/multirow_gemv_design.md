@@ -326,6 +326,33 @@ The VE side was studied further in `docs/ve_pipeline_design.md` (most VE work
 is dependent chains; pipelining plus interleaving about −5%, with an A operand
 from local memory about −8% for decode2, model).
 
+**Qwen3-0.6B and Llama-3.2-1B (2026-12-26).** Both were exported with `hf_generic --slots 2 --prefill 2 --max-len 256` and compiled with `SA_GEMV_MR=2`. Llama was compiled after the FFN bound of §5.3 (`69b7dab`). Bundles are `build/deploy_g4_{qwen3,llama}`, on the same `_mr2` overlay, run with `board_slots.sh 32` and `board_profile.sh`; logs and counters are in their `results/`.
+
+S1–S4 are byte-equal on the board for both models, as on the sim. S6:
+
+| | `main` ms per step | `decode2` ms per step | ms per token | tokens/s vs one sequence |
+|---|---:|---:|---:|---:|
+| SmolLM2-135M (above) | 26.98 | 42.68 | 21.34 | 1.26× |
+| Qwen3-0.6B | 77.96 | 114.73 | 57.36 | 1.36× |
+| Llama-3.2-1B | 121.07 | 183.47 | 91.73 | 1.32× |
+
+Device cycles per step (pass 2) by export kind. LD busy is the weight stream; for each kind, `main` is shown first, then `decode2`:
+
+| | Qwen3 `main` → `decode2` | LD busy | Llama `main` → `decode2` | LD busy |
+|---|---|---|---|---|
+| Linear (GEMV) | 5,464k → 6,663k | 5,116k → 5,250k | 10,484k → 14,738k | 10,238k → 12,744k |
+| total | 6,827k → 9,240k (1.35) | | 11,437k → 16,901k (1.48) | |
+
+The larger model gains less, against §4.5's expectation, because of one export. Llama's `down_proj` has K = 8192, more than one strip holds (K × D ≤ 65535 bytes: blocks of 4080). `expandLinear` takes a pair only with one K block, so these rows stream the weights once per row:
+- `matmul_like_2x128x16x8192`: 2,315k → 4,617k cycles;
+- LD busy: 2,291k → 4,582k.
+
+Every other shape's LD busy is within 4% of `main`'s.
+
+The unit needs no change. Row 1's x is read Q words after row 0's, so x can be laid out in SPAD_A per K block as row 0's block followed by row 1's. That makes each block one MR = 2 command, as the MR = 1 path already issues one command per block. Model: about −2.2M cycles per decode2 step (183 → about 161 ms), 1.32× → about 1.50×.
+
+Without the bound of §5.3, Llama's two-row gated FFN is unfused: the gate / up `matmul_like_2x512x16x2048`, 32 per step, add about 0.76M cycles of VE beside a shared stream. That is the second item for this model.
+
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
 ### 5.1 What exists
