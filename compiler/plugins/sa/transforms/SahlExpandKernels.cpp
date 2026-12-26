@@ -798,6 +798,14 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   auto hSlice = [&](Expander &x, int64_t i) {
     return split ? x.sub(hb[i & 1], {i / 2 * nc * d}, {nc * d}) : x.sub(p.out, {i * nc * d}, {nc * d});
   };
+  auto gemvGroup = [&](int64_t i, int j, int64_t g) {
+    for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
+      const int64_t kb = std::min(kBlock, K - k0);
+      Value xs = kb == K ? xl : e.sub(xl, {k0}, {kb});
+      sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w[j], {i * nc + g, k0, 0}, {ncg, kb, d}),
+                           e.sub(acc[i & 1][j], {R * g, 0}, {R * ncg, d}), k0 > 0);
+    }
+  };
   auto gemvs = [&](int64_t i, int j) {
     for (int64_t g = 0; g < nc; g += ncg)
       for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
@@ -830,7 +838,28 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   scales(0);
   for (int64_t i = 0; i < nch; ++i) {
     const int bank = int(i & 1);
-    if (i + 1 < nch) gemvs(i + 1, 0);
+    // a pair: this chunk's gating, R nc / ncg groups of element-wise commands,
+    // interleaved with the next chunk's GEMV commands (one group after each).
+    // The unit hands out commands in order, each when its engine takes it: a
+    // run of the gating's commands (10 per group, 8 groups for Llama) behind a
+    // GEMV keeps the next GEMV from the weight stream until the VE has taken
+    // them all, and the stream waits on the VE (Llama decode2, the pair: LD
+    // idle 3.2M of 12.1M cycles, about 0.84 of the VE's active time).
+    const bool inter = pair && i + 1 < nch;
+    SmallVector<std::pair<int, int64_t>> nextG;   // (projection, group) of chunk i + 1, in issue order
+    if (inter) {
+      for (int j = 0; j < 2; ++j)
+        for (int64_t g = 0; g < nc; g += ncg) nextG.push_back({j, g});
+    } else if (i + 1 < nch) {
+      gemvs(i + 1, 0);
+    }
+    size_t nextAt = 0;
+    auto nextGemv = [&]() {
+      if (nextAt < nextG.size()) {
+        gemvGroup(i + 1, nextG[nextAt].first, nextG[nextAt].second);
+        ++nextAt;
+      }
+    };
     auto scope = sahl::ScopeOp::create(e.b, e.loc, /*keep=*/true, /*spad_from=*/IntegerAttr());
     if (pair) {
       // per row and group: the accumulators' rows, the scales' slice, row r's scalars, h[r]'s slice
@@ -838,6 +867,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
       e.b.setInsertionPointToEnd(&scope.getBody().emplaceBlock());
       for (int64_t r = 0; r < R; ++r)
         for (int64_t g = 0; g < nc; g += ncg) {
+          nextGemv();
           SmallVector<Value> ins;
           for (int in = 0; in < p.epi.getNumDpsInputs(); ++in) {
             if (in == p.accIn[0] || in == p.accIn[1]) {
@@ -883,7 +913,10 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
       g->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
       if (split) piece(e.b, red, i, true)->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
     }
-    if (i + 1 < nch) {
+    if (inter) {
+      while (nextAt < nextG.size()) nextGemv();
+      scales(i + 1);
+    } else if (i + 1 < nch) {
       gemvs(i + 1, 1);
       scales(i + 1);
     }

@@ -514,7 +514,22 @@ G1, where the two rows are two sequences' decode rows.
 
      Moving the amax into the chunks did not help. Each row's amax piece went right after its chunk's gating, as in decode's kernel. The dispatch passed the oracle, and both models stayed bit-exact on the sim and on the board. Llama's `decode2` was 158.15 ms and 14,392k cycles, against 157.91 ms and 14,364k: the pair's 16 calls took 6,049k cycles, against 6,022k. The tail is about 1% of the dispatch. The change was not kept (2026-12-27).
 
-     The exposed time is the gating itself. One row's gating (VE 825k for 16 calls in `main`) hides under the next chunk's stream. Two rows' gating (1,910k) is about 0.84× serialized with it, although it is only 0.43× of the stream. Finding why (a bank or a hazard between the pair's chunks) is what is left for this export.
+     The exposed time is the gating itself. One row's gating (VE 825k for 16 calls in `main`) hides under the next chunk's stream. Two rows' gating (1,910k) is about 0.84× serialized with it, although it is only 0.43× of the stream.
+
+     **Why: in-order dispatch (2026-12-27).** The unit hands out commands in program order, each when its engine takes it. The pair's gating is written per row and per GEMV group (8 tiles, the MR = 2 accumulator holds row 0's strips then row 1's), so a chunk has 8 groups of about 11 VE commands, 4.8× the commands of one row's 512-element operations. Behind the next chunk's GEMVs, that run of VE commands kept the GEMVs after it waiting until the VE had taken them all. Counters for the pair's 32 calls (2 steps): 12.10M cycles, LD busy 8.85M, VE active 3.85M, `DISP_FULL` 9.9M.
+     - Issuing the next chunk's second projection before the gating changed nothing (12.05M): the dispatcher then waited on the LD engine for those GEMVs, with the gating behind them.
+     - **Interleaving** works: one GEMV command of the next chunk, then one group of this chunk's gating, and so on (`expandFfn`, pairs only). The same commands are issued, in another order. Oracle OK (T 16 / 64, dirty, full-i8), lit, golden identical, slots S1–S4 bit-exact on the sim and the board.
+
+     | | pair, 32 calls: cycles (LD idle) | `decode2` ms per step | tokens/s vs one sequence |
+     |---|---|---:|---:|
+     | Llama-3.2-1B, before | 12.05M (3.19M) | 157.87 | 1.53× |
+     | Llama-3.2-1B, interleaved | 10.91M (2.04M) | **152.28** | **1.59×** |
+     | Qwen3-0.6B, before | | 115.46 | 1.35× |
+     | Qwen3-0.6B, interleaved | | **110.34** | **1.41×** |
+
+     Device time per `decode2` step: Llama 14,370k → 13,797k cycles, Qwen3 9,393k → 8,876k.
+
+     2.0M of the pair's 10.9M cycles are still exposed. Now the VE waits on hazards (`HAZ_VE` 6.8M): each group's ten commands are a chain through its temporaries. Fewer commands per group (one row's 512 elements per operation would need the accumulator's rows contiguous, a GEMV output pitch for row 1) and the VE pipelining of `docs/ve_pipeline_design.md` are what is left.
    - On today's unit each row streams the weights again, so B = 2 is about 1.0×
      at best ("B2 serial", §3.3). The shared weight stream (G2, §4) is what gives
      the 1.4–1.7×. The software path (export, compiler, engine) is ready for it.
