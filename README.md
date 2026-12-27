@@ -121,7 +121,7 @@ Building `iree-compile` from source takes 1–2 hours with 4 jobs.
 - **Compiler**: [dialects](docs/sahl_sahw_dialects.md) · [compiler design](docs/iree_compiler_plan.md) · [model generality](docs/generality_implementation_plan.md) · [local memory planning](docs/local_memory_planning.md) · [RISC-V backend](docs/riscv_backend_design.md)
 - **Integrations**: [llama.cpp and vLLM](integrations/llama_vllm_framework_integration.en.md)
 - **Hardware**: [accelerator design](docs/double_buffer_design.md) · [instruction encoding](docs/custom_isa_encoding.md) · [memory model](docs/memory_model.md)
-- **Learning paths**: [compiler](docs/compiler_learning_path.md) · [LLM inference](docs/llm_learning_path.md) · [hardware](docs/hardware_learning_path.md)
+- **Learning paths**: [compiler](docs/compiler_learning_path.md) · [LLM inference](docs/llm_learning_path.md) · [hardware](docs/hardware_learning_path.md) · [MoE](docs/moe_learning_path.md) · [multi-row GEMV and control-core local memory](docs/multirow_itcm_learning_path.md)
 - **History**: [project phases, the PYNQ-Z1 version and earlier results](docs/project_history.md)
 
 ## Acknowledgements
