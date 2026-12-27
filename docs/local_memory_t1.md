@@ -138,4 +138,5 @@ Decode, ms per step:
 
 - **Plan B on the core with the code in the local memory** is within 3–9% of the lists (SmolLM2 25.9 against 23.7 ms, Qwen3 80.4 against 78.3) with no ARM in the decode loop. This makes the core's own decode loop (`riscv_backend_design.md` §7) a practical path.
 - **Shorter commands** for the P·V loop and the norms are what is left of plan A's gap (§9.12).
+- **One overlay** (2026-12-27, `multirow_gemv_design.md` §4.10): MR = 2 with the 128 KiB local memory. T2's results hold there: Llama 123.1 ms, Qwen3 86.1 ms per step with the code in the local memory.
 - The other local memory uses (`docs/local_memory_planning.md`: data, the two-row variants, prefill's hot exports) are open.

@@ -7,7 +7,7 @@ Status (2026-12-27): G0–G4 done and on the board, bit-exact.
 - G3, the compiler's two-row commands (§4.5).
 - G4, the board and what followed (§4.6–4.9): the row pitch (`_rp` overlay), merged gating, h split over the banks.
 
-Overlay of record: `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pcpi_rp`. Bundles: `build/deploy_g4tp_{qwen3,llama}`, at `4f18c47`.
+Overlay of record: `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp` (§4.10: MR = 2 with the control core's local memory). Bundles: `build/deploy_g4lm_{qwen3,llama}`, at `4f18c47`.
 
 Llama-3.2-1B `decode2`: 142.71 ms per step, 1.69× one sequence's tokens/s. Qwen3-0.6B: 109.24 ms. Llama's FFN pair runs within 3.6 % of its weight stream.
 
@@ -15,7 +15,7 @@ Open (§6):
 - prefill on the two-row unit (G0b);
 - per-row attention lengths;
 - serving two slots through llama.cpp / vLLM;
-- the overlay has no control-core local memory (`local_memory_t1.md`): the `_lm128` overlay is separate.
+- MR = 4: estimated at 2.8–2.9× for Llama, but it does not fit the LUT budget (§4.11).
 
 The design text below was written before the implementation. Each section's dated results supersede it.
 
@@ -508,6 +508,60 @@ Model, per call: §4.8 324.0k → h split 297.6k (no LD idle) → tapered 290.3k
 Llama's pair now runs within 3.6 % of its weight stream.
 
 **Co-design note.** The scoreboard's coarse granularity (a bank half) turns address-disjoint work into false dependences. The compiler can avoid them by placement: each chunk's whole working set goes in one bank, and the next chunk's in the other. That gets most of what finer-grained (range-checked) hazard tracking would give, without the hardware. Placement is therefore part of the schedule. An allocator that only asks "is there room" can serialize a pipeline that is otherwise free of conflicts.
+
+### 4.10 One overlay with the control core's local memory (2026-12-27)
+
+`build_bitstream.sh` with the `_rp` overlay's options plus `-pico_native 1 -pico_lmem 128` (`docs/local_memory_t1.md`): `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp`, `picorv32.bit` md5 `12d8934d5f706342`, 27 minutes.
+- Timing: WNS +0.123 ns, WHS +0.010 ns.
+- Resources: 105,597 LUTs (+560 over `_rp`, 90.2 %), CLB 99.86 %, 606 DSPs, 138 BRAM tiles (unchanged), 8 UltraRAMs.
+
+Board, every result bit-exact:
+
+| | `_rp` overlay | merged overlay |
+|---|---:|---:|
+| Llama `decode2` (S6, `build/deploy_g4lm_llama`) | 142.71 ms | 142.65 ms |
+| Qwen3 `decode2` (S6, `build/deploy_g4lm_qwen3`) | 109.24 ms | 109.23 ms |
+
+T2 on the merged overlay (the `_s4f` bundles with the current launcher and `sa-llm-run`; logs in `build/t2lm2`), decode ms per step:
+
+| | lists | plan A, code in DDR | plan A, code in the local memory | `_lm128` overlay (`local_memory_t1.md` §3.2) |
+|---|---:|---:|---:|---|
+| Llama-3.2-1B | 120.1 | 144.3 | **123.1** | 119.9 / 144.1 / 122.9 |
+| Qwen3-0.6B | 81.0 | 116.1 | **86.1** | 80.5 / 115.9 / 85.7 |
+
+The two features cost each other nothing. This overlay replaces both `_rp` and `_lm128`: plan B with two slots (`local_memory_t1.md` §3.3) can run on it.
+
+### 4.11 MR = 4: an estimate (2026-12-27)
+
+**Method** (`compiler/tests/mr_extrapolate.py`). Start from the board's MR = 2 counters per export (`build/deploy_g4tp_*`, `board_profile.sh`):
+- two-row Linear exports: the weight stream (LD busy) stays, the VE work per row doubles, and the time neither hides scales by 1 (optimistic) or 2 (conservative);
+- other two-row exports (norms, element-wise) scale by 1.5 or 2;
+- one-row exports (each row's attention and embedding) scale by 2;
+- the ARM time outside the device grows by its per-row step from `main` to `decode2`.
+
+At MR = 2 the method returns the measured step. For comparison, G0's model gave 1.74× for Llama at MR = 2 (§3.3), and the board gives 1.73× on the same basis (lists, the profile's wall).
+
+| | `main` | `decode2` (board) | MR = 4 (estimate) |
+|---|---:|---:|---:|
+| Llama ms per step | 120.8 | 140.0 | 165–174 |
+| Llama tokens/s vs one sequence | 1× | 1.73× | **2.8–2.9×** |
+| Qwen3 ms per step | 78.0 | 103.6 | 147–159 |
+| Qwen3 tokens/s vs one sequence | 1× | 1.51× | **2.0–2.1×** |
+| ARM time outside the device (Llama / Qwen3) | 6.7 / 9.8 ms | 12.1 / 17.2 ms | 23 / 32 ms |
+
+- Llama gains most: 86 % of its `decode2` is two-row Linear work, bound by the weight stream (the FFN pair reads 121 B per cycle). Even at MR = 4 the pair's VE work (about 3.1M cycles per step) stays under its stream (4.4M).
+- Qwen3 gains less: attention is per row (22 % of `decode2`), and so are its norms.
+- The ARM's per-row work grows to 14–22 % of the step. This is the VM, the command buffers and each row's logits.
+- At a long context attention grows per row, so the gain falls, as in §3.3.
+- Memory at `--max-len 256`: Llama's weights are 1.24 GB of the 1536 MiB pool, and K and V take 4 MiB per slot.
+
+**Hardware.** Measured costs of MR = 2: +4.0k LUTs (`_pn_lm128` 101,577 → 105,597), +129 DSPs, no BRAM. MR = 4 needs:
+- DSPs: two more sets of row multipliers, about +256 (862 of 1,248). They fit.
+- x buffer: 4 × 4,080 / 16 = 1,020 words, against 512 today (§4.2). That is 2 more BRAM36 tiles, 140 of 144.
+- LUTs: about +8k (two more accumulators, adders and writeback paths). That makes about 113.6k of 117,120 (97 %), with CLB already at 99.86 % and WNS +0.12 ns at 100 MHz.
+- The multipliers cannot be time-shared between rows instead. Each row's set consumes 128 B of weights per cycle, about the stream's rate, so sharing would halve the stream.
+
+So MR = 4 would roughly add 65 % to Llama's aggregate throughput (1.73× → 2.8–2.9×) at a short context. It does not fit this device comfortably: it needs about 8k LUTs freed elsewhere, or the same budget spent another way. W4A8 (`future_work.md` §1.5) is the alternative use: it halves the weight stream for one sequence and for two.
 
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
