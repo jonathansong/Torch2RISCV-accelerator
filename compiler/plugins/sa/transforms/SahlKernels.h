@@ -25,6 +25,21 @@ namespace mlir::iree_compiler::sa {
 std::optional<float> constF32(Value v);
 // An fp32 constant with exactly these bits.
 bool isF32Const(Value v, float want);
+// A generic's scalar input (its block argument) only multiplied with other
+// values, none a constant or the argument itself: sahl-to-sahw gives it to each
+// multiplication as a dynamic A (its bits in a PARAM, LDPARAM from DDR) when
+// the input is an fp32 scalar in DDR, sahw-fuse-ve merges that into the VE
+// computing the other operand.
+inline bool onlyScaled(Value arg) {
+  if (arg.use_empty()) return false;
+  for (OpOperand &u : arg.getUses()) {
+    auto m = dyn_cast<arith::MulFOp>(u.getOwner());
+    if (!m) return false;
+    Value other = m->getOperand(1 - u.getOperandNumber());
+    if (other == arg || constF32(other)) return false;
+  }
+  return true;
+}
 // qllama.to_i8 = clamp(round(nan_to_num(x)), -127, 127).to(i8) ending in fptosi:
 // x and the chain's operations, consumers first (the fptosi last).
 Value matchToI8(arith::FPToSIOp f, SmallVectorImpl<Operation *> &chain);

@@ -4,9 +4,11 @@
 // computes FUNC(OP(s1', s2) * A + B) (then REDUCE, then the output type
 // conversion), each stage rounded like the separate operation, so a VE that
 // only applies later stages to the result of an earlier VE merges into it
-// (the C3 folding rules): x * c -> A, x + c -> B, exp / rsqrt / 1/x / abs ->
-// FUNC, a reduction -> REDUCE, to_i8 -> int8 output. The intermediate buffer
-// must have no other reader.
+// (the C3 folding rules): x * c -> A, x * s -> A (s a scalar's bits in a PARAM,
+// a dynamic A), x + c -> B, exp / rsqrt / 1/x / abs -> FUNC, a reduction ->
+// REDUCE, to_i8 -> int8 output. The intermediate buffer must have no other
+// reader before a later VE overwrites it (a kernel's next chunk reusing its
+// temporaries).
 #include "../target/DescList.h"
 #include "SahlPasses.h"
 #include "SahwPasses.h"
@@ -78,14 +80,16 @@ struct SahwFuseVePass : public PassWrapper<SahwFuseVePass, OperationPass<>> {
     return 0;
   }
 
-  // dynamic fields allowed on merged VEs: LEN (4) and VALID (5), not added
-  static bool dynOf(sahw::VeOp v, Value &len, Value &valid) {
+  // dynamic fields allowed on merged VEs: LEN (4), VALID (5) and A (9: a scalar's
+  // bits through LDPARAM), not added
+  static bool dynOf(sahw::VeOp v, Value &len, Value &valid, Value *dynA = nullptr) {
     auto f = v.getDynFields();
     auto a = v.getDynAdd();
     for (size_t i = 0; i < f.size(); ++i) {
       if (a[i]) return false;
       if (f[i] == 4) len = v.getDyn()[i];
       else if (f[i] == 5) valid = v.getDyn()[i];
+      else if (f[i] == 9 && dynA) *dynA = v.getDyn()[i];
       else return false;
     }
     return true;
@@ -93,9 +97,9 @@ struct SahwFuseVePass : public PassWrapper<SahwFuseVePass, OperationPass<>> {
 
   // v2 only applies stages to src1 (a COPY without index modes or SWAPNEG)
   static bool stageOnly(sahw::VeOp v) {
-    Value len, valid;
+    Value len, valid, dynA;
     return v.getFp() && v.getOp() == 5 && v.getM1() == 0 && v.getP1() == 0 && v.getM2() == 0 && v.getSrc2() == 0 &&
-           v.getValid() == 0 && !v.getSwapneg() && v.getPeriod() == 0 && dynOf(v, len, valid) &&
+           v.getValid() == 0 && !v.getSwapneg() && v.getPeriod() == 0 && dynOf(v, len, valid, &dynA) &&
            (v.getTypes() & 3) == 3 && (v.getTypes() >> 4) == 0 && !v.getFenceBefore();
   }
 
@@ -116,25 +120,25 @@ struct SahwFuseVePass : public PassWrapper<SahwFuseVePass, OperationPass<>> {
         }
         if (!isa<sahw::VeOp, sahw::LdOp, sahw::StOp, sahw::TransposeOp>(ops[i])) break;   // no merging across control
       }
-      Value len1, valid1, len2, valid2;
+      Value len1, valid1, len2, valid2, dynA1, dynA2;
       if (!v1 || !v1.getFp() || v1.getLength() != v2.getLength() || v1.getReduce() != 0 || v1.getValid() != 0 ||
-          ((v1.getTypes() >> 2) & 3) != 3 || !dynOf(v1, len1, valid1))
+          ((v1.getTypes() >> 2) & 3) != 3 || !dynOf(v1, len1, valid1, &dynA1))
         continue;
-      dynOf(v2, len2, valid2);
+      dynOf(v2, len2, valid2, &dynA2);
       if (len1 != len2) continue;
-      bool usesA = bitsOf(v2.getA()) != ONE, usesB = bitsOf(v2.getB()) != NEG0, usesF = v2.getFunc() != 0,
+      bool usesA = bitsOf(v2.getA()) != ONE || dynA2, usesB = bitsOf(v2.getB()) != NEG0, usesF = v2.getFunc() != 0,
            usesR = v2.getReduce() != 0, usesV = bool(valid2);
       // stages: 1 A, 2 B, 3 FUNC, 4 VALID, 5 REDUCE, then the output conversion
       int need = usesA ? 1 : usesB ? 2 : usesF ? 3 : usesV ? 4 : usesR ? 5 : 6;
-      int have = valid1 ? 4 : stageOf(v1);
+      int have = valid1 ? 4 : dynA1 ? std::max(stageOf(v1), 1) : stageOf(v1);
       if (have >= need) continue;
-      if (usesV && v1.getDynFields().size() >= 2) continue;       // at most two dynamic fields
+      if (v1.getDynFields().size() + (usesV ? 1 : 0) + (dynA2 ? 1 : 0) > 2) continue;   // at most two dynamic fields
       // the intermediate has no other reader; nothing between touches v2's destination
       bool ok = true;
       Range dst2 = rangeOf(v2.getDst(), (v2.getLength() + d - 1) / d);
-      // (readers after the producer: earlier commands cannot see the change; for a
-      // -inf mask, which must merge, only of the words no later VE has overwritten
-      // since v2: e.g. a fused kernel's next row reusing the buffer)
+      // (readers after the producer: earlier commands cannot see the change; only of
+      // the words no later VE has overwritten since v2: e.g. a fused kernel's next
+      // row or chunk reusing the buffer)
       Range live = t;                         // the intermediate's words a later command could still read
       for (size_t k = i + 1; k < ops.size() && ok; ++k) {
         ops[k]->walk([&](Operation *op) {
@@ -144,16 +148,15 @@ struct SahwFuseVePass : public PassWrapper<SahwFuseVePass, OperationPass<>> {
           for (const Range &r : rs)
             if (r.overlaps(live)) ok = false;
         });
-        // (only for a -inf mask, which must merge; an overwrite of a static length, or
-        // of the same dynamic length as the mask's: one that may write less does not count)
+        // (an overwrite of a static length, or of the same dynamic length as the
+        // intermediate's: one that may write less does not count)
         // (VALID only selects the value or 0 per lane: all lanes up to the length written)
         auto sameLen = [&](sahw::VeOp v) {
           if (v.getDynFields().empty()) return true;
-          Value l, vl;
-          return dynOf(v, l, vl) && l && l == len1;
+          Value l, vl, a;
+          return dynOf(v, l, vl, &a) && (!l || l == len1);
         };
-        if (auto v = dyn_cast<sahw::VeOp>(ops[k]);
-            v && k > j && v1->hasAttr("sa.neginf") && v.getReduce() == 0 && sameLen(v)) {
+        if (auto v = dyn_cast<sahw::VeOp>(ops[k]); v && k > j && v.getReduce() == 0 && sameLen(v)) {
           // the words it writes are dead from here: the live part of the intermediate shrinks
           // (from either end; a write inside it keeps it whole), nothing left: stop
           Range w = rangeOf(v.getDst(), (v.getLength() + d - 1) / d);
@@ -178,15 +181,17 @@ struct SahwFuseVePass : public PassWrapper<SahwFuseVePass, OperationPass<>> {
         v1.setRowlen(v2.getRowlen());
         v1->removeAttr("sa.neginf");
       }
-      if (usesV) {
+      auto addDyn = [&](Value p, int32_t field) {
         SmallVector<int32_t> f(v1.getDynFields());
         SmallVector<bool> a(v1.getDynAdd());
-        v1.getDynMutable().append(valid2);
-        f.push_back(5);
+        v1.getDynMutable().append(p);
+        f.push_back(field);
         a.push_back(false);
         v1.setDynFields(f);
         v1.setDynAdd(a);
-      }
+      };
+      if (dynA2) addDyn(dynA2, 9);
+      if (usesV) addDyn(valid2, 5);
       v1.setTypes((v1.getTypes() & ~uint64_t(0xC)) | (v2.getTypes() & 0xC));
       v1.setDst(v2.getDst());
       v2.erase();

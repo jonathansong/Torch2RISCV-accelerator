@@ -109,3 +109,37 @@ func.func @quant_rows() {
   sahl.store %ql, %q : memref<8x64xi8>, memref<8x64xi8, #hal.descriptor_type<storage_buffer>>
   return
 }
+
+// -----
+
+// x0 * x1 * s, s an fp32 scalar in DDR (the second of two, 4 bytes in): its bits
+// by LDPARAM into a PARAM, the multiplication by it a dynamic A merged into the
+// VE of x0 * x1 (no copy of s, no broadcast word, no VE of its own).
+// FUSED-LABEL: sahw.template "scaled_by_param"
+// FUSED: sahw.ld
+// FUSED-NEXT: sahw.ldparam [[P:%.+]], %{{.+}} {add = 0 : i64, addr = 4 : i64, mul = 1 : i64}
+// FUSED-NEXT: sahw.ve dyn([[P]]) {a = 1.000000e+00 : f32, {{.*}}dyn_fields = array<i32: 9>, {{.*}}op = 2 : i64
+// FUSED-NEXT: sahw.st
+#map = affine_map<(d0) -> (d0)>
+#map0 = affine_map<(d0) -> ()>
+#pipeline_layout = #hal.pipeline.layout<bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer>]>
+func.func @scaled_by_param() {
+  %c0 = arith.constant 0 : index
+  %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) flags(ReadOnly) : memref<2x256xf32, #hal.descriptor_type<storage_buffer>>
+  %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) flags(ReadOnly) : memref<2xf32, #hal.descriptor_type<storage_buffer>>
+  %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) alignment(64) offset(%c0) : memref<256xf32, #hal.descriptor_type<storage_buffer>>
+  %x = memref.alloc() : memref<2x256xf32>
+  sahl.load %0, %x : memref<2x256xf32, #hal.descriptor_type<storage_buffer>>, memref<2x256xf32>
+  %x0 = memref.subview %x[0, 0] [1, 256] [1, 1] : memref<2x256xf32> to memref<256xf32, strided<[1]>>
+  %x1 = memref.subview %x[1, 0] [1, 256] [1, 1] : memref<2x256xf32> to memref<256xf32, strided<[1], offset: 256>>
+  %s = memref.subview %1[1] [1] [1] : memref<2xf32, #hal.descriptor_type<storage_buffer>> to memref<f32, strided<[], offset: 1>, #hal.descriptor_type<storage_buffer>>
+  %y = memref.alloc() : memref<256xf32>
+  linalg.generic {indexing_maps = [#map, #map, #map0, #map], iterator_types = ["parallel"]} ins(%x0, %x1, %s : memref<256xf32, strided<[1]>>, memref<256xf32, strided<[1], offset: 256>>, memref<f32, strided<[], offset: 1>, #hal.descriptor_type<storage_buffer>>) outs(%y : memref<256xf32>) {
+  ^bb0(%a: f32, %b: f32, %c: f32, %out: f32):
+    %3 = arith.mulf %a, %b : f32
+    %4 = arith.mulf %3, %c : f32
+    linalg.yield %4 : f32
+  }
+  sahl.store %y, %2 : memref<256xf32>, memref<256xf32, #hal.descriptor_type<storage_buffer>>
+  return
+}

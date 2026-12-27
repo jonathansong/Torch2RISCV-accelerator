@@ -79,7 +79,9 @@ struct Val {
   // Mask: innermost index <= / < an i64 scalar (`arg`, pred); Index: linalg.index `dim`; IntExpr / IdxCond: index arithmetic / conditions
   // (evaluated where used); ScalarArg: an i64 scalar input (`arg`); SwapSrc /
   // NegSwap: the pair swap of a buffer (negated)
-  enum Kind { None, Const, Mem, ToI8, I32OfI8, Index, IntExpr, IdxCond, ScalarArg, SwapSrc, NegSwap, Mask } kind = None;
+  // ParamF32: an fp32 scalar's bits in a PARAM (`param`), only multiplied (a dynamic A)
+  enum Kind { None, Const, Mem, ToI8, I32OfI8, Index, IntExpr, IdxCond, ScalarArg, SwapSrc, NegSwap, Mask, ParamF32 } kind = None;
+  Value param;
   arith::CmpIPredicate pred{};
   bool negInf = false;         // masked with -inf (only for a max reduction)
   float c = 0;
@@ -138,6 +140,7 @@ private:
     ~StaticLen() { l.curLen = saved; }
   };
   std::map<std::pair<void *, int>, Value> validParams;   // (i64 scalar, predicate) -> VALID count
+  std::map<std::pair<void *, int64_t>, Value> f32Params; // (BASE, byte offset) -> an fp32 scalar's bits
   // its schedule: as sahl-schedule chose (the attributes), else chosen here
 
   bool fail(const std::string &m);

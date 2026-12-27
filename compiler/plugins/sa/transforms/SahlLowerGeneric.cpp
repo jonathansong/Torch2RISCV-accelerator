@@ -317,6 +317,39 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
       vals[body.getArgument(i)] = v;
       continue;
     }
+    // an fp32 scalar in DDR only multiplied (onlyScaled, none of the products of two
+    // such scalars; the binding not written by the dispatch: LDPARAM reads it at
+    // fetch time): its bits in a PARAM, once per kernel, a dynamic A
+    if (m.getNumResults() == 0 && mt.getRank() == 0 && mt.getElementType().isF32() && !locals.count(in) &&
+        onlyScaled(body.getArgument(i)) && llvm::all_of(body.getArgument(i).getUsers(), [&](Operation *u) {
+          return llvm::all_of(u->getOperands(), [&](Value o) {
+            auto ba = dyn_cast<BlockArgument>(o);
+            return !ba || ba.getOwner() != &body || int(ba.getArgNumber()) >= nin ||
+                   maps[ba.getArgNumber()].getNumResults() != 0 || o == body.getArgument(i);
+          });
+        })) {
+      Value root = ddrRoot(in);
+      bool written = !root;
+      if (root)
+        f.walk([&](Operation *w) {
+          if (auto st = dyn_cast<sahl::StoreOp>(w)) written |= ddrRoot(st.getDst()) == root;
+          else if (auto sc = dyn_cast<sahl::ScatterOp>(w)) written |= ddrRoot(sc.getDest()) == root;
+        });
+      std::optional<Ddr> r;
+      if (!written) r = ddrOf(in);
+      if (r && r->off % 4 == 0 && !r->dyn && !r->dynRows && !r->dynMid) {
+        Value &p = f32Params[{r->base.getAsOpaquePointer(), r->off}];
+        if (!p) {
+          p = privateParam();
+          sahw::LdParamOp::create(bb, loc, r->base, p, r->off, 1, 0, ValueRange{});
+        }
+        v.kind = Val::ParamF32;
+        v.param = p;
+        vals[body.getArgument(i)] = v;
+        continue;
+      }
+      err.clear();
+    }
     auto lb = bufOf(in);
     if (!lb) return false;
     v.kind = Val::Mem;
@@ -460,7 +493,9 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
   // scalar (one broadcast word) / per row (a word per row) when the operands
   // only depend on those (as C3: the uniform value is computed once)
   auto temp = [&](const Val &x1, const std::optional<Val> &x2, ::sa::VOp op, float A, float B, ::sa::VFunc fn,
-                  bool swapneg = false) -> Val {
+                  bool swapneg = false, Value dynA = Value()) -> Val {
+    SmallVector<DynF> dyn;
+    if (dynA) dyn.push_back({::sa::DYN_VE_A, dynA, false});
     int u = x1.uni;
     if (x2) u = (u == 0 || x2->uni == 0) ? 0 : std::max(u, x2->uni);
     Opd s1 = x1.o;
@@ -481,13 +516,13 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
       perWord(s1, x1.uni);
       if (s2) perWord(*s2, x2->uni);
       LocalBuf t = newLocal(::sa::VT_F32, words, true);
-      ve(s1, s2, t.la, ::sa::VT_F32, words * d, op, A, B, fn);
+      ve(s1, s2, t.la, ::sa::VT_F32, words * d, op, A, B, fn, ::sa::RED_NONE, 0, 0, dyn);
       v.o = u == 1 ? Opd{t.la, ::sa::VT_F32, ::sa::IDX_DIV, 0xFFFF} : Opd{t.la, ::sa::VT_F32, ::sa::IDX_DIV, wordsPerRow};
       v.uni = u;
       return v;
     }
     LocalBuf t = newLocal(::sa::VT_F32, n);
-    ve(s1, s2, t.la, ::sa::VT_F32, n, op, A, B, fn, ::sa::RED_NONE, 0, 0, {}, swapneg);
+    ve(s1, s2, t.la, ::sa::VT_F32, n, op, A, B, fn, ::sa::RED_NONE, 0, 0, dyn, swapneg);
     v.o = {t.la, ::sa::VT_F32, ::sa::IDX_LIN, 0};
     v.producer = lastVe;
     return v;
@@ -675,6 +710,12 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
       Value lhs = op->getOperand(0), rhs = op->getOperand(1);
       if (reduction && (lhs == acc || rhs == acc)) continue;          // the combiner, at the yield
       Val a = valOf(lhs), b = valOf(rhs);
+      if (a.kind == Val::ParamF32 || b.kind == Val::ParamF32) {           // x * s: s a dynamic A
+        if (a.kind == Val::ParamF32) std::swap(a, b);
+        if (!isa<arith::MulFOp>(op) || a.kind != Val::Mem) return fail("a scalar by PARAM other than a factor");
+        vals[res] = temp(a, std::nullopt, ::sa::VOP_COPY, 1.0f, NEG0, ::sa::FUNC_NONE, false, b.param);
+        continue;
+      }
       bool comm = isa<arith::AddFOp, arith::MulFOp, arith::MaximumFOp, arith::MinimumFOp>(op);
       if (a.kind == Val::Const && b.kind == Val::Const) return fail("constant folding left to the compiler");
       if (b.kind == Val::Const || (comm && a.kind == Val::Const)) {

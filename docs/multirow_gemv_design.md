@@ -406,6 +406,54 @@ Without the bound of §5.3, Llama's two-row gated FFN is unfused: the gate / up 
 
 The commands went down 3× and the chains (`HAZ_VE`) by a third, but the time much less. The VE's active time hardly changed: the pair's epilogue is bounded by the fp32 VE's element throughput (two rows' gating, about 0.7 of the weight stream for Qwen3), not by the commands or their dependences. Qwen3's 1.2 ms of device time per step does not show in its wall-clock step, which is within noise of before. What is left of the pair's exposed time is the VE work itself (fewer fp32 operations per element in the gating, or more VE throughput) and the tail after the stream (the last chunk's gating, the amax and int8 output pieces of `ffnRowTail`).
 
+### 4.8 Fewer VE commands per gating element (2026-12-27)
+
+**Why.** After §4.7 a row's gating over a chunk of Llama's FFN pair was 12 VE commands of 1,024 elements, plus a one-word broadcast:
+- dequantization: `acc · col`, then `· s` (s the row's activation scale, broadcast first);
+- `−g`, `exp`, `+1`, `1/x`;
+- the same dequantization for up;
+- `σ · g`, `· u`, a final copy into h.
+
+A VE computes `FUNC(OP(s1, s2) · A + B)`. Merging stages into one command gives the same bits as the separate commands, because each stage rounds like its operation. `sahw-fuse-ve` already merges stages, yet half of these commands were left alone. Nothing new in the hardware was needed; both changes are in the compiler and the results stay bit-exact.
+
+**1. `sahw-fuse-ve` liveness.** A merge needs the intermediate to have no other reader. The pass counted any later read of the same words as a reader, including a read after a later VE had overwritten them. Only a −inf mask was given the overwrite rule. In a chunked kernel the temporaries are reused two chunks later (and by the tail's pieces), so `−g → exp`, `+1 → 1/x` and the final copy only merged where an address happened not to be reused. Now a later VE that writes over the intermediate (a static length, or the same dynamic length) ends its live range for every merge. Effect: 12 → 10 commands per row and chunk; across the golden corpus, smaller dispatches only.
+
+**2. A scalar as a dynamic A.** Before, the row's activation scale was copied into each bank (DMA, plus LDPARAM for a 4-byte offset), broadcast by a one-word REDUCE, and multiplied in a command of its own.
+- `onlyScaled` (`SahlKernels.h`): an fp32 rank-0 input whose every use is a multiplication with a non-constant.
+- `expandFfn` hands such an input to the gating straight from DDR, no copy.
+- `sahl-to-sahw` reads such an input through LDPARAM, once per kernel (`f32Params`), and only if the dispatch does not write its binding: LDPARAM reads DDR at fetch time. Each `x · s` becomes a COPY with A taken from the PARAM (`DYN_VE_A`).
+- `sahw-fuse-ve` merges a dynamic A into the producer like a constant A, within the two dynamic fields a command may carry. `acc · col · s` becomes one command.
+
+Lit: `sahl_to_sahw.mlir` `scaled_by_param`.
+
+**Result per row and chunk.** 6 commands, no broadcast:
+- `(acc_g · col_g) · s`
+- `exp(−x)`
+- `1/(x + 1)`
+- `(acc_u · col_u) · s`
+- `σ · g`
+- `· u`, written into h directly.
+
+Llama's FFN pair dispatch went from 272 to 182 VE commands. The oracle is OK on it at T 16, T 3 dirty and T 64 full-i8.
+
+**Checks.**
+- Lit 34/34.
+- Golden: 29 dispatches changed, all smaller (decode FFN, MoE experts, a few prefill element-wise ones); re-recorded. The oracle gives the same results on them as on the recorded binaries. The only failures are at T 3 and are the known decode-attention `TRANSPOSE shape` / `VE fp shape` and the MoE slice's DDR range; the recorded binaries fail the same way.
+- Two-slot builds (`build/hfgen/g4x/{qwen3,llama}_s2sc`): 60 / 37 dispatches changed. Oracle OK at T 16 and T 64 full-i8; at T 3 dirty the same decode-attention failures as the §4.7 binaries. Sim slots PASS.
+
+**Board** (bundles `build/deploy_g4sc_{qwen3,llama}`, the `_rp` overlay; S1–S4 bit-exact on both):
+
+| | row pitch (§4.7) | merged gating |
+|---|---:|---:|
+| Llama `decode2` ms per step (S6) | 149.76 | **148.38** |
+| Llama tokens/s vs one sequence | 1.62× | **1.63×** |
+| Llama `decode2` device cycles per step | 13,484k | 13,362k |
+| Llama FFN pair, 32 calls: cycles / VE commands / VE active | 10.53M / 8,704 / 3.35M | 10.32M / 5,824 / 2.95M |
+| Qwen3 `decode2` ms per step (S6) | 110.37 | 109.77 |
+| Qwen3 FFN pair, 56 calls: cycles / VE commands / VE active | 3.74M / 9,128 / 2.20M | 3.68M / 6,552 / 1.99M |
+
+The pair's LD busy time is unchanged (8.84M for Llama): the weight stream is the floor. VE active fell by about 12 %, LD idle a little, `HAZ_VE` not at all. Halving the gating's commands saves much less than half of the pair's VE time. The gating is no longer what the pair waits on; what is left is the tail after the stream (the last chunk's gating, `ffnRowTail`'s amax and int8 pieces) and the chains between the remaining commands.
+
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
 ### 5.1 What exists

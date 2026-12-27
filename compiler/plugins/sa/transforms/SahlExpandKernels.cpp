@@ -795,13 +795,22 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   Value xl = pair ? e.alloc({2, K}, IntegerType::get(ctx, 8), "spad_a", "packed")
                   : e.alloc({K}, IntegerType::get(ctx, 8), "spad_a", "packed");
   sahl::LoadOp::create(e.b, e.loc, pair ? pair->x : p.x, xl);
-  // the scalar inputs: one copy per bank (each chunk broadcasts its own; a pair: per row)
+  // the scalar inputs: one copy per bank (each chunk broadcasts its own; a pair:
+  // per row), or, an fp32 scalar only multiplied (onlyScaled), the DDR source
+  // itself: the lowering gives it to the multiplications as a dynamic A (a
+  // PARAM), no copy, no broadcast, no command of its own
   llvm::DenseMap<int, Value> scs[2][2];
+  Block &epiBody = p.epi.getRegion().front();
   for (int64_t r = 0; r < R; ++r) {
     const auto &wh = pair ? pair->whole[r] : p.whole;
     if (int64_t(wh.size()) != nw) return false;
     for (int64_t q = 0; q < nw; ++q)
       for (int bank = 0; bank < 2; ++bank) {
+        auto wt = cast<MemRefType>(wh[q].second.getType());
+        if (wt.getRank() == 0 && wt.getElementType().isF32() && onlyScaled(epiBody.getArgument(wh[q].first))) {
+          scs[r][bank][wh[q].first] = wh[q].second;
+          continue;
+        }
         Value v = placed({}, f32, bank * cb + oW + r * nw + q);
         sahl::LoadOp::create(e.b, e.loc, wh[q].second, v);
         scs[r][bank][wh[q].first] = v;
