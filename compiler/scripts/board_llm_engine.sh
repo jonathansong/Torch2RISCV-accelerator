@@ -12,6 +12,7 @@
 # sa-llm-run.engine (the aarch64 builds) and test_llm_engine.py; the bundles
 # /home/ubuntu/deploy_hfgen_<model>c_v314 (with manifest.json).
 #   sudo bash board_llm_engine.sh smollm2 [qwen3 llama gemma]     (NEAR_CTX=1: E2 near n_ctx)
+# BUNDLE_TAG (default v314): the bundles deploy_hfgen_<model>c_<tag>, deploy_moe_granite24q_<tag>
 set -u
 source /etc/profile.d/pynq_venv.sh
 source /etc/profile.d/xrt_setup.sh 2>/dev/null
@@ -46,8 +47,8 @@ EOF
 }
 
 for m in "${@:-smollm2}"; do
-  B=/home/ubuntu/deploy_hfgen_${m}c_v314
-  [ "$m" = granite ] && B=/home/ubuntu/deploy_moe_granite24q_v314     # (decode only)
+  B=/home/ubuntu/deploy_hfgen_${m}c_${BUNDLE_TAG:-v314}
+  [ "$m" = granite ] && B=/home/ubuntu/deploy_moe_granite24q_${BUNDLE_TAG:-v314}     # (decode only)
   MB=$(awk '{print $NF}' "$B/board.txt")
   LOG=$E/results_${m}.log
   cd "$B" || exit 1
