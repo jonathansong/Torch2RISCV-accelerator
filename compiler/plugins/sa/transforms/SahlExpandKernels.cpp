@@ -81,6 +81,7 @@
 // the order in which the lowering emitted the commands and allocated the
 // words before, so the descriptors are the same (the golden corpus).
 #include <cstdlib>
+#include <functional>
 #include "SahlDialect.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
 #include "SahlKernels.h"
@@ -726,6 +727,13 @@ struct FfnPair {
   Value out[2];
   SmallVector<std::pair<int, Value>> whole[2];
   bool rpitch = false;
+  // (rpitch: a piece of row r's amax over a slice of its h, right after the row's
+  // gating of a chunk; FfnTail::amaxPiece)
+  std::function<void(OpBuilder &, Location, int64_t, Value, int64_t)> amax;
+  // (rpitch, out: h split over the banks, row r's slice of chunk i in chunk i's
+  // bank, so that a chunk's gating touches only its own bank, as the next
+  // chunk's GEMVs write the other: the scoreboard tracks hazards per bank half)
+  SmallVector<SmallVector<Value>> *hs = nullptr;
 };
 
 bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
@@ -772,16 +780,39 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   for (Operation &o : p.epi.getRegion().front().without_terminator())
     if (!isa<arith::TruncIOp, arith::SIToFPOp, arith::ExtSIOp>(o)) ++steps;
   const int64_t R = pair ? 2 : 1;
+  // (a pair's h split over the banks, hs: each bank's half reserved above its scratch)
+  const bool hsplit = pair && pair->rpitch && pair->hs;
   auto fits = [&](int64_t c) {
     return (2 * R + nch_) * c + (split ? (nt / c + 1) / 2 * c : 0) + R * nw <= scr;
   };
   int64_t nc = std::min<int64_t>((cb - scr) / (2 * std::max<int64_t>(steps, 1)), std::max<int64_t>(nt / kFfnChunks, 1));
   while (nc > 1 && (nt % nc || !fits(nc))) --nc;
   if (nc < 1 || !fits(nc)) return false;
-  const int64_t nch = nt / nc, kBlock = std::min<int64_t>(K, 65535 / d / d * d), oH = (2 * R + nch_) * nc;
-  const int64_t oW = oH + (split ? (nch + 1) / 2 * nc : 0);
   int64_t ncg = std::min<int64_t>(nc, 8);
   while (nc % ncg) --ncg;
+  // chunk i: strips [cs[i], cs[i] + cn[i]). nc each, but for a pair with a split h
+  // (§4.9) the last ones taper (..., 4, 2, 1, 1 groups of ncg): a chunk's gating
+  // (about 0.4 of its stream for Llama's pair) then hides under the next one's,
+  // and only the last, one group's, is left after the weight stream
+  SmallVector<int64_t> cs, cn;
+  {
+    SmallVector<int64_t> taper;
+    int64_t tsum = 0;
+    if (hsplit && nt / nc >= 2)
+      for (int64_t t = ncg; t < nc && tsum + t <= nt - nc; t = taper.size() == 1 ? t : 2 * t) {
+        taper.push_back(t);
+        tsum += t;
+      }
+    const int64_t full = (nt - tsum) / nc, left = nt - tsum - full * nc;
+    for (int64_t i = 0; i < full; ++i) cn.push_back(nc);
+    if (left) cn.push_back(left);
+    for (auto it = taper.rbegin(); it != taper.rend(); ++it) cn.push_back(*it);
+    llvm::sort(cn, [](int64_t a, int64_t b) { return a > b; });
+    for (int64_t c = 0, i = 0; i < int64_t(cn.size()); c += cn[i++]) cs.push_back(c);
+    if (llvm::any_of(cn, [&](int64_t c) { return c % ncg; })) return false;
+  }
+  const int64_t nch = int64_t(cn.size()), kBlock = std::min<int64_t>(K, 65535 / d / d * d), oH = (2 * R + nch_) * nc;
+  const int64_t oW = oH + (split ? (nch + 1) / 2 * nc : 0);
   if (pair && (kBlock != K || split)) return false;  // (a pair: one K block, x's rows contiguous)
   Expander e{OpBuilder(k), k.getLoc(), d};
   MLIRContext *ctx = k.getContext();
@@ -824,6 +855,18 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
       acc[bank][j] = rp ? placed({R, nc, d}, i32, bank * cb + j * R * nc) : placed({R * nc, d}, i32, bank * cb + j * R * nc);
     for (int64_t m = 0; m < nch_; ++m) cols[bank].push_back(placed({nc * d}, f32, bank * cb + (2 * R + m) * nc));
     if (split) hb[bank] = placed({(nch + 1) / 2 * nc * d}, f32, bank * cb + oH);
+    if (hsplit) {
+      hb[bank] = e.alloc({R * ((nch + 1) / 2) * nc * d}, f32, "acc", "packed");
+      sahl::ReserveOp::create(e.b, e.loc, hb[bank], false)->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
+    }
+  }
+  // a pair's split h: row r's slice of chunk i in chunk i's bank (the views made
+  // here, at the kernel: the tail's output pieces read them after it)
+  if (hsplit) {
+    pair->hs->assign(R, {});
+    for (int64_t r = 0; r < R; ++r)
+      for (int64_t i = 0; i < nch; ++i)
+        (*pair->hs)[r].push_back(e.sub(hb[i & 1], {(i / 2 * R + r) * nc * d}, {cn[i] * d}));
   }
   auto hSlice = [&](Expander &x, int64_t i) {
     return split ? x.sub(hb[i & 1], {i / 2 * nc * d}, {nc * d}) : x.sub(p.out, {i * nc * d}, {nc * d});
@@ -837,15 +880,16 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
     for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
       const int64_t kb = std::min(kBlock, K - k0);
       Value xs = kb == K ? xl : e.sub(xl, {k0}, {kb});
-      sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w[j], {i * nc + g, k0, 0}, {ncg, kb, d}), accOf(i, j, g), k0 > 0);
+      sahl::GemvOp::create(e.b, e.loc, xs, e.sub(p.w[j], {cs[i] + g, k0, 0}, {ncg, kb, d}), accOf(i, j, g), k0 > 0);
     }
   };
   auto gemvs = [&](int64_t i, int j) {
-    for (int64_t g = 0; g < nc; g += ncg) gemvGroup(i, j, g);
+    for (int64_t g = 0; g < cn[i]; g += ncg) gemvGroup(i, j, g);
   };
   auto scales = [&](int64_t i) {
     for (int64_t m = 0; m < nch_; ++m)
-      sahl::LoadOp::create(e.b, e.loc, e.sub(p.chunked[m].second, {i * nc * d}, {nc * d}), cols[i & 1][m]);
+      sahl::LoadOp::create(e.b, e.loc, e.sub(p.chunked[m].second, {cs[i] * d}, {cn[i] * d}),
+                           cn[i] == nc ? cols[i & 1][m] : e.sub(cols[i & 1][m], {0}, {cn[i] * d}));
   };
   // a piece of g (the amax or the int8 output) over chunk i's slice of h
   auto piece = [&](OpBuilder &ib, linalg::GenericOp g, int64_t i, bool reduce) {
@@ -859,6 +903,33 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
     g.getRegion().cloneInto(&c.getRegion(), map);
     if (reduce && i > 0) c->setAttr("sahl.accumulate", UnitAttr::get(ctx));
     return c;
+  };
+  // a pair with a row pitch: row r's gating over strips [g0, g0 + n) of chunk i
+  // (its accumulators' strips, the scales' slice, row r's scalars, h[r]'s slice),
+  // then the row's amax piece over it
+  auto gatingRp = [&](int64_t i, int64_t r, int64_t g0, int64_t n) -> bool {
+    const int bank = int(i & 1);
+    SmallVector<Value> ins;
+    for (int in = 0; in < p.epi.getNumDpsInputs(); ++in) {
+      if (in == p.accIn[0] || in == p.accIn[1]) {
+        Value a = e.sub(acc[bank][in == p.accIn[0] ? 0 : 1], {r, g0, 0}, {1, n, d});
+        ins.push_back(memref::CollapseShapeOp::create(e.b, e.loc, a, ArrayRef<ReassociationIndices>{{0, 1, 2}}));
+      } else if (scs[r][bank].count(in)) {
+        ins.push_back(scs[r][bank][in]);
+      } else {
+        auto it = llvm::find_if(p.chunked, [&](auto &c) { return c.first == in; });
+        if (it == p.chunked.end()) return false;
+        Value c = cols[bank][it - p.chunked.begin()];
+        ins.push_back(n == nc ? c : e.sub(c, {g0 * d}, {n * d}));
+      }
+    }
+    Value o = hsplit && g0 == 0 && n == cn[i] ? (*pair->hs)[r][i] : e.sub(pair->out[r], {(cs[i] + g0) * d}, {n * d});
+    auto gn = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{o}, row->maps, row->iters);
+    IRMapping map;
+    p.epi.getRegion().cloneInto(&gn.getRegion(), map);
+    gn->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
+    if (pair->amax) pair->amax(e.b, e.loc, r, o, bank);     // (the row's amax piece over its slice)
+    return true;
   };
   if (split) sahl::ReserveOp::create(e.b, e.loc, red.getDpsInits()[0], true);
   gemvs(0, 0);
@@ -877,7 +948,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
     SmallVector<std::pair<int, int64_t>> nextG;   // (projection, group) of chunk i + 1, in issue order
     if (inter) {
       for (int j = 0; j < 2; ++j)
-        for (int64_t g = 0; g < nc; g += ncg) nextG.push_back({j, g});
+        for (int64_t g = 0; g < cn[i + 1]; g += ncg) nextG.push_back({j, g});
     } else if (i + 1 < nch) {
       gemvs(i + 1, 0);
     }
@@ -897,24 +968,12 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
       for (int64_t r = 0; r < R; ++r) {
         const size_t upTo = (nextG.size() * size_t(r + 1) + R - 1) / R;
         while (nextAt < upTo) nextGemv();
-        SmallVector<Value> ins;
-        for (int in = 0; in < p.epi.getNumDpsInputs(); ++in) {
-          if (in == p.accIn[0] || in == p.accIn[1]) {
-            Value a = e.sub(acc[bank][in == p.accIn[0] ? 0 : 1], {r, 0, 0}, {1, nc, d});
-            ins.push_back(memref::CollapseShapeOp::create(e.b, e.loc, a, ArrayRef<ReassociationIndices>{{0, 1, 2}}));
-          } else if (scs[r][bank].count(in)) {
-            ins.push_back(scs[r][bank][in]);
-          } else {
-            auto it = llvm::find_if(p.chunked, [&](auto &c) { return c.first == in; });
-            if (it == p.chunked.end()) return false;
-            ins.push_back(cols[bank][it - p.chunked.begin()]);
-          }
-        }
-        Value o = e.sub(pair->out[r], {i * nc * d}, {nc * d});
-        auto gn = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{o}, row->maps, row->iters);
-        IRMapping map;
-        p.epi.getRegion().cloneInto(&gn.getRegion(), map);
-        gn->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
+        // (a scope per row: its temps released before the next row's, so that both
+        // rows' fit in the chunk's bank)
+        auto rs = sahl::ScopeOp::create(e.b, e.loc, /*keep=*/true, /*spad_from=*/IntegerAttr());
+        OpBuilder::InsertionGuard rg(e.b);
+        e.b.setInsertionPointToEnd(&rs.getBody().emplaceBlock());
+        if (!gatingRp(i, r, 0, cn[i])) return false;
       }
     } else if (pair) {
       // per row and group: the accumulators' rows, the scales' slice, row r's scalars, h[r]'s slice
@@ -1002,17 +1061,63 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
 // M N / D words per fp32 operation, which with h left no room in ACC for
 // Llama's N = 8192 (docs/multirow_gemv_design.md §5.3). Left to the lowering
 // when they have another form.
-static void ffnRowTail(sahl::KernelOp k, const FfnPlan &p, int64_t d) {
+//
+// early (§4.9): the amax's [M] reserved and each row's element filled at the
+// kernel, so that a pair's chunks take its pieces (amaxPiece, right after a
+// row's gating of the chunk, under the next chunk's weight stream); the rows
+// the chunks did not cover get theirs after the kernel as before. An abs-max
+// gives the same bits in any order (values >= +0).
+struct FfnTail {
+  linalg::GenericOp red, ew;
+  SmallVector<linalg::GenericOp> mids;
+  Value ident;
+  linalg::FillOp fill0;
+  int64_t M = 0, N = 0, P = 0;
+  bool early = false;
+  SmallVector<Value> ro;          // early: row r's amax element (a view made at the kernel)
+  SmallVector<bool> done;         // rows whose amax pieces the chunks gave
+  SmallVector<SmallVector<Value>> hs;   // a pair's split h (FfnPair::hs): the output's pieces read these
+
+  // a piece of row r's amax over `slice` (a 1-D view of h[r]), in the current scope
+  void amaxPiece(OpBuilder &b, Location loc, int64_t r, Value slice, int64_t bank) {
+    MLIRContext *ctx = b.getContext();
+    AffineMap id1 = AffineMap::get(1, 0, {getAffineDimExpr(0, ctx)}, ctx), sc1 = AffineMap::get(1, 0, {}, ctx);
+    auto c = linalg::GenericOp::create(b, loc, TypeRange{}, ValueRange{slice}, ValueRange{ro[r]},
+                                       ArrayRef<AffineMap>{id1, sc1},
+                                       ArrayRef<utils::IteratorType>{utils::IteratorType::reduction});
+    IRMapping map;
+    red.getRegion().cloneInto(&c.getRegion(), map);
+    if (done[r]) c->setAttr("sahl.accumulate", UnitAttr::get(ctx));
+    c->setAttr("sa.prefer_bank", b.getI64IntegerAttr(bank));
+    done[r] = true;
+  }
+};
+
+// a 1-D view: row r of v (rank-reduced), elements [off, off + P) of it (a 1-D v: element r)
+static Value tailRowSlice(OpBuilder &b, Location loc, Value v, int64_t r, int64_t off, int64_t P) {
+  auto t = cast<MemRefType>(v.getType());
+  SmallVector<OpFoldResult> o{b.getIndexAttr(r)}, sz{b.getIndexAttr(1)}, st{b.getIndexAttr(1)};
+  if (t.getRank() == 2) {
+    o.push_back(b.getIndexAttr(off));
+    sz.push_back(b.getIndexAttr(P));
+    st.push_back(b.getIndexAttr(1));
+  }
+  auto shape = t.getRank() == 2 ? SmallVector<int64_t>{P} : SmallVector<int64_t>{};
+  auto rt = memref::SubViewOp::inferRankReducedResultType(shape, t, o, sz, st);
+  return memref::SubViewOp::create(b, loc, rt, v, o, sz, st);
+}
+
+static bool ffnTailAnalyze(sahl::KernelOp k, const FfnPlan &p, int64_t d, FfnTail &t) {
   auto ht = cast<MemRefType>(p.out.getType());
-  if (ht.getRank() != 2) return;
+  if (ht.getRank() != 2) return false;
   const int64_t M = ht.getDimSize(0), N = ht.getDimSize(1);
   MLIRContext *ctx = k.getContext();
   AffineExpr d0 = getAffineDimExpr(0, ctx), d1 = getAffineDimExpr(1, ctx);
   AffineMap idm = AffineMap::get(2, 0, {d0, d1}, ctx), rowm = AffineMap::get(2, 0, {d0}, ctx),
             scm = AffineMap::get(2, 0, {}, ctx);
   auto rowVec = [&](Value v) {
-    auto t = cast<MemRefType>(v.getType());
-    return t.getRank() == 1 && t.getDimSize(0) == M;
+    auto ty = cast<MemRefType>(v.getType());
+    return ty.getRank() == 1 && ty.getDimSize(0) == M;
   };
   linalg::GenericOp red, ew;
   for (Operation *u : p.out.getUsers()) {
@@ -1034,7 +1139,7 @@ static void ffnRowTail(sahl::KernelOp k, const FfnPlan &p, int64_t d) {
              cast<MemRefType>(o.getType()).getShape() == ht.getShape())
       ew = g;
   }
-  if (!red || !ew || ew->isBeforeInBlock(red)) return;
+  if (!red || !ew || ew->isBeforeInBlock(red)) return false;
   // nothing between the kernel and the output reads h but the two; the amax
   // only by element-wise work on [M] vectors and scalars (its scale, IREE's:
   // row by row, decode's scalar form, between the amax's pieces and the output's)
@@ -1043,16 +1148,18 @@ static void ffnRowTail(sahl::KernelOp k, const FfnPlan &p, int64_t d) {
     if (o == red.getOperation()) continue;
     bool readsMax = false;
     for (Value v : o->getOperands()) {
-      if (v == p.out) return;
+      if (v == p.out) return false;
       readsMax |= v == red.getDpsInits()[0];
     }
     if (!readsMax) continue;
     auto g = dyn_cast<linalg::GenericOp>(o);
     if (!g || g.getNumLoops() != 1 || g.getNumReductionLoops() || !llvm::all_of(o->getOperands(), [&](Value v) {
-          auto t = dyn_cast<MemRefType>(v.getType());
-          return t && (t.getRank() == 0 || rowVec(v));
+          auto ty = dyn_cast<MemRefType>(v.getType());
+          return ty && (ty.getRank() == 0 || rowVec(v));
         }))
-      return;
+      return false;
+    for (Value v : g.getDpsInits())
+      if (!rowVec(v)) return false;
     mids.push_back(g);
   }
   // the amax's identity, its fill (the lowering reads a reduction's init from
@@ -1062,40 +1169,68 @@ static void ffnRowTail(sahl::KernelOp k, const FfnPlan &p, int64_t d) {
   for (Operation *u : red.getDpsInits()[0].getUsers())
     if (auto fl = dyn_cast<linalg::FillOp>(u); fl && fl->getBlock() == k->getBlock() && fl->isBeforeInBlock(red))
       ident = fl.getInputs()[0], fill0 = fl;
-  if (!ident || !ident.getDefiningOp<arith::ConstantOp>()) return;
+  if (!ident || !ident.getDefiningOp<arith::ConstantOp>()) return false;
   // its other uses: the fill, the amax, then the scale work and the output
   for (Operation *u : red.getDpsInits()[0].getUsers())
-    if (u != fill0.getOperation() && u->getBlock() == k->getBlock() && u->isBeforeInBlock(red)) return;
+    if (u != fill0.getOperation() && u->getBlock() == k->getBlock() && u->isBeforeInBlock(red)) return false;
   int64_t P = std::min<int64_t>(N, 128 * d);
   while (P > d && (N % P || P % d)) P -= d;
-  if (N % P || P % d) return;
-  // a 1-D view: row r of v (rank-reduced), elements [off, off + P) of it
-  auto rowSlice = [&](OpBuilder &b, Location loc, Value v, int64_t r, int64_t off) -> Value {
-    auto t = cast<MemRefType>(v.getType());
-    SmallVector<OpFoldResult> o{b.getIndexAttr(r)}, sz{b.getIndexAttr(1)}, st{b.getIndexAttr(1)};
-    if (t.getRank() == 2) {
-      o.push_back(b.getIndexAttr(off));
-      sz.push_back(b.getIndexAttr(P));
-      st.push_back(b.getIndexAttr(1));
-    }
-    auto shape = t.getRank() == 2 ? SmallVector<int64_t>{P} : SmallVector<int64_t>{};
-    auto rt = memref::SubViewOp::inferRankReducedResultType(shape, t, o, sz, st);
-    return memref::SubViewOp::create(b, loc, rt, v, o, sz, st);
+  if (N % P || P % d) return false;
+  t.red = red;
+  t.ew = ew;
+  t.mids = std::move(mids);
+  t.ident = ident;
+  t.fill0 = fill0;
+  t.M = M;
+  t.N = N;
+  t.P = P;
+  t.done.assign(M, false);
+  return true;
+}
+
+// the amax's [M] reserved (broadcast words) and each row's element filled at
+// the kernel: when the [M] and the identity are defined before it
+static void ffnTailEarly(sahl::KernelOp k, FfnTail &t) {
+  Value mx = t.red.getDpsInits()[0];
+  auto before = [&](Value v) {
+    Operation *def = v.getDefiningOp();
+    return !def || def->getBlock() != k->getBlock() || def->isBeforeInBlock(k);
+  };
+  if (!before(mx) || !before(t.ident)) return;
+  OpBuilder b(k);
+  Location loc = k.getLoc();
+  t.fill0.erase();
+  sahl::ReserveOp::create(b, loc, mx, true);
+  for (int64_t r = 0; r < t.M; ++r) {
+    t.ro.push_back(tailRowSlice(b, loc, mx, r, 0, t.P));
+    linalg::FillOp::create(b, loc, ValueRange{t.ident}, ValueRange{t.ro.back()});
+  }
+  t.early = true;
+}
+
+static void ffnTailFinish(const FfnPlan &p, FfnTail &t) {
+  linalg::GenericOp red = t.red, ew = t.ew;
+  const int64_t M = t.M, N = t.N, P = t.P;
+  MLIRContext *ctx = red.getContext();
+  auto rowVec = [&](Value v) {
+    auto ty = cast<MemRefType>(v.getType());
+    return ty.getRank() == 1 && ty.getDimSize(0) == M;
   };
   AffineMap id1 = AffineMap::get(1, 0, {getAffineDimExpr(0, ctx)}, ctx), sc1 = AffineMap::get(1, 0, {}, ctx);
   // row r of an [M] vector: one view for all its uses (an element-wise result
   // written into a broadcast buffer gets a packed buffer of its own, which the
   // lowering binds to the value written: every later reader reads that value)
   llvm::DenseMap<std::pair<Value, int64_t>, Value> rv;
+  for (int64_t r = 0; r < int64_t(t.ro.size()); ++r) rv[{red.getDpsInits()[0], r}] = t.ro[r];
   OpBuilder vb(red);
   auto rview = [&](Value v, int64_t r) {
     auto [it, fresh] = rv.try_emplace({v, r}, Value());
-    if (fresh) it->second = rowSlice(vb, red.getLoc(), v, r, 0);
+    if (fresh) it->second = tailRowSlice(vb, red.getLoc(), v, r, 0, P);
     return it->second;
   };
   // (the whole vector's fill allocated it before the pieces, packed: each row's
   // fill instead, the reserve allocating it one word a row)
-  fill0.erase();
+  if (!t.early) t.fill0.erase();
   // the scale work: kept whole for its other readers (the store of the scale,
   // [M] in one piece: DDR stores are of 8-byte words), and row by row before it
   // into scalars of their own, which the output's pieces read (the same
@@ -1105,47 +1240,53 @@ static void ffnRowTail(sahl::KernelOp k, const FfnPlan &p, int64_t d) {
     auto it = tmap.find({v, r});
     return it != tmap.end() ? it->second : rview(v, r);
   };
-  for (linalg::GenericOp g : mids) {
+  for (linalg::GenericOp g : t.mids) {
     OpBuilder mb(g);
     for (int64_t r = 0; r < M; ++r) {
       SmallVector<Value> ins, outs;
       for (Value v : g.getDpsInputs()) ins.push_back(rowVec(v) ? rin(v, r) : v);
       for (Value v : g.getDpsInits()) {
-        if (!rowVec(v)) return;                    // (checked: every operand [M] or a scalar)
-        auto t = memref::AllocOp::create(mb, g.getLoc(), MemRefType::get({}, cast<MemRefType>(v.getType()).getElementType()));
-        t->setAttr("sa.mem", mb.getStringAttr("acc"));
-        t->setAttr("sa.layout", mb.getStringAttr("packed"));
-        outs.push_back(t);
+        auto a = memref::AllocOp::create(mb, g.getLoc(), MemRefType::get({}, cast<MemRefType>(v.getType()).getElementType()));
+        a->setAttr("sa.mem", mb.getStringAttr("acc"));
+        a->setAttr("sa.layout", mb.getStringAttr("packed"));
+        outs.push_back(a);
       }
       SmallVector<AffineMap> maps(ins.size() + outs.size(), AffineMap::get(0, 0, {}, ctx));
       auto c = linalg::GenericOp::create(mb, g.getLoc(), TypeRange{}, ins, outs, maps,
                                          ArrayRef<utils::IteratorType>{});
       IRMapping map;
       g.getRegion().cloneInto(&c.getRegion(), map);
-      for (auto [v, t] : llvm::zip(g.getDpsInits(), outs)) tmap[{v, r}] = t;
+      for (auto [v, a] : llvm::zip(g.getDpsInits(), outs)) tmap[{v, r}] = a;
     }
   }
   auto pieces = [&](linalg::GenericOp g, bool reduce) {
     OpBuilder pb(g);
     Location loc = g.getLoc();
-    sahl::ReserveOp::create(pb, loc, g.getDpsInits()[0], reduce);
+    if (!(reduce && t.early)) sahl::ReserveOp::create(pb, loc, g.getDpsInits()[0], reduce);
     for (int64_t r = 0; r < M; ++r) {
       Value ro;                                    // (the amax: row r's element, filled)
       if (reduce) {
+        if (t.done[r]) continue;                   // (its pieces in the chunks)
         ro = rview(g.getDpsInits()[0], r);
-        linalg::FillOp::create(pb, loc, ValueRange{ident}, ValueRange{ro});
+        if (!t.early) linalg::FillOp::create(pb, loc, ValueRange{t.ident}, ValueRange{ro});
       }
-      for (int64_t off = 0; off < N; off += P) {
+      // (a split h: a piece per chunk, its slice in the chunk's bank)
+      const bool fromHs = !reduce && !t.hs.empty();
+      for (int64_t off = 0, pi = 0; off < N; off += fromHs ? cast<MemRefType>(t.hs[r][pi++].getType()).getNumElements() : P) {
+        const int64_t Pp = fromHs ? cast<MemRefType>(t.hs[r][pi].getType()).getNumElements() : P;
         auto sc = sahl::ScopeOp::create(pb, loc, /*keep=*/true, /*spad_from=*/IntegerAttr());
         OpBuilder ib = OpBuilder::atBlockEnd(&sc.getBody().emplaceBlock());
         SmallVector<Value> ins;
         SmallVector<AffineMap> maps;
         for (Value v : g.getDpsInputs()) {
           bool whole = cast<MemRefType>(v.getType()).getRank() == 0;
-          ins.push_back(whole ? v : v == p.out ? rowSlice(ib, loc, v, r, off) : rin(v, r));
+          ins.push_back(whole           ? v
+                        : v != p.out    ? rin(v, r)
+                        : fromHs        ? t.hs[r][pi]
+                                        : tailRowSlice(ib, loc, v, r, off, P));
           maps.push_back(v == p.out ? id1 : sc1);
         }
-        Value o = reduce ? ro : rowSlice(ib, loc, g.getDpsInits()[0], r, off);
+        Value o = reduce ? ro : tailRowSlice(ib, loc, g.getDpsInits()[0], r, off, Pp);
         maps.push_back(reduce ? sc1 : id1);
         auto c = linalg::GenericOp::create(
             ib, loc, TypeRange{}, ins, ValueRange{o}, maps,
@@ -1186,7 +1327,10 @@ bool expandFfnFewRows(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int6
   }
   auto it = p.epi.getIteratorTypesArray();
   row.iters.assign(it.begin() + 1, it.end());
-  sahl::ReserveOp::create(b, loc, p.out, false);   // h: kept over every row's chunks
+  auto hRes = sahl::ReserveOp::create(b, loc, p.out, false);   // h: kept over every row's chunks
+  FfnTail tail;
+  const bool hasTail = ffnTailAnalyze(k, p, d, tail);
+  if (hasTail) ffnTailEarly(k, tail);
   auto planOf = [&](int64_t r) {
     FfnPlan q = p;
     q.rows = 0;
@@ -1209,6 +1353,12 @@ bool expandFfnFewRows(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int6
       pr.whole[0] = q0.whole;
       pr.whole[1] = q1.whole;
       pr.rpitch = gemvRp;
+      if (hasTail && tail.early) {
+        pr.amax = [&tail, r](OpBuilder &ab, Location al, int64_t pr_, Value slice, int64_t bank) {
+          tail.amaxPiece(ab, al, r + pr_, slice, bank);
+        };
+        if (gemvRp && p.rows == 2) pr.hs = &tail.hs;     // (one pair: h split over the banks)
+      }
       if (expandFfn(k, q0, lay, d, gemvPorts, &row, &pr)) {
         r += 2;
         continue;
@@ -1218,7 +1368,8 @@ bool expandFfnFewRows(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int6
     if (!expandFfn(k, q, lay, d, gemvPorts, &row)) return false;
     ++r;
   }
-  ffnRowTail(k, p, d);
+  if (hasTail) ffnTailFinish(p, tail);
+  if (!tail.hs.empty()) hRes.erase();              // (h itself unused: its chunks' slices in the banks)
   eraseKernel(k);
   return true;
 }

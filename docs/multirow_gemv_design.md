@@ -454,6 +454,43 @@ Llama's FFN pair dispatch went from 272 to 182 VE commands. The oracle is OK on 
 
 The pair's LD busy time is unchanged (8.84M for Llama): the weight stream is the floor. VE active fell by about 12 %, LD idle a little, `HAZ_VE` not at all. Halving the gating's commands saves much less than half of the pair's VE time. The gating is no longer what the pair waits on; what is left is the tail after the stream (the last chunk's gating, `ffnRowTail`'s amax and int8 pieces) and the chains between the remaining commands.
 
+### 4.9 The pair's tail under the weight stream (2026-12-27)
+
+**Where the time went.** After §4.8 the Llama pair, per call in `perf_model` (`qwen3g_cal`, 8 ports, board within 1 %), took 324.0k cycles against a weight stream (LD busy) of 280k. Two things kept it above the stream:
+- the tail after the last GEMV, 25.6k: the last chunk's gating 14.2k, `ffnRowTail`'s amax 7.0k and int8 pieces 4.4k;
+- about 20k of LD idle inside the stream, one gap of ~4.7k after each even chunk.
+
+**The gaps: a bank conflict the scoreboard cannot see past.** The unit tracks hazards per bank half (SPAD_A, SPAD_B, the ACC halves) and dispatches in order. h (8,192 words for Llama) filled bank 0's area above the scratch, so the gating temporaries of the even chunks (bank 0) were placed in bank 1. The next chunk's GEMVs write bank 1. The gating's commands then wait on those GEMVs, and the GEMVs queued behind the gating wait for it to dispatch. The stream stalls although the words do not overlap.
+
+**First try, rejected: the last chunk's gating per group** (and the amax in the chunks). The model gave the tail 25.6k → 8.0k. On the board it was slower: Llama 148.38 → 149.36 ms, Qwen3 109.77 → 110.29 ms, with twice the VE commands. The group gating reads the bank the last chunk's GEMVs are writing, the same conflict as above. The amax in the chunks alone changed nothing (modelled 325.8k).
+
+**What was done** (`SahlExpandKernels.cpp`; bit-exact):
+1. **h split over the banks** (`FfnPair::hs`): each bank reserves its half of h above its scratch (`sa.prefer_bank`). Row r's slice of chunk i lives in chunk i's bank, so a chunk's gating touches only its own bank. Each row's gating has a scope of its own, so both rows' temporaries fit in the bank. The tail's int8 pieces read the slices.
+2. **The amax in the chunks** (`FfnTail`, split out of `ffnRowTail`): the amax's [M] is reserved and filled at the kernel. Each row's gating of a chunk is followed by its amax piece (`sahl.accumulate`), under the next chunk's stream. An abs-max is order-independent, so the bits stay the same.
+3. **Tapered last chunks**: with a split h, the last chunks shrink (…, 4, 2, 1, 1 groups of `ncg` strips). Each chunk's gating hides under the next chunk's GEMVs, and only one group's gating is left after the stream.
+
+Model, per call: §4.8 324.0k → h split 297.6k (no LD idle) → tapered 290.3k (tail 9.3k). The range-checked scoreboard (`run_list_ooo`) would give 289.9k for the tapered version: the bank-placement fix captures nearly all of what that hardware change would.
+
+**Checks.**
+- Oracle on the pair dispatch: OK at T 16, T 3 dirty and T 64 full-i8, for both steps.
+- Lit 34/34; golden identical (the corpus has no MR = 2 pair).
+- Two-slot builds (`build/hfgen/g4x/{qwen3,llama}_s2tp`): 1 dispatch changed in each model, oracle OK at T 16, T 3 dirty and T 64 full-i8. Sim slots PASS.
+
+**Board** (bundles `build/deploy_g4hs_*` for step 1 and 2, `build/deploy_g4tp_*` with step 3; S1–S4 bit-exact):
+
+| | §4.8 | h split | tapered |
+|---|---:|---:|---:|
+| Llama `decode2` ms per step (S6) | 148.38 | 143.99 | **142.71** |
+| Llama tokens/s vs one sequence | 1.63× | 1.68× | **1.69×** |
+| Llama FFN pair, 32 calls: cycles | 10.32M | 9.43M | 9.18M |
+| Llama pair: LD busy / VE commands / `HAZ_VE` | 8.84M / 5,824 / 4.76M | 8.85M / 7,776 / 1.25M | 8.86M / 10,176 / 1.40M |
+| Qwen3 `decode2` ms per step (S6) | 109.77 | 109.36 | **109.24** |
+| Qwen3 FFN pair, 56 calls: cycles | 3.68M | 3.61M | 3.56M |
+
+Llama's pair now runs within 3.6 % of its weight stream.
+
+**Co-design note.** The scoreboard's coarse granularity (a bank half) turns address-disjoint work into false dependences. The compiler can avoid them by placement: each chunk's whole working set goes in one bank, and the next chunk's in the other. That gets most of what finer-grained (range-checked) hazard tracking would give, without the hardware. Placement is therefore part of the schedule. An allocator that only asks "is there room" can serialize a pipeline that is otherwise free of conflicts.
+
 ## 5. G1: two sequences on today's hardware (survey, 2026-12-25)
 
 ### 5.1 What exists
