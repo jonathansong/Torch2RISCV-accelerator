@@ -1,7 +1,25 @@
 # Multi-row GEMV: one weight stream for two rows
 
-Status: design draft, G0 (modelling) done 2026-12-25; nothing implemented.
-Baseline: `main` `d1fc7ef`, the stage 4 overlay of record
+Status (2026-12-27): G0–G4 done and on the board, bit-exact.
+- G0, the model (§3), 2026-12-25.
+- G1, two sequences on today's hardware (§5): export `--slots 2`, `decodeS`, the engine's `sa_llm_eval_batch`.
+- G2, the two-row GEMV unit (§4.1–4.4): the `_mr2` overlay.
+- G3, the compiler's two-row commands (§4.5).
+- G4, the board and what followed (§4.6–4.9): the row pitch (`_rp` overlay), merged gating, h split over the banks.
+
+Overlay of record: `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pcpi_rp`. Bundles: `build/deploy_g4tp_{qwen3,llama}`, at `4f18c47`.
+
+Llama-3.2-1B `decode2`: 142.71 ms per step, 1.69× one sequence's tokens/s. Qwen3-0.6B: 109.24 ms. Llama's FFN pair runs within 3.6 % of its weight stream.
+
+Open (§6):
+- prefill on the two-row unit (G0b);
+- per-row attention lengths;
+- serving two slots through llama.cpp / vLLM;
+- the overlay has no control-core local memory (`local_memory_t1.md`): the `_lm128` overlay is separate.
+
+The design text below was written before the implementation. Each section's dated results supersede it.
+
+Baseline of the design: `main` `d1fc7ef`, the stage 4 overlay of record
 `d16_100mhz_w128_p6_gemv2_np4_m3hp0_rvhpc1_hp250_pcpi_fifo2` (`future_work.md` §1.5).
 Source: the plan `multirow_gemv_plan` v1.2 (2026-12-24, Chinese, not in the
 repository) and its review; this document keeps what the code and the model
