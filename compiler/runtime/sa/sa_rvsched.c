@@ -16,6 +16,8 @@
 
 #include "../../../firmware/include/rvsched.h"  // the decode schedule shared with rt_fw
 
+_Static_assert(SA_RVSCHED_MAX_ROWS == RVS_MAX_ROWS, "rows");
+
 typedef struct sa_rvs_bucket_t {
   sa_record_t rec;
   sa_rvsched_io_t io;
@@ -29,7 +31,7 @@ typedef struct sa_rvs_word_t {
 
 struct sa_rvsched_t {
   sa_context_t* c;
-  uint32_t pad, b0, nb, max_steps, nblocks, block;
+  uint32_t pad, b0, nb, max_steps, rows, nblocks, block;   // (nblocks, block: a row's)
   int pass;                          // 1, 2; 3 after the second (record_end then checks)
   sa_rvs_bucket_t* buckets;          // this pass's recordings
   sa_record_t rec;                   // the recording in progress
@@ -42,9 +44,8 @@ struct sa_rvsched_t {
   void* raw;
   uint8_t* table;
   uint32_t table_phys, table_bytes;
-  uint32_t off_items, off_words, off_buckets, off_values, off_out;
+  uint32_t off_items, off_words, off_buckets, off_values, off_rowin, off_out;
   uint32_t nwords;
-  uint32_t last_pos;                 // position of the last step run
   // R5: the block argmax kernel (code, then its argument block) in the device window
   void* r5_raw;
   uint32_t r5_bytes, r5_n, r5_phys, r5_args_phys;
@@ -60,13 +61,20 @@ static void sa_rvs_clear(sa_rvsched_t* s) {
 }
 
 iree_status_t sa_rvsched_create(sa_context_t* context, uint32_t pad, uint32_t bucket0, uint32_t nbuckets,
-                                uint32_t max_steps, sa_rvsched_t** out) {
+                                uint32_t max_steps, uint32_t rows, sa_rvsched_t** out) {
   if (!context->transport->run_sched) {
     return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "sa: the %s transport cannot run a decode schedule",
                             context->transport->name);
   }
   if (pad == 0 || nbuckets == 0 || max_steps == 0) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "sa rvsched: empty schedule");
+  }
+  if (rows == 0 || rows > RVS_MAX_ROWS) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "sa rvsched: %u rows (1 to %u)", rows, RVS_MAX_ROWS);
+  }
+  if (rows > 1 && context->transport->fw_version < 8) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "sa rvsched: the %s transport's rt_fw is version %u, rows need 8",
+                            context->transport->name, context->transport->fw_version);
   }
   sa_rvsched_t* s = (sa_rvsched_t*)calloc(1, sizeof(*s));
   if (!s) return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "sa rvsched");
@@ -80,6 +88,7 @@ iree_status_t sa_rvsched_create(sa_context_t* context, uint32_t pad, uint32_t bu
   s->b0 = bucket0;
   s->nb = nbuckets;
   s->max_steps = max_steps;
+  s->rows = rows;
   s->pass = 1;
   *out = s;
   return iree_ok_status();
@@ -243,8 +252,10 @@ iree_status_t sa_rvsched_end_pass(sa_rvsched_t* s) {
     o = sa_align64(o + 4u * RVS_B_WORDS_ * s->nb);
     s->off_values = o;
     o = sa_align64(o + 4u * s->cap * s->nb);
+    s->off_rowin = o;
+    o = sa_align64(o + 8u * RVS_MAX_ROWS);
     s->off_out = o;
-    o = sa_align64(o + 4u * RVS_O_WORDS_ * s->max_steps);
+    o = sa_align64(o + 4u * RVS_O_STRIDE(s->rows) * s->max_steps);
     s->table_bytes = o;
     iree_allocator_t a = sa_context_data_allocator(c);
     IREE_RETURN_IF_ERROR(iree_allocator_malloc(a, (iree_host_size_t)o + 64, &s->raw));
@@ -279,15 +290,16 @@ iree_status_t sa_rvsched_end_pass(sa_rvsched_t* s) {
   for (uint32_t b = 1; iree_status_is_ok(status) && b < s->nb; ++b)
     if (s->buckets[b].io.vocab != io0->vocab || s->buckets[b].io.nblocks != io0->nblocks) status = iree_make_status(
         IREE_STATUS_FAILED_PRECONDITION, "sa rvsched: the logits' shape differs between buckets");
-  if (iree_status_is_ok(status) && (io0->nblocks == 0 || io0->vocab % io0->nblocks)) {
-    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "sa rvsched: %u block maxima of %u logits", io0->nblocks,
-                              io0->vocab);
+  // (each row's logits a whole number of blocks)
+  if (iree_status_is_ok(status) && (io0->nblocks == 0 || io0->vocab % io0->nblocks || io0->nblocks % s->rows)) {
+    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "sa rvsched: %u block maxima of %u logits in %u rows",
+                              io0->nblocks, io0->vocab, s->rows);
   }
   if (!iree_status_is_ok(status)) {
     free(idx);
     return status;
   }
-  s->nblocks = io0->nblocks;
+  s->nblocks = io0->nblocks / s->rows;
   s->block = io0->vocab / io0->nblocks;
   s->nwords = n;
   uint8_t* t = s->table;
@@ -307,6 +319,8 @@ iree_status_t sa_rvsched_end_pass(sa_rvsched_t* s) {
   hdr[RVS_T_NBLOCKS] = s->nblocks;
   hdr[RVS_T_BLOCK] = s->block;
   hdr[RVS_T_OUT] = P + s->off_out;
+  hdr[RVS_T_ROWS] = s->rows > 1 ? s->rows : 0u;
+  hdr[RVS_T_ROWIN] = s->rows > 1 ? P + s->off_rowin : 0u;
   uint32_t* items = (uint32_t*)(t + s->off_items);
   for (uint32_t i = 0; i < s->nitems; ++i) {
     memcpy(t + s->off_copy[i], r0->items[i].words, 4ull * s->item_words[i]);
@@ -360,13 +374,25 @@ void sa_rvsched_info(const sa_rvsched_t* s, sa_rvsched_info_t* out) {
 
 iree_status_t sa_rvsched_run(sa_rvsched_t* s, uint32_t pos, uint32_t steps, uint32_t token, int32_t stop,
                              uint32_t* out_tokens, uint32_t* out_cycles, uint32_t* out_device, uint32_t* out_done) {
+  if (s->rows != 1) return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "sa rvsched: %u rows", s->rows);
+  return sa_rvsched_run_rows(s, &pos, &token, steps, stop, out_tokens, out_cycles, out_device, out_done);
+}
+
+iree_status_t sa_rvsched_run_rows(sa_rvsched_t* s, const uint32_t* pos, const uint32_t* token, uint32_t steps,
+                                  int32_t stop, uint32_t* out_tokens, uint32_t* out_cycles, uint32_t* out_device,
+                                  uint32_t* out_done) {
   *out_done = 0;
   if (s->pass != 3) return iree_make_status(IREE_STATUS_FAILED_PRECONDITION, "sa rvsched: the table is not written");
   if (steps > s->max_steps) steps = s->max_steps;
   volatile uint32_t* hdr = (volatile uint32_t*)s->table;
-  hdr[RVS_T_POS] = pos;
+  hdr[RVS_T_POS] = pos[0];
   hdr[RVS_T_STEPS] = steps;
-  hdr[RVS_T_TOKEN] = token;
+  hdr[RVS_T_TOKEN] = token[0];
+  volatile uint32_t* rowin = (volatile uint32_t*)(s->table + s->off_rowin);
+  for (uint32_t r = 0; r < s->rows; ++r) {
+    rowin[2 * r] = token[r];
+    rowin[2 * r + 1] = pos[r];
+  }
   hdr[RVS_T_STOP] = stop < 0 ? 0xFFFFFFFFu : (uint32_t)stop;
   hdr[RVS_T_DONE] = 0;
   hdr[RVS_T_STATUS] = 0;
@@ -378,13 +404,14 @@ iree_status_t sa_rvsched_run(sa_rvsched_t* s, uint32_t pos, uint32_t steps, uint
   uint32_t done = hdr[RVS_T_DONE];
   if (done > steps) done = steps;
   const volatile uint32_t* o = (const volatile uint32_t*)(s->table + s->off_out);
+  const uint32_t stride = RVS_O_STRIDE(s->rows);
   for (uint32_t i = 0; i < done; ++i) {
-    out_tokens[i] = o[RVS_O_WORDS_ * i + RVS_O_TOKEN];
-    out_cycles[i] = o[RVS_O_WORDS_ * i + RVS_O_CYCLES];
-    out_device[i] = o[RVS_O_WORDS_ * i + RVS_O_DEVICE];
+    for (uint32_t r = 0; r < s->rows; ++r)
+      out_tokens[i * s->rows + r] = o[stride * i + (r ? RVS_O_WORDS_ + r - 1u : RVS_O_TOKEN)];
+    out_cycles[i] = o[stride * i + RVS_O_CYCLES];
+    out_device[i] = o[stride * i + RVS_O_DEVICE];
   }
   *out_done = done;
-  if (done) s->last_pos = pos + done - 1;
   if (iree_status_is_ok(status) && st) {
     status = iree_make_status(IREE_STATUS_INTERNAL, "sa rvsched: the core stopped after %u steps with status %#x%s",
                               done, st,

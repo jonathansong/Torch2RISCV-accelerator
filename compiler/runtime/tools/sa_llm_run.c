@@ -48,6 +48,10 @@ IREE_FLAG(string, prefill_all_out, "",
           "logits of every prompt position written here (float32 [P, vocab]): teacher forcing on the device "
           "(generality plan §13.1).");
 
+IREE_FLAG(string, slot_tokens, "",
+          "Several sequences at once (a module of S cache slots, hf_generic --slots S): S prompts separated by "
+          "';', prompt r on slot r; each prompt runs on its own, then --generate steps of decodeS, one token of "
+          "every sequence per step (with --rvsched: on the RISC-V core). --tokens is not used.");
 IREE_FLAG(bool, rvsched, false,
           "Generate on the device's RISC-V core (docs/riscv_backend_design.md §7.1, plan B): after the prompt, the "
           "decode steps' lists are recorded per attention-length bucket (--pad) and the core runs the generation "
@@ -89,21 +93,23 @@ static iree_status_t view_phys(iree_hal_buffer_view_t* v, uint32_t* out) {
   return sa_context_phys(sc, m.contents.data, out);
 }
 
-// One decode step at |pos| recorded dry (main, then the block maxima of its
-// logits) as bucket |bucket| of |s|; the inputs' data do not matter.
-static iree_status_t rvs_record(sa_rvsched_t* s, uint32_t bucket, int pos, iree_vm_context_t* context,
+// One decode step at |pos| recorded dry (main, or decodeS with |rows| > 1, then
+// the block maxima of its logits) as bucket |bucket| of |s|; the inputs' data
+// do not matter.
+static iree_status_t rvs_record(sa_rvsched_t* s, uint32_t bucket, int pos, uint32_t rows, iree_vm_context_t* context,
                                 iree_vm_function_t fmain, iree_vm_function_t fbm, iree_hal_device_t* device,
                                 iree_hal_allocator_t* allocator, iree_allocator_t host, float* valid) {
   sa_context_t* sc = NULL;
   IREE_RETURN_IF_ERROR(sa_context_get(&sc));
-  int64_t tok = 0, p64 = pos;
+  int64_t tok[SA_RVSCHED_MAX_ROWS] = {0}, p64[SA_RVSCHED_MAX_ROWS];
+  for (uint32_t r = 0; r < SA_RVSCHED_MAX_ROWS; ++r) p64[r] = pos;
   iree_host_size_t vlen = (iree_host_size_t)((pos / FLAG_pad + 1) * FLAG_pad);
   for (int i = 0; i < (int)vlen; ++i) valid[i] = i <= pos ? 1.0f : 0.0f;
   iree_hal_buffer_view_t *bt = NULL, *bp = NULL, *bv = NULL, *lv = NULL;
   iree_vm_list_t *in = NULL, *out = NULL, *in2 = NULL, *out2 = NULL;
   sa_rvsched_io_t io = {0};
-  iree_status_t status = make_view(device, allocator, &tok, 1, IREE_HAL_ELEMENT_TYPE_INT_64, &bt);
-  if (iree_status_is_ok(status)) status = make_view(device, allocator, &p64, 1, IREE_HAL_ELEMENT_TYPE_INT_64, &bp);
+  iree_status_t status = make_view(device, allocator, tok, rows, IREE_HAL_ELEMENT_TYPE_INT_64, &bt);
+  if (iree_status_is_ok(status)) status = make_view(device, allocator, p64, rows, IREE_HAL_ELEMENT_TYPE_INT_64, &bp);
   if (iree_status_is_ok(status)) status = make_view(device, allocator, valid, vlen, IREE_HAL_ELEMENT_TYPE_FLOAT_32, &bv);
   if (iree_status_is_ok(status)) status = view_phys(bt, &io.token);
   if (iree_status_is_ok(status)) status = view_phys(bp, &io.pos);
@@ -185,6 +191,167 @@ static void on_chunk(void* user, uint32_t index, bool prefill) {
   if (prefill && index == 0) sa_context_profile_reset();
 }
 
+static iree_host_size_t argmax_f32(const float* x, iree_host_size_t n) {
+  iree_host_size_t best = 0;
+  for (iree_host_size_t i = 1; i < n; ++i)
+    if (x[i] > x[best]) best = i;
+  return best;
+}
+
+// --slot_tokens: S prompts, one on each cache slot, then --generate steps of
+// decodeS (every sequence's next token in one step): by the host
+// (sa_llm_eval_batch) or, with --rvsched, by the RISC-V core (plan B over
+// decodeS: the step's lists recorded per bucket of the longest row).
+static iree_status_t run_rows(sa_llm_engine_t* e, iree_allocator_t host) {
+  enum { MAXR = SA_RVSCHED_MAX_ROWS };
+  int64_t* prompt[MAXR] = {0};
+  int np[MAXR] = {0}, rows = 0;
+  for (const char* p = FLAG_slot_tokens; *p && rows < MAXR; ++rows) {
+    int cap = 1;
+    for (const char* q = p; *q && *q != ';'; ++q) cap += *q == ',';
+    prompt[rows] = malloc((size_t)cap * sizeof(int64_t));
+    while (*p && *p != ';' && np[rows] < cap) {
+      prompt[rows][np[rows]++] = strtoll(p, (char**)&p, 10);
+      while (*p == ',' || *p == ' ') ++p;
+    }
+    if (*p == ';') ++p;
+  }
+  iree_status_t status = iree_ok_status();
+  if (rows < 2 || (uint32_t)rows != e->n_slots || !e->has_decode_all) {
+    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "--slot_tokens: %d prompts for a module of %u slots%s", rows, e->n_slots,
+                              e->has_decode_all ? "" : " without decodeS");
+  }
+  sa_llm_session_t* sess[MAXR] = {0};
+  int32_t tok32[MAXR];
+  int64_t next[MAXR];
+  uint32_t pos[MAXR];
+  int gen = FLAG_generate;
+  for (int r = 0; r < rows && iree_status_is_ok(status); ++r) {
+    sa_llm_status_t q = sa_llm_session_create(e, &sess[r]);
+    if (q != SA_LLM_OK) {
+      status = engine_status(e, q);
+      break;
+    }
+    int32_t* t32 = malloc((size_t)np[r] * sizeof(int32_t));
+    for (int i = 0; i < np[r]; ++i) t32[i] = (int32_t)prompt[r][i];
+    q = sa_llm_eval_ex(sess[r], t32, (uint32_t)np[r], true, NULL);
+    free(t32);
+    if (q != SA_LLM_OK) {
+      status = engine_status(e, q);
+      break;
+    }
+    next[r] = (int64_t)argmax_f32(e->scratch, e->n_vocab);
+    pos[r] = (uint32_t)np[r];
+    if (np[r] + gen > FLAG_valid_len) gen = FLAG_valid_len - np[r];
+  }
+  uint32_t V = e->n_vocab;
+  int64_t* outt = calloc((size_t)(gen > 0 ? gen : 1) * MAXR, sizeof(int64_t));   // [step][row]: the step's inputs
+  int done = 0;
+  double wall = 0, core = 0, dev = 0;
+  sa_rvsched_info_t info = {0};
+  if (iree_status_is_ok(status) && gen > 0 && !FLAG_rvsched) {
+    // the host's loop: decodeS through the engine
+    float* lg = malloc((size_t)rows * V * sizeof(float));
+    for (int st = 0; st < gen && iree_status_is_ok(status); ++st) {
+      for (int r = 0; r < rows; ++r) tok32[r] = (int32_t)(outt[st * MAXR + r] = next[r]);
+      double t0 = now();
+      sa_llm_status_t q = sa_llm_eval_batch(sess, (uint32_t)rows, tok32, lg);
+      if (st > 0) wall += now() - t0;     // (the first step includes the function's first call)
+      if (q != SA_LLM_OK) status = engine_status(e, q);
+      for (int r = 0; r < rows && iree_status_is_ok(status); ++r)
+        next[r] = (int64_t)argmax_f32(lg + (size_t)r * V, V);
+      if (iree_status_is_ok(status)) ++done;
+    }
+    free(lg);
+  } else if (iree_status_is_ok(status) && gen > 0) {
+    // plan B: the core's loop over decodeS's recorded lists
+    sa_context_t* sc = NULL;
+    iree_vm_function_t fbm;
+    sa_rvsched_t* s = NULL;
+    float* valid = calloc((size_t)FLAG_valid_len, sizeof(float));
+    uint32_t first = 0;
+    for (int r = 0; r < rows; ++r)
+      if (pos[r] > first) first = pos[r];
+    uint32_t last = first + (uint32_t)gen - 1;
+    if (FLAG_pad <= 0) status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "--rvsched needs --pad");
+    if (iree_status_is_ok(status))
+      status = iree_vm_context_resolve_function(e->context, IREE_SV("sa_argmax.blockmax"), &fbm);
+    if (iree_status_is_ok(status)) status = sa_context_get(&sc);
+    uint32_t b0 = first / (uint32_t)FLAG_pad, b1 = last / (uint32_t)FLAG_pad;
+    if (iree_status_is_ok(status))
+      status = sa_rvsched_create(sc, (uint32_t)FLAG_pad, b0, b1 - b0 + 1, (uint32_t)gen, (uint32_t)rows, &s);
+    double t0 = now();
+    for (int pass = 0; pass < 2 && iree_status_is_ok(status); ++pass) {
+      for (uint32_t b = b0; b <= b1 && iree_status_is_ok(status); ++b)
+        status = rvs_record(s, b, b == b0 ? (int)first : (int)(b * FLAG_pad), (uint32_t)rows, e->context,
+                            e->fn_decode_all, fbm, e->device, e->allocator, host, valid);
+      if (iree_status_is_ok(status)) status = sa_rvsched_end_pass(s);
+    }
+    // (the lists do not depend on the position within a bucket: checked at another one)
+    if (iree_status_is_ok(status) && (first + 1) / (uint32_t)FLAG_pad == b0 && first + 1 <= last)
+      status = rvs_record(s, b0, (int)first + 1, (uint32_t)rows, e->context, e->fn_decode_all, fbm, e->device,
+                          e->allocator, host, valid);
+    double t_rec = now() - t0;
+    uint32_t* ot = calloc((size_t)gen * MAXR, sizeof(uint32_t));
+    uint32_t* oc = calloc((size_t)gen, sizeof(uint32_t));
+    uint32_t* od = calloc((size_t)gen, sizeof(uint32_t));
+    uint32_t p32[MAXR], t32[MAXR], rd = 0;
+    for (int r = 0; r < rows; ++r) p32[r] = pos[r], t32[r] = (uint32_t)next[r];
+    if (iree_status_is_ok(status)) {
+      sa_rvsched_info(s, &info);
+      fprintf(stderr,
+              "rvsched: %d rows, %u buckets of %d positions recorded in %.3f s; %u lists per step (%u descriptors), "
+              "%u calls of RISC-V code, %u words patched per bucket, table %.1f KB at %#x\n",
+              rows, b1 - b0 + 1, FLAG_pad, t_rec, info.lists, info.descriptors, info.calls, info.words,
+              info.table_bytes / 1024.0, info.table_phys);
+      t0 = now();
+      status = sa_rvsched_run_rows(s, p32, t32, (uint32_t)gen, FLAG_stop_token, ot, oc, od, &rd);
+      wall = now() - t0;
+      if (iree_status_is_ok(status) && rd)       // SA_PROFILE_PERF: the run's counters as one section
+        sa_context_profile_append("rvsched", (double)rd, getenv("SA_RV") ? "rvsched_rv" : "rvsched", rd,
+                                  sa_rvsched_last_run(s));
+    }
+    for (uint32_t st = 0; st < rd; ++st) {
+      for (int r = 0; r < rows; ++r) {
+        outt[st * MAXR + r] = next[r];
+        next[r] = ot[st * rows + r];
+      }
+      core += oc[st];
+      dev += od[st];
+    }
+    done = (int)rd;
+    free(ot);
+    free(oc);
+    free(od);
+    free(valid);
+    sa_rvsched_destroy(s);
+  }
+  for (int r = 0; r < rows && iree_status_is_ok(status); ++r) {
+    printf("tokens[%d]:", r);
+    for (int i = 0; i < np[r]; ++i) printf(" %" PRId64, prompt[r][i]);
+    for (int st = 0; st < done; ++st) printf(" %" PRId64, outt[st * MAXR + r]);
+    printf(" %" PRId64 "\n", next[r]);
+  }
+  if (iree_status_is_ok(status) && done > 0) {
+    if (FLAG_rvsched) {
+      double hz = sa_device_hz();
+      printf("rvsched: %d decode%d steps on the RISC-V core, %.1f ms per step (%.2f tokens/s); core %.2f ms per "
+             "step, its lists %.2f ms\n",
+             done, rows, 1e3 * wall / done, rows * done / wall, 1e3 * core / done / hz, 1e3 * dev / done / hz);
+    } else if (done > 1) {
+      printf("host: %d decode%d steps, %.1f ms per step after the first (%.2f tokens/s)\n", done, rows,
+             1e3 * wall / (done - 1), rows * (done - 1) / wall);
+    }
+  }
+  free(outt);
+  for (int r = 0; r < MAXR; ++r) {
+    sa_llm_session_destroy(sess[r]);
+    free(prompt[r]);
+  }
+  return status;
+}
+
 static iree_status_t run(iree_allocator_t host) {
   // the step interface from the flags; the module, parameters and device from IREE's
   sa_llm_steps_t st = {
@@ -197,6 +364,11 @@ static iree_status_t run(iree_allocator_t host) {
   sa_llm_session_t* sess = NULL;
   sa_llm_status_t r = sa_llm_open_from_flags(&st, &e);
   if (r != SA_LLM_OK) return engine_status(e, r);
+  if (FLAG_slot_tokens[0]) {
+    iree_status_t rs = run_rows(e, host);
+    sa_llm_close(e);
+    return rs;
+  }
   r = sa_llm_session_create(e, &sess);
   iree_status_t status = r == SA_LLM_OK ? iree_ok_status() : engine_status(e, r);
   e->on_chunk = on_chunk;
@@ -343,19 +515,19 @@ static iree_status_t run(iree_allocator_t host) {
       status = iree_vm_context_resolve_function(context, IREE_SV("sa_argmax.blockmax"), &fbm);
     if (iree_status_is_ok(status)) status = sa_context_get(&sc);
     uint32_t b0 = (uint32_t)(start / FLAG_pad), b1 = (uint32_t)((steps - 1) / FLAG_pad);
-    if (iree_status_is_ok(status)) status = sa_rvsched_create(sc, (uint32_t)FLAG_pad, b0, b1 - b0 + 1, n, &s);
+    if (iree_status_is_ok(status)) status = sa_rvsched_create(sc, (uint32_t)FLAG_pad, b0, b1 - b0 + 1, n, 1, &s);
     double t0 = now();
     for (int pass = 0; pass < 2 && iree_status_is_ok(status); ++pass) {
       for (uint32_t b = b0; b <= b1 && iree_status_is_ok(status); ++b)
-        status = rvs_record(s, b, b == b0 ? start : (int)(b * FLAG_pad), context, function, fbm, device, allocator,
+        status = rvs_record(s, b, b == b0 ? start : (int)(b * FLAG_pad), 1, context, function, fbm, device, allocator,
                             host, valid);
       if (iree_status_is_ok(status)) status = sa_rvsched_end_pass(s);
     }
     // the lists do not depend on the position within a bucket: another one of the first and the last bucket
     if (iree_status_is_ok(status) && (start + 1) / FLAG_pad == (int)b0 && start + 1 < steps)
-      status = rvs_record(s, b0, start + 1, context, function, fbm, device, allocator, host, valid);
+      status = rvs_record(s, b0, start + 1, 1, context, function, fbm, device, allocator, host, valid);
     if (iree_status_is_ok(status) && b1 > b0)
-      status = rvs_record(s, b1, (int)((b1 + 1) * FLAG_pad - 1), context, function, fbm, device, allocator, host, valid);
+      status = rvs_record(s, b1, (int)((b1 + 1) * FLAG_pad - 1), 1, context, function, fbm, device, allocator, host, valid);
     double t_rec = now() - t0;
     uint32_t* toks_out = calloc(3 * (size_t)n, sizeof(uint32_t));
     if (iree_status_is_ok(status)) {

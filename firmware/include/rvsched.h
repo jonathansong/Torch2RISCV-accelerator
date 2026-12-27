@@ -9,6 +9,9 @@
  * the logits), picks the argmax from the block maxima (by itself, or with R5 by
  * a kernel IREE's llvm-cpu compiled for the core) and the winning block,
  * and feeds the token back. The ARM is not involved until the run ends.
+ * With RVS_T_ROWS = S > 1 (rt_fw >= 8) a step is decodeS's: one token of each of
+ * S sequences (row r, cache slot r, at its own position), the bucket the
+ * longest row's, every row's argmax (docs/multirow_gemv_design.md, plan B).
  *
  * Shared by rt_fw (firmware/rt/rt_fw.c: ring entry RT_RUN_SCHED) and the sim
  * transport's emulation of it (compiler/runtime/sa/sa_transport_sim.c). The
@@ -56,10 +59,17 @@ enum {
                       * called as RVS_CALL(code, args) with binding 0 the block maxima, binding 1
                       * the i32 result (the word after the 64-word argument block) */
   RVS_T_ARGMAX_ARGS, /*   its argument block (64 words + the result word) */
+  RVS_T_ROWS,        /* rt_fw >= 8: 0 or 1, one row (TOKEN, POS); S > 1: S rows (ROWIN), the inputs
+                      *   i64 [S] (row r at word 2 r), the logits f32 [S, vocab] and the block
+                      *   maxima f32 [S, nblocks] row by row */
+  RVS_T_ROWIN,       /*   S > 1: 2 S words, each row's first input token and first position */
   RVS_T_WORDS_ = 24
 };
 enum { RVS_B_TOKEN = 0, RVS_B_POS, RVS_B_VALID, RVS_B_LOGITS, RVS_B_BMAX, RVS_B_WORDS_ = 8 };
 enum { RVS_O_TOKEN = 0, RVS_O_CYCLES, RVS_O_DEVICE, RVS_O_LIST_ERR, RVS_O_WORDS_ = 4 };
+/* out: RVS_O_WORDS_ + S - 1 words per step, row r >= 1's token at RVS_O_WORDS_ + r - 1 */
+#define RVS_MAX_ROWS 4u
+#define RVS_O_STRIDE(rows) (RVS_O_WORDS_ + (rows) - 1u)
 #define RVS_E_MAGIC 0xE0000001u
 #define RVS_E_RANGE 0xE0000002u          /* a position outside the table's buckets */
 #define RVS_E_ARGMAX 0xE0000003u         /* the R5 kernel failed or wrote no block index */
@@ -83,13 +93,31 @@ static uint32_t rvs_run(uint32_t tab)
     uint32_t pad = RVS_T(RVS_T_PAD), b0 = RVS_T(RVS_T_BUCKET0), nb = RVS_T(RVS_T_NBUCKETS);
     uint32_t buckets = RVS_T(RVS_T_BUCKETS), values = RVS_T(RVS_T_VALUES);
     uint32_t nblocks = RVS_T(RVS_T_NBLOCKS), block = RVS_T(RVS_T_BLOCK);
-    uint32_t pos = RVS_T(RVS_T_POS), steps = RVS_T(RVS_T_STEPS), token = RVS_T(RVS_T_TOKEN);
-    uint32_t stop = RVS_T(RVS_T_STOP), out = RVS_T(RVS_T_OUT);
+    uint32_t steps = RVS_T(RVS_T_STEPS), stop = RVS_T(RVS_T_STOP), out = RVS_T(RVS_T_OUT);
     uint32_t r5 = RVS_T(RVS_T_ARGMAX), r5a = RVS_T(RVS_T_ARGMAX_ARGS);
+    uint32_t rows = RVS_T(RVS_T_ROWS), tok[RVS_MAX_ROWS], rp[RVS_MAX_ROWS], stopped = 0;
+    if (rows <= 1u) {
+        rows = 1u;
+        tok[0] = RVS_T(RVS_T_TOKEN);
+        rp[0] = RVS_T(RVS_T_POS);
+    } else {
+        if (rows > RVS_MAX_ROWS) {
+            RVS_WR(tab + 4u * RVS_T_STATUS, RVS_E_MAGIC);
+            return RVS_E_MAGIC;
+        }
+        uint32_t ri = RVS_T(RVS_T_ROWIN);
+        for (uint32_t r = 0; r < rows; ++r) {
+            tok[r] = RVS_RD(ri + 8u * r);
+            rp[r] = RVS_RD(ri + 8u * r + 4u);
+        }
+    }
     uint32_t cur = 0xFFFFFFFFu, bk = 0, s;
     RVS_WR(tab + 4u * RVS_T_DONE, 0u);
-    for (s = 0; s < steps; ++s, ++pos) {
+    for (s = 0; s < steps; ++s) {
         uint32_t t0 = RVS_CYCLES();
+        uint32_t pos = rp[0];            /* the longest row's position: the bucket, the valid length */
+        for (uint32_t r = 1; r < rows; ++r)
+            if (rp[r] > pos) pos = rp[r];
         uint32_t b = pos / pad;
         if (b < b0 || b - b0 >= nb) {
             status = RVS_E_RANGE;
@@ -109,10 +137,12 @@ static uint32_t rvs_run(uint32_t tab)
             RVS_WR(valid + 4u * pos, RVS_F32_ONE);
         }
         uint32_t ta = RVS_RD(bk + 4u * RVS_B_TOKEN), pa = RVS_RD(bk + 4u * RVS_B_POS);
-        RVS_WR(ta, token);               /* i64 inputs */
-        RVS_WR(ta + 4u, 0u);
-        RVS_WR(pa, pos);
-        RVS_WR(pa + 4u, 0u);
+        for (uint32_t r = 0; r < rows; ++r) {   /* i64 inputs */
+            RVS_WR(ta + 8u * r, tok[r]);
+            RVS_WR(ta + 8u * r + 4u, 0u);
+            RVS_WR(pa + 8u * r, rp[r]);
+            RVS_WR(pa + 8u * r + 4u, 0u);
+        }
         uint32_t t1 = RVS_CYCLES(), l;
         for (l = 0; l < nitems; ++l) {
             uint32_t a = RVS_RD(items + 8u * l), code = RVS_RD(items + 8u * l + 4u);
@@ -123,48 +153,56 @@ static uint32_t rvs_run(uint32_t tab)
             }
         }
         uint32_t t2 = RVS_CYCLES();
+        uint32_t o = out + 4u * RVS_O_STRIDE(rows) * s;
         if (status) {
-            RVS_WR(out + 4u * (RVS_O_WORDS_ * s + RVS_O_LIST_ERR), l);
+            RVS_WR(o + 4u * RVS_O_LIST_ERR, l);
             break;
         }
-        /* argmax: the first block with the largest maximum, the first position in it holding that value */
-        uint32_t bm = RVS_RD(bk + 4u * RVS_B_BMAX), best = 0;
-        if (r5) {                        /* the block by the R5 kernel */
-            RVS_WR(r5a, bm);
-            RVS_WR(r5a + 4u, r5a + 256u);
-            RVS_WR(r5a + 256u, 0xFFFFFFFFu);
-            uint32_t st = RVS_CALL(r5, r5a);
-            best = RVS_RD(r5a + 256u);
-            if (st || best >= nblocks) {
-                status = st ? st : RVS_E_ARGMAX;
-                RVS_WR(out + 4u * (RVS_O_WORDS_ * s + RVS_O_LIST_ERR), nitems);
-                break;
-            }
-        } else {
-            uint32_t bkey = rvs_key(RVS_RD(bm));
-            for (uint32_t j = 1; j < nblocks; ++j) {
-                uint32_t k = rvs_key(RVS_RD(bm + 4u * j));
-                if (k > bkey) {
-                    bkey = k;
-                    best = j;
+        /* argmax per row: the first block with the largest maximum, the first position in it holding that value */
+        for (uint32_t r = 0; r < rows && !status; ++r) {
+            uint32_t bm = RVS_RD(bk + 4u * RVS_B_BMAX) + 4u * nblocks * r, best = 0;
+            if (r5) {                        /* the block by the R5 kernel */
+                RVS_WR(r5a, bm);
+                RVS_WR(r5a + 4u, r5a + 256u);
+                RVS_WR(r5a + 256u, 0xFFFFFFFFu);
+                uint32_t st = RVS_CALL(r5, r5a);
+                best = RVS_RD(r5a + 256u);
+                if (st || best >= nblocks) {
+                    status = st ? st : RVS_E_ARGMAX;
+                    RVS_WR(o + 4u * RVS_O_LIST_ERR, nitems);
+                    break;
+                }
+            } else {
+                uint32_t bkey = rvs_key(RVS_RD(bm));
+                for (uint32_t j = 1; j < nblocks; ++j) {
+                    uint32_t k = rvs_key(RVS_RD(bm + 4u * j));
+                    if (k > bkey) {
+                        bkey = k;
+                        best = j;
+                    }
                 }
             }
-        }
-        uint32_t m = RVS_RD(bm + 4u * best), lg = RVS_RD(bk + 4u * RVS_B_LOGITS) + 4u * block * best, idx = 0;
-        for (uint32_t i = 0; i < block; ++i) {
-            uint32_t f = RVS_RD(lg + 4u * i);
-            if (f == m || ((f | m) << 1) == 0u) {   /* (+0 == -0) */
-                idx = i;
-                break;
+            uint32_t m = RVS_RD(bm + 4u * best), idx = 0;
+            uint32_t lg = RVS_RD(bk + 4u * RVS_B_LOGITS) + 4u * block * (nblocks * r + best);
+            for (uint32_t i = 0; i < block; ++i) {
+                uint32_t f = RVS_RD(lg + 4u * i);
+                if (f == m || ((f | m) << 1) == 0u) {   /* (+0 == -0) */
+                    idx = i;
+                    break;
+                }
             }
+            tok[r] = best * block + idx;
+            RVS_WR(o + 4u * (r ? RVS_O_WORDS_ + r - 1u : RVS_O_TOKEN), tok[r]);
+            if (tok[r] == stop)
+                stopped |= 1u << r;
+            ++rp[r];
         }
-        token = best * block + idx;
-        uint32_t o = out + 4u * RVS_O_WORDS_ * s;
-        RVS_WR(o + 4u * RVS_O_TOKEN, token);
+        if (status)
+            break;
         RVS_WR(o + 4u * RVS_O_DEVICE, t2 - t1);
         RVS_WR(o + 4u * RVS_O_CYCLES, RVS_CYCLES() - t0);
         RVS_WR(tab + 4u * RVS_T_DONE, s + 1u);
-        if (token == stop)
+        if (stopped == (1u << rows) - 1u)   /* every row has generated the stop token */
             break;
     }
     RVS_WR(tab + 4u * RVS_T_STATUS, status);

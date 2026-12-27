@@ -857,6 +857,7 @@ module tb_system;
             put32(t + 40, 4); put32(t + 44, 4); put32(t + 48, 2); put32(t + 52, 6); put32(t + 56, 7);
             put32(t + 60, stop); put32(t + 64, out); put32(t + 68, 32'hDEAD); put32(t + 72, 32'hDEAD);
             put32(t + 76, 0); put32(t + 80, 0);                    // RVS_T_ARGMAX: no R5 kernel (the core's scan)
+            put32(t + 84, 0); put32(t + 88, 0);                    // RVS_T_ROWS: one row (v8)
         end
     endtask
     task check32(input [31:0] a, input [31:0] want, input [8*16-1:0] what);
@@ -986,8 +987,8 @@ module tb_system;
         if (bram[MBOX + MB_FW_STATE] !== 32'h52554E00) begin
             $display("TB ERROR: rt_fw not ready (FW_STATE %08x)", bram[MBOX + MB_FW_STATE]); errors = errors + 1;
         end
-        // RT_VERSION 7: the unit's CAPS, RT_RUN_SCHED (RVS2, R5), RT_CALL, instret + PERF on calls and schedules
-        if (bram[MBOX + 32'hC8 / 4] !== 7 || bram[MBOX + 32'hD0 / 4] !== mm.legacy.CAPS) begin
+        // RT_VERSION 8: the unit's CAPS, RT_RUN_SCHED (RVS2, R5, rows), RT_CALL, instret + PERF on calls and schedules
+        if (bram[MBOX + 32'hC8 / 4] !== 8 || bram[MBOX + 32'hD0 / 4] !== mm.legacy.CAPS) begin
             $display("TB ERROR: rt_fw version %0d, FW_CAPS %08x (CAPS %08x)", bram[MBOX + 32'hC8 / 4],
                      bram[MBOX + 32'hD0 / 4], mm.legacy.CAPS); errors = errors + 1;
         end
@@ -1080,7 +1081,7 @@ module tb_system;
             $display("TB ERROR: RT_CALL PERF window: CYCLES %0d, call cycles %0d", bram[MBOX - 64], get32(CPL + 32 * 2 + 8));
             errors = errors + 1;
         end
-        $display("TB rt_fw v7: RT_CALL %0d instructions in %0d cycles (CYCLES counter %0d); schedule %0d instructions in %0d cycles",
+        $display("TB rt_fw v8: RT_CALL %0d instructions in %0d cycles (CYCLES counter %0d); schedule %0d instructions in %0d cycles",
                  get32(CPL + 32 * 2 + 20), get32(CPL + 32 * 2 + 8), bram[MBOX - 64], get32(CPL + 32 * 0 + 20), get32(CPL + 32 * 0 + 8));
         $display("TB %s: rt_fw ring: %0d entries (ring of %0d), %0d completions checked, %0d notify edges, heartbeat %0d, %0d errors",
                  errors ? "FAIL" : "PASS", NENT, RSIZE, runs, nirq_edges, bram[MBOX + MB_HEARTBEAT], errors);

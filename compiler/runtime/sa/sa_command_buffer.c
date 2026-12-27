@@ -147,8 +147,22 @@ static iree_status_t sa_command_buffer_update_buffer(iree_hal_command_buffer_t* 
                                    (const uint8_t*)source_buffer + source_offset, target_ref.length);
 }
 
+// A copy: by the unit's DMA in the batch when it can (sa_context_batch_copy:
+// both in the device window, 8-byte aligned, not overlapping), else on the
+// host after the queued work.
 static iree_status_t sa_command_buffer_copy_buffer(iree_hal_command_buffer_t* base, iree_hal_buffer_ref_t source_ref,
                                                    iree_hal_buffer_ref_t target_ref, iree_hal_copy_flags_t flags) {
+  sa_context_t* c = sa_command_buffer_cast(base)->context;
+  iree_hal_buffer_mapping_t ms = {{0}}, mt = {{0}};
+  iree_status_t ds = iree_hal_buffer_map_range(source_ref.buffer, IREE_HAL_MAPPING_MODE_PERSISTENT,
+                                               IREE_HAL_MEMORY_ACCESS_READ, source_ref.offset, target_ref.length, &ms);
+  if (iree_status_is_ok(ds))
+    ds = iree_hal_buffer_map_range(target_ref.buffer, IREE_HAL_MAPPING_MODE_PERSISTENT, IREE_HAL_MEMORY_ACCESS_WRITE,
+                                   target_ref.offset, target_ref.length, &mt);
+  if (iree_status_is_ok(ds)) ds = sa_context_batch_copy(c, ms.contents.data, mt.contents.data, target_ref.length);
+  if (iree_status_is_ok(ds)) return ds;
+  if (!iree_status_is_unavailable(ds)) return ds;
+  iree_status_ignore(ds);
   IREE_RETURN_IF_ERROR(sa_context_batch_flush(sa_command_buffer_cast(base)->context));
   sa_command_buffer_cast(base)->context->host_ops++;
   return iree_hal_buffer_map_copy(source_ref.buffer, source_ref.offset, target_ref.buffer, target_ref.offset,

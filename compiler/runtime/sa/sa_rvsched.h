@@ -9,12 +9,12 @@
 // and output addresses. Two passes, because the table lives in the device
 // window too: the first sizes it, the table is allocated, the second records
 // the addresses the steps will use with the table in place.
-//   sa_rvsched_create(context, pad, bucket0, nbuckets, max_steps, &s)
+//   sa_rvsched_create(context, pad, bucket0, nbuckets, max_steps, rows, &s)
 //   for pass 1, 2: for each bucket: sa_rvsched_record_begin(s);
 //                  <the host runs the step and the block maxima dry>;
 //                  sa_rvsched_record_end(s, bucket, io);
 //                  sa_rvsched_end_pass(s)
-//   sa_rvsched_run(s, ...)            the core runs the steps
+//   sa_rvsched_run(s, ...)            the core runs the steps (sa_rvsched_run_rows: decodeS's rows)
 //   sa_rvsched_destroy(s)
 #ifndef SA_RVSCHED_H_
 #define SA_RVSCHED_H_
@@ -30,11 +30,16 @@ extern "C" {
 
 typedef struct sa_rvsched_t sa_rvsched_t;
 
+// The rows of a decodeS step the core runs at most (rvsched.h RVS_MAX_ROWS).
+#define SA_RVSCHED_MAX_ROWS 4u
+
 // The physical addresses of one recorded step's inputs and outputs.
+// With rows S > 1 (a decodeS step): i64 [S] inputs, the logits f32 [S, vocab / S]
+// and the block maxima f32 [S, nblocks / S] row by row.
 typedef struct sa_rvsched_io_t {
-  uint32_t token, pos, valid;   // i64 [1], i64 [1], f32 [valid length]
+  uint32_t token, pos, valid;   // i64 [rows], i64 [rows], f32 [valid length]
   uint32_t logits, bmax;        // f32 [vocab], f32 [nblocks] (the block maxima)
-  uint32_t vocab, nblocks;
+  uint32_t vocab, nblocks;      // (all rows')
 } sa_rvsched_io_t;
 
 // Statistics of the table (after pass 2).
@@ -48,8 +53,9 @@ typedef struct sa_rvsched_info_t {
   const char* r5_symbol;
 } sa_rvsched_info_t;
 
+// |rows|: 1, or S > 1 for a decodeS step (rt_fw >= 8).
 iree_status_t sa_rvsched_create(sa_context_t* context, uint32_t pad, uint32_t bucket0, uint32_t nbuckets,
-                                uint32_t max_steps, sa_rvsched_t** out);
+                                uint32_t max_steps, uint32_t rows, sa_rvsched_t** out);
 // Starts recording a step (dry: its lists are built, not run).
 void sa_rvsched_record_begin(sa_rvsched_t* s);
 // Ends it: the lists recorded since begin are bucket |bucket|'s.
@@ -63,10 +69,16 @@ void sa_rvsched_info(const sa_rvsched_t* s, sa_rvsched_info_t* out);
 // the steps done (*out_done).
 iree_status_t sa_rvsched_run(sa_rvsched_t* s, uint32_t pos, uint32_t steps, uint32_t token, int32_t stop,
                              uint32_t* out_tokens, uint32_t* out_cycles, uint32_t* out_device, uint32_t* out_done);
+// The same for every row: pos[rows] and token[rows] each row's first; the
+// generated tokens out_tokens[steps * rows] step by step; the run ends after
+// |steps| or once every row has generated |stop|.
+iree_status_t sa_rvsched_run_rows(sa_rvsched_t* s, const uint32_t* pos, const uint32_t* token, uint32_t steps,
+                                  int32_t stop, uint32_t* out_tokens, uint32_t* out_cycles, uint32_t* out_device,
+                                  uint32_t* out_done);
 // The last run's completion: its cycles, the core's instructions and (board,
 // SA_PROFILE_PERF) the unit's event counters over the whole run.
 const sa_completion_t* sa_rvsched_last_run(const sa_rvsched_t* s);
-// The logits of the last step run (f32 [vocab]) in the device window.
+// The logits of the bucket of position |pos| (f32 [vocab], all rows') in the device window.
 const float* sa_rvsched_logits(const sa_rvsched_t* s, uint32_t pos);
 void sa_rvsched_destroy(sa_rvsched_t* s);
 

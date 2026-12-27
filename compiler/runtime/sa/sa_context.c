@@ -9,7 +9,8 @@
 
 // ---------------------------------------------------------------- descriptors
 // Opcodes and encodings of docs/llm_inference_plan.md §5.3 (driver/pynq_matmul.py DescList).
-enum { SA_OP_FENCE = 0x10, SA_OP_END = 0x12, SA_OP_SETREG = 0x14, SA_OP_CALL = 0x15 };
+enum { SA_OP_LD = 0x01, SA_OP_ST = 0x02, SA_OP_FENCE = 0x10, SA_OP_END = 0x12, SA_OP_SETREG = 0x14, SA_OP_CALL = 0x15 };
+enum { SA_MEM_ACC = 3, SA_COPY_PIECE = 32768 };
 
 static void sa_desc_clear(uint64_t* w) { memset(w, 0, 64); }
 
@@ -329,7 +330,19 @@ static bool sa_set_overlaps(const sa_range_set_t* s, const sa_range_t* r, uint32
 }
 
 static uint32_t sa_entry_descriptors(const sa_dispatch_t* x) {
+  if (x->copy_len) return 1 /* FENCE */ + 2 * ((x->copy_len + SA_COPY_PIECE - 1) / SA_COPY_PIECE) + 2;
   return (x->count + 3) / 3 + 1 /* FENCE */ + 3 /* CALLs */ + 2 /* a hosted prefix: SETREG, CALL */;
+}
+
+// LD (DDR -> local) or ST (local -> DDR) of one row of |rb| bytes, absolute addresses
+static void sa_emit_dma(uint64_t* w, uint32_t* k, uint32_t op, uint32_t ddr, uint32_t laddr, uint32_t rb) {
+  uint64_t* d = w + 8 * *k;
+  sa_desc_clear(d);
+  d[0] = op;
+  d[1] = ddr;
+  d[2] = (uint64_t)laddr | (1ull << 32) | ((uint64_t)rb << 48);   // la, rows 1, rb
+  d[3] = rb;                                                       // pitch
+  ++*k;
 }
 
 iree_status_t sa_context_batch_add(sa_context_t* c, const sa_dispatch_t* x) {
@@ -373,6 +386,35 @@ iree_status_t sa_context_batch_add(sa_context_t* c, const sa_dispatch_t* x) {
 }
 
 void sa_context_batch_barrier(sa_context_t* c) { c->batch_fence = true; }
+
+iree_status_t sa_context_batch_copy(sa_context_t* c, const void* src, const void* dst, uint64_t length) {
+  static int mode = -1;                 // 0: batched, 1: one list per dispatch, 2: on the host
+  if (mode < 0) {
+    const char* profile = getenv("SA_PROFILE");
+    mode = getenv("SA_HOST_COPY") ? 2 : (getenv("SA_NO_BATCH") || (profile && strcmp(profile, "batch") != 0)) ? 1 : 0;
+  }
+  uintptr_t s = (uintptr_t)src, d = (uintptr_t)dst;
+  uint32_t sp = 0, dp = 0;
+  if (mode == 2 || length == 0 || length > 0x7FFFFFFFu || length % 8 || (s < d + length && d < s + length) ||
+      !iree_status_is_ok(sa_context_phys(c, src, &sp)) || !iree_status_is_ok(sa_context_phys(c, dst, &dp)) ||
+      sp % 8 || dp % 8) {
+    return iree_status_from_code(IREE_STATUS_UNAVAILABLE);
+  }
+  sa_range_t r[2] = {{s, s + (uintptr_t)length}, {d, d + (uintptr_t)length}};
+  sa_dispatch_t x;
+  memset(&x, 0, sizeof(x));
+  x.reads = &r[0];
+  x.read_count = 1;
+  x.writes = &r[1];
+  x.write_count = 1;
+  x.name = IREE_SV("copy");
+  x.copy_src = sp;
+  x.copy_dst = dp;
+  x.copy_len = (uint32_t)length;
+  IREE_RETURN_IF_ERROR(sa_context_batch_add(c, &x));
+  c->device_copies++;
+  return mode == 1 ? sa_context_batch_flush(c) : iree_ok_status();
+}
 
 // Builds the list of the recorded dispatches (sa_context_batch_add); returns
 // the descriptor count (END included).
@@ -428,6 +470,16 @@ static uint32_t sa_batch_build(sa_context_t* c) {
       c->batch_names[i].first = k;
       c->batch_names[i].name = x->name.data;
       c->batch_names[i].name_len = (uint32_t)x->name.size;
+    }
+    if (x->copy_len) {                  // a device copy: LD into ACC word 0, ST back, piece by piece
+      for (uint32_t o = 0; o < x->copy_len; o += SA_COPY_PIECE) {
+        uint32_t n = x->copy_len - o < SA_COPY_PIECE ? x->copy_len - o : SA_COPY_PIECE;
+        sa_emit_dma(w, &k, SA_OP_LD, x->copy_src + o, (uint32_t)SA_MEM_ACC << 28, n);
+        sa_emit_dma(w, &k, SA_OP_ST, x->copy_dst + o, (uint32_t)SA_MEM_ACC << 28, n);
+      }
+      sa_set_add(&reads, x->reads, x->read_count);
+      sa_set_add(&writes, x->writes, x->write_count);
+      continue;
     }
     k += sa_emit_setregs(w + 8 * k, x->count, x->regs, x->values);
     if (x->prefix_phys && !e[i].hosted && !early) {

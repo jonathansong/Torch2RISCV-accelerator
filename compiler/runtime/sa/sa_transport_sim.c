@@ -232,7 +232,7 @@ iree_status_t sa_transport_sim_open(iree_allocator_t host_allocator, sa_transpor
   t->mem_size = size;
   t->heap_offset = 0;
   t->d = d;
-  t->fw_version = 6;      // (the schedule emulation is firmware/include/rvsched.h as it is)
+  t->fw_version = 8;      // (the schedule emulation is firmware/include/rvsched.h as it is: RVS_T_ROWS)
   // the functional simulator has it all; SA_SIM_CAPS=<CAPS> stands in for another unit (tests)
   t->caps = (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
   const char* caps = getenv("SA_SIM_CAPS");

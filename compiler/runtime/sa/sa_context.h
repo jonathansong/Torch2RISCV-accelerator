@@ -127,6 +127,7 @@ typedef struct sa_context_t {
   uint64_t lists;                  // lists submitted (batches or single dispatches)
   uint64_t host_dispatches;        // dispatches run on the host (the VMVX fallback)
   uint64_t host_ops;               // fills, updates and copies done by the host (sa_command_buffer.c)
+  uint64_t device_copies;          // copies done by the unit's DMA (sa_context_batch_copy)
   sa_record_t* record;             // recording (sa_rvsched.c), else NULL
   uint64_t rv_calls;               // dispatches run as RISC-V code (sa_rv.c)
   // statistics: prefixes run inside an earlier dispatch / before their FENCE,
@@ -166,6 +167,9 @@ typedef struct sa_dispatch_t {
   const sa_range_t* prefix_reads;  // DDR the prefix loads from
   uint32_t prefix_read_count;
   iree_string_view_t name;
+  // a device copy instead (sa_context_batch_copy; body_phys 0): copy_len bytes
+  // from copy_src to copy_dst (physical) by LD / ST through ACC
+  uint32_t copy_src, copy_dst, copy_len;
 } sa_dispatch_t;
 
 // Runs one dispatch: SETREG of its registers (+ BASE15), CALL prefix, head,
@@ -185,6 +189,14 @@ iree_status_t sa_context_dispatch(sa_context_t* context, const sa_dispatch_t* di
 // rest (so its loads overlap that dispatch's compute), else before its own
 // dispatch's FENCE when possible.
 iree_status_t sa_context_batch_add(sa_context_t* context, const sa_dispatch_t* dispatch);
+// A copy between two buffers of the device window as part of the batch: LD
+// into ACC and ST back, in pieces of 32 KiB (the unit's DMA; ACC only, so
+// SPAD_A's GEMV x and SPAD_B's early prefixes stay), its ranges taking part
+// in the FENCEs as a dispatch's. IREE_STATUS_UNAVAILABLE when it cannot (not
+// 8-byte aligned, overlapping, outside the window): the caller copies on the
+// host. SA_HOST_COPY: always the host. With one list per dispatch (SA_NO_BATCH,
+// SA_PROFILE) the copy runs at once.
+iree_status_t sa_context_batch_copy(sa_context_t* context, const void* src, const void* dst, uint64_t length);
 void sa_context_batch_barrier(sa_context_t* context);
 iree_status_t sa_context_batch_flush(sa_context_t* context);
 
