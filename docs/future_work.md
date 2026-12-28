@@ -1,36 +1,51 @@
 # Future work
 
-Status (2026-12-21): plan, nothing here is started unless noted.
+Status (2026-12-27). Written 2026-12-21 as a plan; items done since are marked so,
+with their results. **W4A8 is not planned** (decided 2026-12-27; §1.1 is kept as the
+record of the design).
 
 Where the project stands:
-- Release `v3.0-kv260` ([`results_v3.0.md`](results_v3.0.md)): four dense models and one
-  MoE model on the KV260, all executables on the accelerator, bit-exact with the
-  functional simulator, compiled with IREE v3.14.0, served through llama.cpp's
-  `llama-server` and vLLM by the engine `libsa_llm` (on the board, or from a host over
-  TCP).
-- Decode runs at about 91% of the 6.4 GB/s weight-streaming peak (Llama-3.2-1B,
-  [`results_v2.3.md`](results_v2.3.md)).
+- Release `v3.1-kv260` ([`results_v3.1.md`](results_v3.1.md)), on top of `v3.0-kv260`
+  ([`results_v3.0.md`](results_v3.0.md): five models, all executables on the
+  accelerator, bit-exact, served through llama.cpp and vLLM by `libsa_llm`):
+  - **the 250 MHz read bridge and the 128 B / cycle GEMV** (§1.5, stages 1–4): decode
+    ×1.36–1.80 for one sequence, logits unchanged;
+  - **the multi-row GEMV** ([`multirow_gemv_design.md`](multirow_gemv_design.md)):
+    two sequences per step share the weight stream, `decode2` at 1.69× one sequence's
+    tokens per second for Llama-3.2-1B, 1.43× for Qwen3-0.6B;
+  - **the control core's local memory** (§1.3, [`local_memory_t1.md`](local_memory_t1.md)):
+    plan A's generated code within 2–19% of the descriptor lists;
+  - **plan B over two sequences** ([`riscv_backend_design.md`](riscv_backend_design.md)
+    §7.3): the PicoRV32 runs `decode2`'s loop; buffer copies run on the accelerator.
+- Overlay of record: `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp`.
+  It uses 105,597 LUTs (90.2%) and 99.86% of the CLBs: there is little room for new
+  hardware on this device.
 - Cross-operator fusion is closed ([`fusion_design.md`](fusion_design.md) §7): what
   is left is worth a few percent at most.
 
-The remaining levers are therefore fewer weight bytes, the hardware, the missing
-functions (MoE prefill, new model families), and the engineering around the
-compiler. This note lists them with their expected gain, cost and first step, and
-proposes an order.
+With W4A8 dropped and the device nearly full, the remaining levers are the rest of
+a step beyond the weight stream (per-command overhead, the VE, scheduling), serving
+more than one sequence, the missing functions (MoE prefill, new model families),
+and the engineering around the compiler. This note lists them with their expected
+gain, cost and first step, and proposes an order (§5).
 
 ## 1. Performance
 
 | Item | Expected gain | Effort | Basis |
 |---|---|---|---|
-| **250 MHz read bridge + 128 B / cycle GEMV** (§1.5) | decode ×1.39–1.75 (performance model), logits unchanged | 3–5 weeks | §1.5; DDR measured by openTARS on a KV260 |
-| **W4A8 weights** | decode ×1.48 (Qwen3, performance model); upper bound by GEMV share ×1.55–1.87 | 3–5 weeks | [`generality_implementation_plan.md`](generality_implementation_plan.md) §17.6 |
+| ~~250 MHz read bridge + 128 B / cycle GEMV~~ (§1.5) | **done 2026-12-22**: decode ×1.36–1.80 on the board (model ×1.39–1.75), logits unchanged | | §1.5 |
+| ~~Multi-row GEMV (two sequences per step)~~ | **done 2026-12-27**: `decode2` 1.43–1.69× one sequence's tokens/s; MR = 4 estimated at 2.0–2.9× but does not fit the LUTs | | [`multirow_gemv_design.md`](multirow_gemv_design.md) |
+| ~~W4A8 weights~~ | **not planned** (2026-12-27); was decode ×1.48 (Qwen3, model) | | §1.1 |
 | **MoE: one kernel over a layer's k experts** | up to about 18% of a Granite decode step | 1–2 weeks | [`moe_native_lowering_design.md`](moe_native_lowering_design.md) §22, §24 |
 | **MoE: router + Top-k in one RISC-V program** | up to 8.8% of a Granite step (24 Top-8 calls, 0.38 ms each) | days | same, §25 |
-| **PicoRV32 instruction memory (32–64 KB)** | plan A (rv32 code) on par with descriptor lists | 1–2 weeks (RTL) | [`riscv_backend_design.md`](riscv_backend_design.md) §9.10–§9.11 |
-| H2 / LD command pipelining | ×1.04–1.05 alone, ×1.89 stacked with W4A8 | medium | `generality_implementation_plan.md` §17.6 |
+| ~~PicoRV32 instruction memory~~ | **done 2026-12-27** (128 KiB UltraRAM): plan A within 2–19% of the lists, from 20–101% | | [`local_memory_t1.md`](local_memory_t1.md) |
+| Index-carrying max reduction (argmax on the accelerator) | the core's per-row argmax scan, 1–2 ms per step in plan B, growing with the rows | days (RTL + compiler) | [`riscv_backend_design.md`](riscv_backend_design.md) §7.1, §7.3 |
+| H2 / LD command pipelining | ×1.04–1.05 alone (before stage 4; rerun on its traces, §1.4) | medium | `generality_implementation_plan.md` §17.6 |
 | Command scheduling and prefill tile choice in the compiler (§1.4) | not known; the H2 what-if suggests a few percent | what-if first (days) | [`k2b_gemv_design.md`](k2b_gemv_design.md) §8.1 |
 
 ### 1.1 W4A8
+
+**Not planned (2026-12-27).** The design below is kept as a record.
 
 Decode is weight-streaming bound, so halving the bytes per step is the only lever
 close to 2×. Llama-3.2-1B's weights go from 1.24 GB to about 0.65 GB.
@@ -59,6 +74,11 @@ recovers it. It needs:
 Acceptance: logits byte-equal with the split form.
 
 ### 1.3 Instruction memory for the control core
+
+**Done (2026-12-27)**, as a 128 KiB UltraRAM local memory on a native-interface
+router: [`local_memory_t0b.md`](local_memory_t0b.md), [`local_memory_t1.md`](local_memory_t1.md).
+Plan A's decode is within 2–19% of the descriptor lists (from 20–101% with the code in
+DDR), and plan B with the code there within 3–9%. The plan as written:
 
 Plan A's gap to descriptor lists is instruction fetch from DDR, about 27 cycles per
 instruction. Since executable generalization, the decode working set is 20–41 KB
@@ -361,7 +381,7 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
    1330 / 1362 MB) and the change to the boot configuration it needs. It lives in the
    same read path, so it goes in with stage 3 or 4 if BRAM allows (2–4 more).
 
-**With W4A8.** The GEMV's MACs per cycle equal the weights delivered per cycle.
+**With W4A8** (not planned since 2026-12-27; kept as the record). The GEMV's MACs per cycle equal the weights delivered per cycle.
 - W4A8 on today's 64 B per cycle also needs 128 MACs, so stage 4's GEMV is the common
   base of both.
 - Stacked, 128 B of int4 per cycle needs 256 MACs; with only 128 the two give no more
@@ -379,7 +399,7 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
 | **FP16 GEMV** ([`fp16_gemv_design.md`](fp16_gemv_design.md)) | unquantized FP16 checkpoints in decode (Qwen2.5-0.5B prototype, 50 MHz, two ports) | 3–4 weeks (stages F1–F6) |
 | Shared experts and sigmoid routers (Qwen2-MoE, DeepSeek-style) | today `moe_rewrite` raises `NotImplementedError` | 1–2 weeks |
 | New model families (Phi, Mistral, …) | the most direct measure of generality: count the frontend and compiler changes each needs | days each |
-| Contexts beyond 2048, batch > 1 | long-document use; serving several requests (today one sequence at a time: llama.cpp queues, a second remote client gets `BUSY`) | medium to large |
+| Contexts beyond 2048, batch > 1 | long-document use; serving several requests. Two sequences per step exist in the export, the engine (`sa_llm_eval_batch`) and on the core (plan B rows, [`multirow_gemv_design.md`](multirow_gemv_design.md)); llama.cpp and vLLM still serve one sequence (llama.cpp queues, a second remote client gets `BUSY`) | medium to large |
 | Sampling without the full logits row | sampled decoding costs 6.5–26.5 ms per token over greedy when the host samples ([`results_v3.0.md`](results_v3.0.md) §3); a Top-k on the device or the board's ARM would send k values instead of 49k–262k | days to 1 week |
 
 **MoE prefill.** Today a prefill chunk's rows each run their own k experts, one
@@ -509,23 +529,30 @@ the board; decode within 0.3–0.6 ms per step of the 3.11 build (Granite 24:
 |---|---|
 | ARM A53 baseline on the KV260 | a like-for-like comparison point (the same models with an int8 CPU runtime); the only one so far is from the PYNQ-Z1 |
 | Power and energy per token | the board has power monitors; energy per token is the natural figure for an edge accelerator |
-| Release `v3.1-kv260` | after the next result lands (the read bridge, W4A8, MoE prefill or FP16): a frozen `results_v3.1.md` and a tag, as for v2.2–v3.0 |
+| ~~Release `v3.1-kv260`~~ | **done 2026-12-28** ([`results_v3.1.md`](results_v3.1.md)): the read bridge, the multi-row GEMV, the local memory |
 
 ## 5. Proposed order
 
+Revised 2026-12-27. Done since the first version: the read bridge and the 128 B /
+cycle GEMV, the instruction memory, release v3.1 (and, outside this list, the
+multi-row GEMV). W4A8 is not planned.
+
 1. **CI** (days). It protects everything after it.
-2. **The codegen decision report, and the what-if of §1.4** (days each). They decide
-   whether any scheduling or tiling work follows.
+2. **The codegen decision report, and the what-if of §1.4** (days each), rerun on the
+   stage 4 traces: with the weights at 128 B / cycle, the rest of a step (per-command
+   overhead, VE, the in-order dispatch) is a third of it. They decide whether any
+   scheduling or tiling work follows.
 3. **The MoE small items**: router + Top-k in one program, then the k-expert
    kernel. About a quarter faster for Granite, with no hardware change.
-4. **One large item**, chosen by goal:
-   - **performance**: the 250 MHz read bridge and the 128 B / cycle GEMV (§1.5,
-     chosen 2026-12-21), with W4A8's host quality check (§1.1 step 1) alongside; W4A8
-     itself after it, on the same GEMV;
-   - **FP16 workloads**: the FP16 GEMV stages F1–F3, then F4–F5.
-5. **MoE prefill (M6).**
-6. **Instruction memory** for the control core, then device-side control flow.
-7. **Release v3.1** once 4 and 5 are on the board.
+4. **Two sequences in serving**: llama.cpp and vLLM through `sa_llm_eval_batch` and
+   plan B rows, so the multi-row GEMV's throughput reaches a user. Per-row attention
+   lengths (`multirow_gemv_design.md` §6) go with it.
+5. **Device-side argmax and Top-k**: an index-carrying max reduction for plan B, and
+   sampling without moving the logits row (§2).
+6. **MoE prefill (M6).**
+7. **FP16 GEMV** (stages F1–F6) if FP16 workloads are wanted, on a variant overlay:
+   the overlay of record has no room left.
+8. **Release v3.2** once 4 and 6 are on the board.
 
 Running alongside, as the opportunities come:
 - the next IREE rebase (once per release) and the upstreaming of 0003 / 0004;
@@ -534,15 +561,14 @@ Running alongside, as the opportunities come:
 
 ## 6. Risks
 
-- **FPGA resources.** The current overlay uses 87% of LUTs and 96% of BRAM. W4A8
-  unpacking is small, but wider ports, the instruction memory and FP16 lanes
-  compete for the same budget; variant overlays (as for FP16) keep the main one
-  intact.
+- **FPGA resources.** The overlay of record uses 90.2% of LUTs, 99.86% of the CLBs
+  and 138 of 144 BRAM tiles (2026-12-27). Any new unit (FP16 lanes, an index-carrying
+  reduction, MR = 4) must free area elsewhere or go on a variant overlay, as for FP16.
 - **The read bridge's timing and area.** 250 MHz in the port logic, and about 6k LUTs
   of room below the XCK26's placement limit (§1.5). The stages separate the clock from
   the width, as K1a / K1b and K2a-1 / K2a-2 did; openTARS shows the bridge fits on this
   device, but without a systolic array beside it.
-- **W4A8 quality.** Per-group scales may be needed for acceptable quality, and they
+- **W4A8 quality** (not planned since 2026-12-27). Per-group scales may be needed for acceptable quality, and they
   cost hardware (a rescale per group). The host check comes first for that reason.
 - **IREE drift.** Each month on the pinned revision makes the rebase larger; the
   patches that are not upstream (0003, 0004) are the risk.

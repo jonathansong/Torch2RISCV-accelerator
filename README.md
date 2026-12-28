@@ -9,24 +9,24 @@
 
 - **Whole models, no host fallback.** Four dense LLMs and one mixture-of-experts model compile from their HuggingFace code. Every executable of their prefill and decode graphs runs on the accelerator.
 - **A real compiler, not a kernel library.** An out-of-tree IREE target backend with two custom MLIR dialects, tiling, local memory planning, scheduling and code generation.
-- **Performance work driven by measurement.** Cross-operator fusion speeds up decode by 1.05–1.14× and prefill by 1.09–1.37× on identical hardware. Llama-3.2-1B decodes at about 91% of the peak weight-streaming bandwidth.
+- **Performance work driven by measurement.** Cross-operator fusion speeds up decode by 1.05–1.14× and prefill by 1.09–1.37× on identical hardware. Llama-3.2-1B decoded at about 91% of the peak weight-streaming bandwidth; a 250 MHz read bridge and a two-row GEMV, designed with the compiler, then raised decode by 1.36–1.81× (v3.1).
 - **Serves through llama.cpp and vLLM.** Both connect to one engine on the board; their tokenizers, sampling and OpenAI-compatible APIs work as usual.
 - **Bit-exact.** Board logits match a functional simulator bit for bit.
 - **Fixes upstreamed to IREE.** [#25037](https://github.com/iree-org/iree/pull/25037) and [#25038](https://github.com/iree-org/iree/pull/25038) are merged; [#25059](https://github.com/iree-org/iree/pull/25059) (executable generalization) is under review.
 
 ## Results
 
-AMD Kria KV260, 16×16 int8 array plus a 4-port streaming GEMV unit at 100 MHz. W8A8 weights, int8 KV cache, batch size 1.
+AMD Kria KV260, 16×16 int8 array plus a 4-port streaming GEMV unit at 100 MHz, weights read through a 250 MHz bridge. W8A8 weights, int8 KV cache, one sequence (two sequences per step: 1.43–1.70× the tokens per second).
 
 | Model | Decode (tok/s) | Prefill (tok/s) | PPL, board (fp32) |
 |---|---:|---:|---:|
-| SmolLM2-135M | 27.0 | 73.6 | 13.79 (13.48) |
-| Gemma-3-270M | 17.6 | 78.9 | 43.59 (43.98) |
-| Qwen3-0.6B | 7.94 | 25.9 | 18.58 (18.77) |
-| Llama-3.2-1B | 4.64 | 16.8 | 13.56 (13.21) |
-| Granite-3.1-1B-A400M (MoE) | 8.98 | – | 6.53 (6.39) |
+| SmolLM2-135M | 36.0 | 72.5 | 13.79 (13.48) |
+| Gemma-3-270M | 26.9 | 79.7 | 43.59 (43.98) |
+| Qwen3-0.6B | 12.5 | 25.7 | 18.58 (18.77) |
+| Llama-3.2-1B | 8.35 | 16.7 | 13.56 (13.21) |
+| Granite-3.1-1B-A400M (MoE) | 12.9 | – | 6.53 (6.39) |
 
-Decode: wall time per step after a 32-token prompt. Prefill: device time of a 16-token chunk at attention length 64. PPL: teacher forcing on the board over two WikiText-2 windows of 2048 tokens (Gemma: 512). Methodology and logs: [v2.3](docs/results_v2.3.md) for the dense models' speed, [v2.4](docs/results_v2.4.md) for Granite and quality.
+Decode: wall time per step after a 32-token prompt. Prefill: device time of a 16-token chunk at attention length 64. PPL: teacher forcing on the board over two WikiText-2 windows of 2048 tokens (Gemma: 512). Numbers and logs: [v3.1](docs/results_v3.1.md); methodology: [v2.3](docs/results_v2.3.md) for the dense models' speed, [v2.4](docs/results_v2.4.md) for Granite and quality.
 
 ## How it works
 
@@ -113,11 +113,11 @@ Building `iree-compile` from source takes 1–2 hours with 4 jobs.
 - One sequence at a time, also through llama.cpp and vLLM, where further requests queue; contexts up to 2048 tokens (Gemma: 512).
 - Granite has no chunked prefill yet, so its prompt is processed token by token.
 - Only models compiled ahead of time; llama.cpp cannot run arbitrary GGUF files on the accelerator.
-- Planned: CI, 4-bit weights. See [future work](docs/future_work.md).
+- Planned: CI, serving two sequences through llama.cpp and vLLM. See [future work](docs/future_work.md).
 
 ## Documentation
 
-- **Results**: [v2.4](docs/results_v2.4.md) · [v2.3](docs/results_v2.3.md) · [v2.2](docs/results_v2.2.md)
+- **Results**: [v3.1](docs/results_v3.1.md) · [v3.0](docs/results_v3.0.md) · [v2.4](docs/results_v2.4.md) · [v2.3](docs/results_v2.3.md) · [v2.2](docs/results_v2.2.md)
 - **Compiler**: [dialects](docs/sahl_sahw_dialects.md) · [compiler design](docs/iree_compiler_plan.md) · [model generality](docs/generality_implementation_plan.md) · [local memory planning](docs/local_memory_planning.md) · [RISC-V backend](docs/riscv_backend_design.md)
 - **Integrations**: [llama.cpp and vLLM](integrations/llama_vllm_framework_integration.en.md)
 - **Hardware**: [accelerator design](docs/double_buffer_design.md) · [instruction encoding](docs/custom_isa_encoding.md) · [memory model](docs/memory_model.md)

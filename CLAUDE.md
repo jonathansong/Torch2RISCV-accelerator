@@ -38,7 +38,7 @@ PicoRV32 control core). Start with `README.md`, then
   `Signed-off-by` is the user's own (`! git commit --amend -s`); you push after.
 - **Docs**: `docs/*.md` in English are canonical and committed; the `*.zh.md`
   copies are local and not updated. `docs/results_v2.2.md`, `docs/results_v2.3.md`,
-  `docs/results_v2.4.md` and `docs/results_v3.0.md` are frozen release records.
+  `docs/results_v2.4.md`, `docs/results_v3.0.md` and `docs/results_v3.1.md` are frozen release records.
 - **Leave alone**: `.vscode/`, the untracked `compiler/patches/iree-pr1/2/3`,
   `Hummingbird.pdf`; the sibling repo `../triton-kv260` (another session's project).
 - **Before deleting or overwriting** anything under `build/`, check that no build
@@ -88,8 +88,11 @@ PicoRV32 control core). Start with `README.md`, then
 
 - Releases (frozen records): `v2.2.1-kv260` (`docs/results_v2.2.md`), `v2.3-kv260`
   (`docs/results_v2.3.md`, fusions on), `v2.4-kv260` (`docs/results_v2.4.md`, Granite MoE),
-  `v3.0-kv260` (`docs/results_v3.0.md`, llama.cpp / vLLM serving, IREE v3.14);
-  branches `kv260-v2.x`, `kv260-v3.0`. Board bundles of record (v3.0):
+  `v3.0-kv260` (`docs/results_v3.0.md`, llama.cpp / vLLM serving, IREE v3.14),
+  `v3.1-kv260` (`docs/results_v3.1.md`, read bridge, MR = 2 GEMV, core local memory, overlay
+  `..._pn_lm128_pcpi_rp`); branches `kv260-v2.x`, `kv260-v3.0`, `kv260-v3.1`. Board bundles of
+  record (v3.1): `build/deploy_hfgen_*c_v31`, `build/deploy_moe_granite24q_v31`,
+  `build/deploy_g4_{qwen3,llama}_v31` (same names on the board). v3.0:
   `build/deploy_hfgen_*c_v314`, `build/deploy_moe_granite24q_v314` (on the board as
   `*_v30`, with the engine's `sa-llm-run`); up to v2.4: `build/deploy_hfgen_*c_pcpi`,
   `build/deploy_moe_granite24{,q}`. The board's u-dma-buf pool is 1536 MiB.
@@ -104,5 +107,5 @@ PicoRV32 control core). Start with `README.md`, then
   (MoE), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
 - MoE on the sim needs `SA_RV=<dir with rvcode_host.so> SA_RV_ONLY=rv_only` (the Top-k is
   embedded RISC-V code, run whatever `SA_RV` says on the board).
-- Next: `docs/future_work.md` (CI, MoE k-expert kernel and prefill, W4A8, FP16 GEMV,
-  serving beyond one sequence; gains, effort and the proposed order).
+- Next: `docs/future_work.md` §5 (CI, codegen report and what-if, MoE items, two sequences
+  in serving, device argmax / Top-k, MoE prefill, FP16 GEMV; W4A8 is not planned).
