@@ -1,0 +1,48 @@
+# CI (docs/future_work.md §3). Tier 1: no IREE build, every push and pull request,
+# on a hosted runner; the same checks run locally with compiler/scripts/ci_tier1.sh.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tier1:
+    name: tier 1 (lint, firmware, Python)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: compiler/requirements-ci.txt
+
+      - name: Toolchain for the PicoRV32 firmware (clang / lld 18)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang-18 lld-18 llvm-18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+
+      - name: Python packages
+        run: pip install -r compiler/requirements-ci.txt
+
+      - name: SmolLM2's tokenizer (test_ct_import.py's synthetic checkpoints use its vocabulary)
+        run: |
+          python - <<'PY'
+          from huggingface_hub import hf_hub_download
+          hf_hub_download("HuggingFaceTB/SmolLM2-135M", "tokenizer.json", local_dir="build/llm_cache/SmolLM2-135M")
+          PY
+
+      - name: Tier 1
+        run: compiler/scripts/ci_tier1.sh

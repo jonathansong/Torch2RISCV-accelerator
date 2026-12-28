@@ -35,7 +35,6 @@ dispatches' roles in the layer instead (roles()), where kinds collide.
 """
 import argparse
 import bisect
-import dataclasses
 import json
 import os
 import re
@@ -369,7 +368,6 @@ def main():
     print("steps in trace:", [(len(s), s[0][0][:40]) for s in steps])
     segs = [[(n, c) for n, c, _ in s] for s in steps]
     pre = segs[args.prefill_seg]
-    dec = segs[args.prefill_seg + 1]
     if args.cal:
         cal = json.load(open(args.cal))
         arch.ve_a, arch.ve_b, arch.f_desc, arch.list_ovh = tuple(cal["ve_a"]), tuple(cal["ve_b"]), cal["f_desc"], cal["list_ovh"]

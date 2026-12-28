@@ -130,7 +130,7 @@ def main():
             y = {n: v / pr for n, v in split(agg(gr.get(k, []))).items()}
             rows.append((k, x, y))
         rows.sort(key=lambda t: -(t[2]["cycles"] - t[1]["cycles"]))
-        print(f"\n2. by kernel kind, the largest differences first (per step; ms of the unit's window):")
+        print("\n2. by kernel kind, the largest differences first (per step; ms of the unit's window):")
         print(f"   {'kernel':46}{'calls':>6}{'lists':>8}{'S4':>8}{'diff':>8}{'S4 idle+starve':>15}"
               f"{'instr/cmd':>10}{'CPI':>9}")
         for k, x, y in rows[:a.top]:

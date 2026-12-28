@@ -423,8 +423,14 @@ Each expert's weights then stream once per chunk instead of once per row. Plan i
 | Lifetime-based local memory planning (3a / 3b) | prefill and long context; designed in [`local_memory_planning.md`](local_memory_planning.md) | 2–3 weeks |
 
 **CI.**
-- **Tier 1, every push, hosted runner:** Python unit tests and synthetic frontend
-  tests.
+- **Tier 1, every push, hosted runner** (in place: `.github/workflows/ci.yml`, locally
+  `compiler/scripts/ci_tier1.sh`):
+  - lint: `ruff` with pyflakes' rules (`ruff.toml`). Its first run found an
+    undefined `ve_prev` in `perf_model.run_list_ooo` (`ooo` with `ve_pipe` crashed);
+  - firmware: each PicoRV32 firmware rebuilt with clang / lld 18 must equal its
+    committed `.bin` byte for byte;
+  - Python: the compressed-tensors importer on synthetic checkpoints
+    (`test_ct_import.py`).
 - **Tier 2, every push:**
   - fetch the pinned IREE and apply the patches;
   - build `iree-compile` with ccache, cached per IREE revision and patch set;

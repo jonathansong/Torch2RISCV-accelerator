@@ -1,0 +1,5 @@
+# Lint of the repository's own Python (CI tier 1): pyflakes' rules only (F).
+# Vendored trees and reference copies are not ours.
+extend-exclude = ["build", "integrations/vllm", "integrations/llama.cpp", "reference", "talks", "docs/ai_compiler_training"]
+[lint]
+select = ["F"]

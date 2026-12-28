@@ -1,3 +1,4 @@
+# ruff: noqa: F821  (lit injects `config`)
 # lit configuration of the sa plugin's pass tests (docs/iree_compiler_plan.md §8.6):
 #   $IREE_BUILD/llvm-project/bin/llvm-lit -v compiler/plugins/sa/test
 # (compiler/scripts/run_tests.sh golden runs it). Tools come from $IREE_BUILD.

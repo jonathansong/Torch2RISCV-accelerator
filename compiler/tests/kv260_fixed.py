@@ -11,7 +11,6 @@ all-idle (descriptor fetch, fences: the per-list fixed overhead), VE, EX, LD.
 import argparse
 import collections
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -72,7 +71,7 @@ def main():
             f = a["bytes"] / BW
             print(f"  {name:18s} {a['calls']:6.0f} {a['cyc'] / 1e5:7.2f} {f / 1e5:7.2f} {(a['cyc'] - f) / 1e5:7.2f} "
                   f"{a['idle'] / 1e5:6.2f} {a['ve'] / 1e5:6.2f} {a['ex'] / 1e5:6.2f} {a['cyc'] / max(a['calls'], 1):9.0f}")
-        print(f"  top kinds by cycles above the floor (ms per step):")
+        print("  top kinds by cycles above the floor (ms per step):")
         ex = sorted(agg.items(), key=lambda x: -(x[1]["cyc"] - x[1]["bytes"] / BW))
         for k, a in ex[:args.top]:
             f = a["bytes"] / BW

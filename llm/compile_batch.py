@@ -150,7 +150,7 @@ class BatchCompiler(CM.ModelCompiler):
     def linear(self, dl, x, k, name, layer, segs=None, **kw):
         """segs: [(tiles, ACC word of the output matrix)] covering the outputs in
         order (default one segment into Y); None + out_ddr: the classifier."""
-        c, d, lay, m = self.cfg, self.d, self.lay, self.m
+        d, lay, m = self.d, self.lay, self.m
         self.quant(dl, x, k)
         if segs is None:                                            # classifier: chunked, DDR logits
             return CL.linear(dl, lay, k, self._nout(name), self.rm(m.offset(name, layer)),

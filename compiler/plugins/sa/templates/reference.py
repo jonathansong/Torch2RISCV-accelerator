@@ -24,7 +24,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "llm"))
 sys.path.insert(0, os.path.join(REPO, "driver"))
 import compile_layer as CL  # noqa: E402
-from compile_layer import COPY, F32, I8, I32, T_FF, acc  # noqa: E402
+from compile_layer import COPY, I8, I32, T_FF, acc  # noqa: E402
 from pynq_matmul import MEM_SPAD_A, DescList, laddr  # noqa: E402
 
 PRIVATE_PARAMS = (6, 7)                     # PARAM6 / 7: the template's own (LOOP_END offsets)

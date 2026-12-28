@@ -200,7 +200,7 @@ def decode(arch, r):
     elif c.op == OP_VE:
         src1, src2, dst = field(w[1], 0, 32), field(w[1], 32, 32), field(w[2], 0, 32)
         g = field(w[2], 32, 32) >> (d.bit_length() - 1)
-        op_byte, types, period = field(w[3], 0, 8), field(w[3], 8, 6), field(w[3], 16, 16)
+        op_byte, _types, period = field(w[3], 0, 8), field(w[3], 8, 6), field(w[3], 16, 16)
         flags = field(w[3], 53, 11)
         rowlen = field(w[7], 0, 16)
         fp, func, mo1, mo2, red = flags & 1, (flags >> 1) & 7, (flags >> 4) & 3, (flags >> 6) & 3, (flags >> 8) & 3
@@ -346,6 +346,7 @@ def run_list_ooo(arch, cmds, gemv=False, window=16):
     disp_t = []
     last_done = 0.0
     fence_t = 0.0
+    ve_prev = None                          # ve_pipe: (command, done) of the last VE command
     live = []                                # indices of earlier commands (bounded look-back)
     for i, c in enumerate(cmds):
         tf = c.n * arch.f_desc

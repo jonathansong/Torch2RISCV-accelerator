@@ -77,7 +77,7 @@ def main():
         ok = False
     # end to end on the sim device
     import checkpoint
-    from ref_model import DeviceModel, SfuExact, generate
+    from ref_model import DeviceModel, SfuExact
     from tokenizer import Tokenizer
     cfg, w = checkpoint.load(os.path.join(REPO, "build", "llm_cache", "stories15M.bin"))
     kv = np.load(os.path.join(REPO, "build", "llm_cache", "kv", "stories15M_kv_p99.99.npy"))

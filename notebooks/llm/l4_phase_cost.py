@@ -23,7 +23,6 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import compile_layer as CL  # noqa: E402
 import compile_model as CM  # noqa: E402
 from export_w8a8 import W8A8  # noqa: E402
 from pynq_matmul import Device, DescList, allocate  # noqa: E402

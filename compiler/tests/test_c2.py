@@ -24,8 +24,6 @@ import argparse
 import collections
 import os
 import shutil
-import socket
-import struct
 import subprocess
 import sys
 import tempfile

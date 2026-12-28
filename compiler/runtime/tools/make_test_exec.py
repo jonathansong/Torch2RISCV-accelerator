@@ -36,7 +36,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(REPO, "llm"))
 import compile_layer as CL  # noqa: E402
 import sadesc  # noqa: E402
-from compile_layer import F32, MEM_ACC, T_FF, acc  # noqa: E402
+from compile_layer import MEM_ACC, T_FF, acc  # noqa: E402
 from export_w8a8 import pack_b  # noqa: E402
 from pynq_matmul import VOPS, DescList  # noqa: E402
 from ref_model import DeviceModel, SfuExact, quantize_rows  # noqa: E402

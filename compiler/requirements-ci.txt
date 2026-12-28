@@ -1,0 +1,10 @@
+# CI tier 1 (compiler/scripts/ci_tier1.sh): the Python checks that need no IREE build.
+# Versions as in requirements-main.txt.
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy==2.5.3
+torch==2.14.0+cpu
+transformers==5.17.0
+safetensors==0.8.0
+tokenizers==0.23.2
+huggingface_hub==1.33.0
+ruff==0.17.8
