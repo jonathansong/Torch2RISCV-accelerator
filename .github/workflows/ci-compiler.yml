@@ -4,11 +4,19 @@
 #
 # The first build is cold (LLVM with the X86 and RISCV code generators, MLIR, IREE):
 # hours on a hosted runner. The ccache directory is saved even when the build step
-# times out, so a rerun continues from there; later runs rebuild only what changed.
-# Manual for now (workflow_dispatch); on pushes once a cold build is known to fit.
+# times out, so a rerun continues from there; later runs rebuild only what changed
+# (with a full cache: the build 270 s, the whole run under 9 min).
 name: CI compiler
 
 on:
+  push:
+    paths:
+      - "compiler/**"
+      - ".github/workflows/ci-compiler.yml"
+  pull_request:
+    paths:
+      - "compiler/**"
+      - ".github/workflows/ci-compiler.yml"
   workflow_dispatch:
 
 permissions:

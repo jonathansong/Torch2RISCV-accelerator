@@ -431,10 +431,13 @@ Each expert's weights then stream once per chunk instead of once per row. Plan i
     committed `.bin` byte for byte;
   - Python: the compressed-tensors importer on synthetic checkpoints
     (`test_ct_import.py`).
-- **Tier 2** (`.github/workflows/ci-compiler.yml`, locally `compiler/scripts/ci_tier2.sh`;
-  manual for now). The first run (2026-12-28) passed in 2 h 01 min, 1 h 57 min of it the
-  cold build; lit 34 / 34 and the golden corpus identical. Precompiled headers kept
-  72% of the compiles out of ccache, so CI now builds without them:
+- **Tier 2, on pushes and pull requests that touch `compiler/`, hosted runner**
+  (`.github/workflows/ci-compiler.yml`, locally `compiler/scripts/ci_tier2.sh`). The
+  first run (2026-12-28) passed in 2 h 01 min, 1 h 57 min of it the cold build; lit
+  34 / 34 and the golden corpus identical. Precompiled headers kept 72% of the
+  compiles out of ccache, so CI builds without them: the next cold build took 1 h 40
+  min and left a 270 MiB cache, and a run with that cache took 8.5 min (all 5,265
+  compiles hit, the build 270 s, golden 96 s):
   - fetch the pinned IREE and apply the patches;
   - build `iree-compile`, `iree-opt` and `FileCheck` (`SA_WITH_RISCV=1`) with ccache,
     cached per IREE revision and patch set, saved even when the build times out;
