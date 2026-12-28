@@ -24,6 +24,9 @@ env:
   CCACHE_COMPRESS: "true"
   SA_JOBS: "4"
   SA_LINK_JOBS: "1"
+  # ccache cannot cache a compile that uses a precompiled header (72% of them in
+  # the first run, which got a 65 MiB cache): without them every compile is cached
+  SA_CMAKE_EXTRA: -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
 
 jobs:
   tier2:

@@ -16,7 +16,9 @@
 # using the pip iree-compile of L0 (the same IREE revision).
 # SA_WITH_RISCV=1 adds llvm-cpu with LLVM's X86 and RISCV code generators and
 # lld (docs/riscv_backend_design.md §9.3 S4: the sa backend emitting riscv32
-# objects in-process; R5: kernels for the PicoRV32 through llvm-cpu). An existing
+# objects in-process; R5: kernels for the PicoRV32 through llvm-cpu).
+# SA_CMAKE_EXTRA: more cmake arguments (CI: -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON,
+# since ccache cannot cache a compile that uses a precompiled header). An existing
 # build directory is reconfigured in place (run --configure first): the objects
 # already built are reused, the new targets added (2-3 hours at 4 jobs).
 set -euo pipefail
@@ -63,7 +65,8 @@ if [ ! -f "$IREE_BUILD/build.ninja" ] || [ "$configure_only" = 1 ]; then
     -DIREE_TARGET_BACKEND_LLVM_CPU_WASM=OFF \
     -DIREE_HAL_DRIVER_DEFAULTS=OFF -DIREE_HAL_DRIVER_LOCAL_SYNC=ON -DIREE_HAL_DRIVER_LOCAL_TASK=ON \
     -DIREE_CMAKE_PLUGIN_PATHS="$SA_PLUGIN_PATHS" \
-    -DCMAKE_JOB_POOLS="link=$SA_LINK_JOBS" -DCMAKE_JOB_POOL_LINK=link
+    -DCMAKE_JOB_POOLS="link=$SA_LINK_JOBS" -DCMAKE_JOB_POOL_LINK=link \
+    ${SA_CMAKE_EXTRA:-}
 fi
 [ "$configure_only" = 1 ] && { echo "configured: $IREE_BUILD"; exit 0; }
 
