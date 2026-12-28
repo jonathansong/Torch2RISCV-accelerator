@@ -1073,7 +1073,7 @@ Sizes of the parts of `SahlToSahw.cpp`: elementwise operations (`generic`) about
 | R7 (later) | The cost model (§8.5) hooked into the choices of `sahl-tile` and `sahl-pipeline`; only now may the output change (accepted by cycles) | Board per-dispatch cycles not worse |
 
 **R0 results (2026-09-29)**:
-- **Golden corpus**: `compiler/tests/golden.py`, stored in `build/golden` (deduplicated copies of the sources, unaffected by model re-exports).
+- **Golden corpus**: `compiler/tests/golden.py`, stored in `compiler/tests/golden` (deduplicated copies of the sources, unaffected by model re-exports, and the expected hashes; the recorded bytes in `build/golden/exp`).
   - 9 groups: stories15M M = 8 (with / without micro-kernels), stories15M M = 16, SmolLM2 M = 8 / 16, Qwen3 all 28 layers, the K = 16384 synthetic model, D = 16, larger SPAD / ACC;
   - 3112 dispatches in total, 2959 after deduplication;
   - each source file compiled alone with `--compile-mode=hal-executable` gives descriptors byte-identical to the whole-model compile's exports (checked for all 7 groups that have exports);

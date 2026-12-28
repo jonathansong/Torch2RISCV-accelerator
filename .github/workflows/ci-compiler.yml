@@ -1,0 +1,87 @@
+# CI tier 2 (docs/future_work.md §3): iree-compile from the pinned IREE, the patches
+# and this repository's sa plugin, then the plugin's lit tests and the golden corpus.
+# The same steps run locally with compiler/scripts/ci_tier2.sh.
+#
+# The first build is cold (LLVM with the X86 and RISCV code generators, MLIR, IREE):
+# hours on a hosted runner. The ccache directory is saved even when the build step
+# times out, so a rerun continues from there; later runs rebuild only what changed.
+# Manual for now (workflow_dispatch); on pushes once a cold build is known to fit.
+name: CI compiler
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-compiler-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 6G
+  CCACHE_COMPRESS: "true"
+  SA_JOBS: "4"
+  SA_LINK_JOBS: "1"
+
+jobs:
+  tier2:
+    name: tier 2 (iree-compile, lit, golden)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Free disk space (the sources and the build need about 25 GB)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          sudo docker image prune --all --force > /dev/null || true
+          df -h /
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang-18 lld-18 ninja-build ccache
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          pip install numpy==2.5.3
+          # compiler/env.sh takes Python from $SA_VENV/bin/python
+          echo "SA_VENV=$(dirname "$(dirname "$(command -v python)")")" >> "$GITHUB_ENV"
+
+      - name: The pin
+        id: pin
+        run: |
+          source compiler/env.sh
+          echo "rev=$IREE_REV" >> "$GITHUB_OUTPUT"
+          echo "patches=${{ hashFiles('compiler/patches/iree/*.patch', 'compiler/scripts/build_iree_compiler.sh') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-iree-${{ steps.pin.outputs.rev }}-${{ steps.pin.outputs.patches }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-iree-${{ steps.pin.outputs.rev }}-${{ steps.pin.outputs.patches }}-
+            ccache-iree-${{ steps.pin.outputs.rev }}-
+
+      - name: Build iree-compile
+        timeout-minutes: 320
+        run: compiler/scripts/ci_tier2.sh build
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-iree-${{ steps.pin.outputs.rev }}-${{ steps.pin.outputs.patches }}-${{ github.run_id }}
+
+      - name: Lit and the golden corpus
+        run: compiler/scripts/ci_tier2.sh lit golden

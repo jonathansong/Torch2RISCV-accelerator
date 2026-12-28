@@ -8,11 +8,17 @@ A dispatch source (iree-compile --iree-hal-dump-executable-sources-to) is
 self-contained (its #hal.executable.target carries the target config), and
 `iree-compile --compile-mode=hal-executable` on it gives the same bytes as the
 whole-model compile (--iree-hal-dump-executable-binaries-to). So the corpus is
-the sources alone, copied into build/golden/src (the models' build directories
-change when they are re-exported), deduplicated by content and flags.
+the sources alone, copied into compiler/tests/golden/src (the models' build
+directories change when they are re-exported), deduplicated by content and flags.
+
+The repository holds the sources, manifest.json and expected.json: for each
+dispatch the SHA-256 of its sa-desc bytes and of their canonical disassembly
+(canonical(): equal up to the numbering of BASE / PARAM registers). --record also
+keeps the bytes in build/golden/exp; where they are present the comparison is byte
+by byte and names the first differing byte, otherwise (CI) it uses the hashes.
 
     python3 compiler/tests/golden.py --record [-j 6]   # (re)record from the cases below
-    python3 compiler/tests/golden.py [-j 6] [--case stories_m8]   # compare
+    python3 compiler/tests/golden.py [-j 6] [--case rel_qwen3] [--hashes]   # compare
 """
 import argparse
 import concurrent.futures as cf
@@ -27,7 +33,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-GOLDEN = os.path.join(REPO, "build", "golden")
+GOLDEN = os.path.join(REPO, "compiler", "tests", "golden")     # src/, manifest.json, expected.json (committed)
+EXP = os.path.join(REPO, "build", "golden", "exp")             # the recorded bytes (local, optional)
 IREE_BUILD = os.environ.get("IREE_BUILD", os.path.join(os.environ.get("IREE_ROOT", os.path.join(REPO, "build", "iree-v3.14.0")), "build-compiler"))
 COMPILE = os.path.join(IREE_BUILD, "tools", "iree-compile")
 
@@ -115,6 +122,11 @@ def canonical(data):
     return "\n".join(out)
 
 
+def digests(data):
+    """[SHA-256 of the bytes, SHA-256 of their canonical disassembly] (expected.json)."""
+    return [hashlib.sha256(data).hexdigest(), hashlib.sha256(canonical(data).encode()).hexdigest()]
+
+
 def key_of(text, flags):
     return hashlib.sha256((" ".join(flags) + "\n" + text).encode()).hexdigest()[:20]
 
@@ -159,9 +171,10 @@ def record(args):
             entries.append({"name": name, "key": k})
             items.setdefault(k, (name, text, flags))
         manifest[case] = {"flags": flags, "from": os.path.relpath(d, REPO), "entries": entries}
-    shutil.rmtree(GOLDEN, ignore_errors=True)
-    for sub in ("src", "exp"):
-        os.makedirs(os.path.join(GOLDEN, sub))
+    shutil.rmtree(os.path.join(GOLDEN, "src"), ignore_errors=True)
+    shutil.rmtree(EXP, ignore_errors=True)
+    os.makedirs(os.path.join(GOLDEN, "src"))
+    os.makedirs(EXP)
     todo = {}
     for k, (name, text, flags) in items.items():
         p = os.path.join(GOLDEN, "src", k + ".mlir")
@@ -169,13 +182,17 @@ def record(args):
             f.write(text)
         todo[k] = (p, flags)
     t0 = time.time()
-    res = run_all(todo, args.jobs, os.path.join(GOLDEN, "exp"))
-    errors = {}
-    for k, (data, err) in res.items():
+    res = run_all(todo, args.jobs, EXP)
+    errors, expected = {}, {}
+    for k, (data, err) in sorted(res.items()):
         if data is None:
-            errors[k] = err
+            errors[k] = err.replace(REPO + os.sep, "")
+        else:
+            expected[k] = digests(data)
     with open(os.path.join(GOLDEN, "manifest.json"), "w") as f:
         json.dump({"cases": manifest, "errors": errors}, f, indent=1)
+    with open(os.path.join(GOLDEN, "expected.json"), "w") as f:
+        json.dump(expected, f, indent=0, sort_keys=True)
     n = sum(len(c["entries"]) for c in manifest.values())
     print(f"recorded {len(todo)} unique dispatches ({n} in {len(manifest)} cases, {len(errors)} fail to compile) "
           f"in {time.time() - t0:.0f} s -> {os.path.relpath(GOLDEN, REPO)}")
@@ -184,6 +201,7 @@ def record(args):
 
 def compare(args):
     mf = json.load(open(os.path.join(GOLDEN, "manifest.json")))
+    expected = json.load(open(os.path.join(GOLDEN, "expected.json")))
     cases = {c: v for c, v in mf["cases"].items() if not args.case or c in args.case}
     keys = sorted({e["key"] for v in cases.values() for e in v["entries"]})
     flags = {e["key"]: v["flags"] for v in cases.values() for e in v["entries"]}
@@ -200,14 +218,26 @@ def compare(args):
         if data is None:
             bad[k] = "fails to compile: " + err
             continue
-        with open(os.path.join(GOLDEN, "exp", k + ".sadesc"), "rb") as f:
-            want = f.read()
-        if data != want:
-            if canonical(data) == canonical(want):
-                renamed.add(k)
+        exp = os.path.join(EXP, k + ".sadesc")
+        if not args.hashes and os.path.exists(exp):
+            with open(exp, "rb") as f:
+                want = f.read()
+            if digests(want) != expected[k]:
+                bad[k] = f"build/golden/exp/{k}.sadesc does not match expected.json (record again)"
                 continue
-            at = next((i for i, (a, b) in enumerate(zip(data, want)) if a != b), min(len(data), len(want)))
-            bad[k] = f"differs ({len(data)} vs {len(want)} bytes, first at byte {at})"
+            if data != want:
+                if canonical(data) == canonical(want):
+                    renamed.add(k)
+                    continue
+                at = next((i for i, (a, b) in enumerate(zip(data, want)) if a != b), min(len(data), len(want)))
+                bad[k] = f"differs ({len(data)} vs {len(want)} bytes, first at byte {at})"
+        else:
+            got = hashlib.sha256(data).hexdigest()
+            if got != expected[k][0]:
+                if hashlib.sha256(canonical(data).encode()).hexdigest() == expected[k][1]:
+                    renamed.add(k)
+                    continue
+                bad[k] = f"differs ({len(data)} bytes, sha256 {got[:16]}, recorded {expected[k][0][:16]})"
     for c, v in cases.items():
         ks = [e for e in v["entries"] if e["key"] in bad]
         nr = sum(e["key"] in renamed for e in v["entries"])
@@ -226,10 +256,11 @@ def compare(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--record", action="store_true", help="record the corpus from CASES (replaces build/golden)")
+    ap.add_argument("--record", action="store_true", help="record the corpus from CASES (replaces compiler/tests/golden/src, expected.json and build/golden/exp)")
     ap.add_argument("--case", action="append", help="compare only these cases")
     ap.add_argument("-j", "--jobs", type=int, default=6)
     ap.add_argument("--show", type=int, default=10, help="differing dispatches listed per case")
+    ap.add_argument("--hashes", action="store_true", help="compare with expected.json even where build/golden/exp has the bytes")
     args = ap.parse_args()
     return record(args) if args.record else compare(args)
 

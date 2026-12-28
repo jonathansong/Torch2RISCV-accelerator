@@ -1,0 +1,46 @@
+hal.executable public @main$async_dispatch_38 {
+  hal.executable.variant public @sa_desc_v1 target(<"sa", "sa-desc-v1", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {
+    hal.executable.export public @main$async_dispatch_38_batch_matmul_1x1x1536x576_i32xi32xi64 ordinal(0) layout(#hal.pipeline.layout<constants = 3, bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) count(%arg0: !hal.device) -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      hal.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @main$async_dispatch_38_batch_matmul_1x1x1536x576_i32xi32xi64() {
+        %c0_i64 = arith.constant 0 : i64
+        %0 = hal.interface.constant.load layout(<constants = 3, bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) ordinal(0) : i32
+        %1 = hal.interface.constant.load layout(<constants = 3, bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) ordinal(1) : i32
+        %2 = hal.interface.constant.load layout(<constants = 3, bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) ordinal(2) : i32
+        %3 = arith.index_castui %0 : i32 to index
+        %4 = arith.index_castui %1 : i32 to index
+        %5 = arith.index_castui %2 : i32 to index
+        %6:3 = util.assume.int 
+            %3[<umin = 31236992, umax = 31236992, udiv = 31236992>, <umin = 34775936, umax = 34775936, udiv = 34775936>, <umin = 38314880, umax = 38314880, udiv = 38314880>, <umin = 41853824, umax = 41853824, udiv = 41853824>, <umin = 45392768, umax = 45392768, udiv = 45392768>, <umin = 48931712, umax = 48931712, udiv = 48931712>, <umin = 52470656, umax = 52470656, udiv = 52470656>, <umin = 56009600, umax = 56009600, udiv = 56009600>, <umin = 59548544, umax = 59548544, udiv = 59548544>, <umin = 63087488, umax = 63087488, udiv = 63087488>, <umin = 66626432, umax = 66626432, udiv = 66626432>, <umin = 70165376, umax = 70165376, udiv = 70165376>, <umin = 73704320, umax = 73704320, udiv = 73704320>, <umin = 77243264, umax = 77243264, udiv = 77243264>, <umin = 80782208, umax = 80782208, udiv = 80782208>, <umin = 84321152, umax = 84321152, udiv = 84321152>, <umin = 87860096, umax = 87860096, udiv = 87860096>, <umin = 91399040, umax = 91399040, udiv = 91399040>, <umin = 94937984, umax = 94937984, udiv = 94937984>, <umin = 98476928, umax = 98476928, udiv = 98476928>, <umin = 102015872, umax = 102015872, udiv = 102015872>, <umin = 105554816, umax = 105554816, udiv = 105554816>, <umin = 109093760, umax = 109093760, udiv = 109093760>, <umin = 112632704, umax = 112632704, udiv = 112632704>, <umin = 116171648, umax = 116171648, udiv = 116171648>, <umin = 119710592, umax = 119710592, udiv = 119710592>, <umin = 123249536, umax = 123249536, udiv = 123249536>, <umin = 126788480, umax = 126788480, udiv = 126788480>, <umin = 130327424, umax = 130327424, udiv = 130327424>, <umin = 133866368, umax = 133866368, udiv = 133866368>], 
+            %4[<umin = 0, umax = 0>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 16960, umax = 16960, udiv = 16960>, <umin = 4736, umax = 4736, udiv = 4736>], 
+            %5[<umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 19264, umax = 19264, udiv = 19264>, <umin = 7040, umax = 7040, udiv = 7040>]
+          : index, index, index
+        %7 = hal.interface.binding.subspan layout(<constants = 3, bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(0) alignment(64) offset(%6#0) flags(ReadOnly) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1536x1x576xi8>>
+        %8 = hal.interface.binding.subspan layout(<constants = 3, bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(1) alignment(64) offset(%6#1) flags("ReadOnly|Indirect") : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x576xi32>>
+        %9 = hal.interface.binding.subspan layout(<constants = 3, bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(2) alignment(64) offset(%6#2) flags(Indirect) : !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x1x1536xi32>>
+        %10 = iree_tensor_ext.dispatch.tensor.load %7, offsets = [0, 0, 0], sizes = [1536, 1, 576], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1536x1x576xi8>> -> tensor<1536x1x576xi8>
+        %11 = iree_tensor_ext.dispatch.tensor.load %8, offsets = [0, 0, 0], sizes = [1, 1, 576], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x576xi32>> -> tensor<1x1x576xi32>
+        %12 = tensor.empty() : tensor<1x1x1536xi32>
+        %13 = tensor.empty() : tensor<1x1x1536xi64>
+        %14 = tensor.empty() : tensor<1x576x1536xi32>
+        %15 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d1, d2, d0)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%10 : tensor<1536x1x576xi8>) outs(%14 : tensor<1x576x1536xi32>) {
+        ^bb0(%in: i8, %out: i32):
+          %19 = arith.extsi %in : i8 to i32
+          linalg.yield %19 : i32
+        } -> tensor<1x576x1536xi32>
+        %16 = linalg.fill ins(%c0_i64 : i64) outs(%13 : tensor<1x1x1536xi64>) -> tensor<1x1x1536xi64>
+        %17 = linalg.batch_matmul ins(%11, %15 : tensor<1x1x576xi32>, tensor<1x576x1536xi32>) outs(%16 : tensor<1x1x1536xi64>) -> tensor<1x1x1536xi64>
+        %18 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%17 : tensor<1x1x1536xi64>) outs(%12 : tensor<1x1x1536xi32>) {
+        ^bb0(%in: i64, %out: i32):
+          %19 = arith.trunci %in : i64 to i32
+          linalg.yield %19 : i32
+        } -> tensor<1x1x1536xi32>
+        iree_tensor_ext.dispatch.tensor.store %18, %9, offsets = [0, 0, 0], sizes = [1, 1, 1536], strides = [1, 1, 1] : tensor<1x1x1536xi32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x1x1536xi32>>
+        return
+      }
+    }
+  }
+}

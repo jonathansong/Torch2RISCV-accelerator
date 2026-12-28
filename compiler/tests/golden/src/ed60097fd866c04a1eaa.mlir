@@ -1,0 +1,33 @@
+hal.executable public @main$async_dispatch_19 {
+  hal.executable.variant public @sa_desc_v1 target(<"sa", "sa-desc-v1", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 16 : i64, dyn_fields = 2 : i64, gemv_ports = 4 : i64, max_dynamic = 64 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {
+    hal.executable.export public @main$async_dispatch_19_matvec_like_2x16x1024_i8xi8xi32 ordinal(0) layout(#hal.pipeline.layout<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) count(%arg0: !hal.device) -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      hal.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @main$async_dispatch_19_matvec_like_2x16x1024_i8xi8xi32() {
+        %c0_i32 = arith.constant 0 : i32
+        %c64 = arith.constant 64 : index
+        %c0 = arith.constant 0 : index
+        %c1088 = arith.constant 1088 : index
+        %0 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(0) alignment(64) offset(%c64) flags("ReadOnly|Indirect") : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1024xi8>>
+        %1 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(1) alignment(64) offset(%c0) flags(ReadOnly) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x1024x16xi8>>
+        %2 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(2) alignment(64) offset(%c1088) flags(Indirect) : !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x16xi32>>
+        %3 = iree_tensor_ext.dispatch.tensor.load %0, offsets = [0], sizes = [1024], strides = [1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1024xi8>> -> tensor<1024xi8>
+        %4 = iree_tensor_ext.dispatch.tensor.load %1, offsets = [0, 0, 0], sizes = [2, 1024, 16], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x1024x16xi8>> -> tensor<2x1024x16xi8>
+        %5 = tensor.empty() : tensor<2x16xi32>
+        %6 = linalg.fill ins(%c0_i32 : i32) outs(%5 : tensor<2x16xi32>) -> tensor<2x16xi32>
+        %7 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d2)>, affine_map<(d0, d1, d2) -> (d0, d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>], iterator_types = ["parallel", "parallel", "reduction"]} ins(%3, %4 : tensor<1024xi8>, tensor<2x1024x16xi8>) outs(%6 : tensor<2x16xi32>) {
+        ^bb0(%in: i8, %in_0: i8, %out: i32):
+          %8 = arith.extsi %in : i8 to i32
+          %9 = arith.extsi %in_0 : i8 to i32
+          %10 = arith.muli %8, %9 : i32
+          %11 = arith.addi %out, %10 : i32
+          linalg.yield %11 : i32
+        } -> tensor<2x16xi32>
+        iree_tensor_ext.dispatch.tensor.store %7, %2, offsets = [0, 0], sizes = [2, 16], strides = [1, 1] : tensor<2x16xi32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x16xi32>>
+        return
+      }
+    }
+  }
+}

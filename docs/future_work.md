@@ -431,14 +431,18 @@ Each expert's weights then stream once per chunk instead of once per row. Plan i
     committed `.bin` byte for byte;
   - Python: the compressed-tensors importer on synthetic checkpoints
     (`test_ct_import.py`).
-- **Tier 2, every push:**
+- **Tier 2** (`.github/workflows/ci-compiler.yml`, locally `compiler/scripts/ci_tier2.sh`;
+  manual until a cold build is known to fit a hosted runner's 6 hours):
   - fetch the pinned IREE and apply the patches;
-  - build `iree-compile` with ccache, cached per IREE revision and patch set;
+  - build `iree-compile`, `iree-opt` and `FileCheck` (`SA_WITH_RISCV=1`) with ccache,
+    cached per IREE revision and patch set, saved even when the build times out;
   - run lit and the golden corpus.
-  
-  This needs the corpus (`build/golden`, about 15 MB) moved into the repository,
-  e.g. `compiler/tests/golden/`. A deliberate codegen change then shows in the
-  diff.
+
+  The corpus is in the repository (`compiler/tests/golden/`: the 4,547 dispatch
+  sources, `manifest.json`, and `expected.json` with the SHA-256 of each dispatch's
+  bytes and of its canonical disassembly). `golden.py --record` also keeps the bytes
+  in `build/golden/exp`, where the comparison stays byte by byte; CI compares hashes.
+  A deliberate codegen change shows in the diff of `expected.json`.
 - **Tier 3, nightly or on demand, self-hosted on the development machine:**
   end-to-end runs on the simulator, `dispatch_check` and the RTL testbenches.
   - Only on `schedule` / `workflow_dispatch` events on `main`, never on pull

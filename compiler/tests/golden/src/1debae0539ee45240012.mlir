@@ -1,0 +1,26 @@
+hal.executable public @main$async_dispatch_4 {
+  hal.executable.variant public @sa_desc_v1 target(<"sa", "sa-desc-v1", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {
+    hal.executable.export public @main$async_dispatch_4_batch_matmul_1x32x1x1_f32 ordinal(0) layout(#hal.pipeline.layout<bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) count(%arg0: !hal.device) -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      hal.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @main$async_dispatch_4_batch_matmul_1x32x1x1_f32() {
+        %cst = arith.constant 0.000000e+00 : f32
+        %c956928 = arith.constant 956928 : index
+        %c2944 = arith.constant 2944 : index
+        %c3008 = arith.constant 3008 : index
+        %0 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(0) alignment(64) offset(%c956928) flags(ReadOnly) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x32x1xf32>>
+        %1 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(1) alignment(64) offset(%c2944) flags("ReadOnly|Indirect") : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x1xf32>>
+        %2 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, ReadOnly>, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, Indirect>], flags = Indirect>) binding(2) alignment(64) offset(%c3008) flags(Indirect) : !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x32x1xf32>>
+        %3 = iree_tensor_ext.dispatch.tensor.load %0, offsets = [0, 0, 0], sizes = [1, 32, 1], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x32x1xf32>> -> tensor<1x32x1xf32>
+        %4 = iree_tensor_ext.dispatch.tensor.load %1, offsets = [0, 0, 0], sizes = [1, 1, 1], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x1xf32>> -> tensor<1x1x1xf32>
+        %5 = tensor.empty() : tensor<1x32x1xf32>
+        %6 = linalg.fill ins(%cst : f32) outs(%5 : tensor<1x32x1xf32>) -> tensor<1x32x1xf32>
+        %7 = linalg.batch_matmul ins(%3, %4 : tensor<1x32x1xf32>, tensor<1x1x1xf32>) outs(%6 : tensor<1x32x1xf32>) -> tensor<1x32x1xf32>
+        iree_tensor_ext.dispatch.tensor.store %7, %2, offsets = [0, 0, 0], sizes = [1, 32, 1], strides = [1, 1, 1] : tensor<1x32x1xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x32x1xf32>>
+        return
+      }
+    }
+  }
+}
