@@ -108,7 +108,13 @@ def main():
     abi_file = os.path.join(args.out, "abi.txt")
     if args.skip_export:                 # (the export's: a build before --dyn-len became the default has none: hf)
         args.dyn_len = os.path.exists(abi_file) and open(abi_file).read().strip() == "hfv"
-    ABI = ["--abi=hfv", f"--pad={D}"] if args.dyn_len else ["--abi=hf"]
+    # (the attention length padded to D, and to 16 for the packed K cache: the export's attn_pad.txt)
+    pad_file = os.path.join(args.out, "attn_pad.txt")
+    if not args.skip_export:
+        pad_min = 16 if args.attn and args.dyn_len and H.k_packed_auto(1, args.max_len) else 1
+    else:
+        pad_min = int(open(pad_file).read()) if os.path.exists(pad_file) else 1
+    ABI = ["--abi=hfv", f"--pad={math.lcm(D, pad_min)}"] if args.dyn_len else ["--abi=hf"]
     if args.max_len != 256:              # (sa-llm-run's default valid_len)
         ABI.append(f"--valid_len={args.max_len}")
     torch.set_grad_enabled(False)        # (an autograd graph would keep each fp32 model alive past its del)
@@ -311,7 +317,7 @@ def stage(args, prompt, run):
         json.dump(model_json(args.model, dst), f)
     # the window: the runtime's peak is the packed parameters + the int8 KV
     # cache + a few MiB (calibrated on the board, compiler/tests/mem_preflight.py);
-    # the 4-port overlay's pool is 1280 MiB (K5-M M1)
+    # the board's pool is 1536 MiB (u-dma-buf, docs/results_v3.1.md; 1280 MiB before, K5-M M1)
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(args.model)
     cfg = getattr(cfg, "text_config", cfg)
@@ -320,8 +326,8 @@ def stage(args, prompt, run):
     hd = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
     kv = 2 * cfg.num_hidden_layers * args.max_len * cfg.num_key_value_heads * hd
     mb = math.ceil((os.path.getsize(os.path.join(args.out, "sa_packed.irpa")) + kv) / 2**20) + 16
-    if mb > 1280:
-        raise SystemExit(f"board bundle: window {mb} MB beyond the 1280 MiB pool")
+    if mb > 1536:
+        raise SystemExit(f"board bundle: window {mb} MB beyond the 1536 MiB pool")
     with open(os.path.join(dst, "board.txt"), "w") as f:
         f.write(f"the functional simulator (decode only) {mb}\n")
     print(f"board bundle: {dst} ({len(prompt)} prompt tokens, {args.board_generate} generated, window {mb} MB)")

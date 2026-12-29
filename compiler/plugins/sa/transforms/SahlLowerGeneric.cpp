@@ -126,25 +126,34 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
     return intScalar(g);
   // the result's map a permutation other than the identity: only an int8 [D, C] ->
   // [C, D] transpose (the packed K cache's group, 16 rows of kc; or [D, C1, C2] ->
-  // [C1, C2, D], the result's map (d1, .., d0)): TRANSPOSE's D x D blocks, block k at
-  // words k D, are then the transposed rows in order
+  // [C1, C2, D], the result's map (d1, .., d0)), or a batch of them (leading dimensions
+  // kept: (b.., d1, .., d0); one KV head's two groups): TRANSPOSE's D x D blocks, block k
+  // at words k D, are then the transposed rows in order, one TRANSPOSE a batch element
   if (g.getNumDpsInits() == 1 && maps.back().isPermutation() && !maps.back().isIdentity()) {
     Block &tb = g.getRegion().front();
     auto y = cast<linalg::YieldOp>(tb.getTerminator());
     auto st = nin == 1 ? dyn_cast<MemRefType>(g.getDpsInputs()[0].getType()) : MemRefType();
-    bool rotation = nloops >= 2;                   // (d1, .., d_{n-1}, d0)
-    for (int i = 0; i < nloops && rotation; ++i)
-      rotation = maps.back().getResult(i) == getAffineDimExpr((i + 1) % nloops, g.getContext());
+    int nb = 0;                                    // (the batch dimensions: kept in place)
+    while (nb < nloops && maps.back().getResult(nb) == getAffineDimExpr(nb, g.getContext())) ++nb;
+    const int nr = nloops - nb;
+    bool rotation = nr >= 2;                       // (d1, .., d_{n-1}, d0) of the rest
+    for (int i = 0; i < nr && rotation; ++i)
+      rotation = maps.back().getResult(nb + i) == getAffineDimExpr(nb + (i + 1) % nr, g.getContext());
     if (!rotation || !st || !maps[0].isIdentity() || tb.getOperations().size() != 1 ||
         y.getOperand(0) != tb.getArgument(0) || !st.getElementType().isInteger(8) || !st.hasStaticShape() ||
-        st.getDimSize(0) != d || (st.getNumElements() / d) % d || sel)
+        st.getDimSize(nb) != d || sel)
       return fail("generic with a permuted result other than an int8 [D, C] transpose");
+    int64_t batch = 1;
+    for (int i = 0; i < nb; ++i) batch *= st.getDimSize(i);
+    const int64_t n = st.getNumElements() / batch;     // (one element's: D x C)
+    if ((n / d) % d) return fail("generic with a permuted result other than an int8 [D, C] transpose");
     auto a = bufOf(g.getDpsInputs()[0]), b = bufOf(g.getDpsInits()[0]);
     if (!a || !b) return false;
     if (a->vt != ::sa::VT_I8 || b->vt != ::sa::VT_I8 || a->bcast || b->bcast || a->dyn || b->dyn)
       return fail("transpose operands not int8 rows");
-    sahw::TransposeOp::create(bb, loc, int64_t(a->la), int64_t(b->la), st.getNumElements(),
-                              int64_t(::sa::vtypes(::sa::VT_I8, ::sa::VT_I8)), st.getNumElements() / d / d, ValueRange{});
+    for (int64_t i = 0; i < batch; ++i)            // (words of D int8)
+      sahw::TransposeOp::create(bb, loc, int64_t(a->la) + i * (n / d), int64_t(b->la) + i * (n / d), n,
+                                int64_t(::sa::vtypes(::sa::VT_I8, ::sa::VT_I8)), n / d / d, ValueRange{});
     return true;
   }
   bool collapse = false, merge = false;

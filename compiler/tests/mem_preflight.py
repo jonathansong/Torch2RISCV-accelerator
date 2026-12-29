@@ -18,7 +18,7 @@ the packed parameters (sa_packed.irpa) plus the KV cache plus a few MiB
 packed files (constants such as the RoPE tables and the KV scales, padding):
 the estimate takes the items x 1.025.
 
-    python3 compiler/tests/mem_preflight.py build/llm_cache/Llama-3.2-1B-Instruct-W8A8 [--t 256] [--pool-mib 1280] \
+    python3 compiler/tests/mem_preflight.py build/llm_cache/Llama-3.2-1B-Instruct-W8A8 [--t 256] [--pool-mib 1536] \
         [--packed build/hfgen/llama1b_qs/sa_packed.irpa]
 """
 import argparse
@@ -71,7 +71,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("model")
     ap.add_argument("--t", type=int, default=256, help="the KV cache's length (the export's max_len)")
-    ap.add_argument("--pool-mib", type=float, default=1280, help="the accelerator pool (K5-M M1: 1280 MiB)")
+    ap.add_argument("--pool-mib", type=float, default=1536, help="the accelerator pool (u-dma-buf, 1536 MiB; 1280 before)")
     ap.add_argument("--margin-mib", type=float, default=32, help="work buffers and allocator slack")
     ap.add_argument("--packed", help="an existing build's sa_packed.irpa: its size instead of the estimate")
     args = ap.parse_args()

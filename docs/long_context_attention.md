@@ -168,10 +168,14 @@ against decode-only rows.
 
 ### 6.1 Implementation (2026-12-29)
 
-Implemented behind `SA_K_PACKED=1` at the export (default 0: the exports, golden
-and the release builds unchanged). Bit-exact: on the sim, the logits of the 2-layer
-SmolLM2, Qwen3 and Llama builds are byte-identical with and without it (decode,
-prefill chunks of 16, teacher-forced). `dispatch_check` passes every dispatch at
+At the export, `SA_K_PACKED`: `auto` (the default since 2026-12-30) packs the K
+cache where it can and pays: one sequence, `max_len` a multiple of 16, the V cache
+packed, and a target with the GEMV unit at D = 16 (`SA_D=16`, `SA_GEMV_PORTS` > 0,
+read from the environment as `compile_sa.sh` does; at D = 8 the packed attention
+would run on the host). `0` turns it off, `1` forces it. Bit-exact: on the sim,
+the logits of the 2-layer SmolLM2, Gemma, Qwen3 and Llama builds are
+byte-identical with and without it (decode, prefill chunks of 16, teacher-forced),
+every dispatch on the accelerator. `dispatch_check` passes every dispatch at
 T = 16 to 2048, `--dirty`, `--pos 0`.
 
 **The cache write differs from the proposal.** There is no read-modify-write of one
@@ -191,13 +195,39 @@ bundle ran 146 ms a step slower than v3.1 at every T, while its slope was a thir
 of v3.1's. The 2-layer stream IR showed the copies (4 `stream.cmd.copy` in `main`,
 0 after the fix).
 
+A prefill chunk's rows reach the cache one at a time (`_attention_rows`), and the
+chunk's attention reads the cache the last row's update returns. So only the last
+row rebuilds groups, the chunk's two; the other rows rebuild none. The first
+version let each row rebuild "its" group, one: eagerly the row's own (from its
+position), but in the export the chunk's T / 16 for every row. A chunk starting
+inside a group, after decode steps or a truncation, then left the group before
+T / 16 stale. The engine tests found it (E's "cancelled between chunks", L5 and
+L7 on the board, 2026-12-30). Neither the end-to-end runs nor `dispatch_check`
+could: their chunks start at multiples of 16, or rewrite rows with the same values
+when they overlap, and the oracle checks each dispatch, not which groups the
+graph rebuilds. With several KV heads the two groups are two scatters, each a
+decode step's form; with one head, one scatter of both.
+
 The group offset comes from T, not the position: `T / 16`. That avoids a division
 on the device. It is exact because the runtime pads T to a multiple of 16
 (`sa_llm_attention_len`, pad = D). `kp`'s group g + 1 holds keys 16g to 16g + 15.
 Group 0 is a dummy: a chunk at position 0 rebuilds it from 16 dummy rows in front of
 `kc`. The spare groups at the end cover the GEMV's last pass of 8 strips.
 
-Limits: one sequence (slots = 1), and `max_len` a multiple of 16.
+Limits: one sequence (slots = 1), `max_len` a multiple of 16, prefill chunks of
+at most 16 rows (the export fails otherwise: `SA_K_PACKED=0`). With two sequences
+(`--slots 2`) the export keeps the unpacked K: decodeS's rows would each need their
+own group, at position / 16, and the device has no division (LDPARAM is
+`mem32 × mul + add`); that waits for per-row attention lengths (`future_work.md` §5
+item 4). The runtime pads T to a multiple of 16: the export writes `attn_pad.txt`,
+and `test_hf_generic.py` sets `--pad` to the least common multiple of D and 16.
+
+One KV head (Gemma-3-270M): IREE drops the unit head dimension, so the
+contraction has 4 loops, q [G, hd] · K [?, hd, 16]; the matcher takes that form as
+H = 1. A decode step there also rebuilds two groups: with one index alone, IREE
+made a dispatch of its own storing the i64 to DDR, instead of the index generic
+fused with the scatter. The two groups' transpose is a batch, [2, 16, 256] →
+[2, 256, 16], one TRANSPOSE a group.
 
 **The compiler** (`sa` plugin):
 - `linOf` reads through `min(x, c)` of a dynamic length that cannot reach c at

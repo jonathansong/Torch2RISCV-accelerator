@@ -2280,8 +2280,11 @@ bool expandAttnLayer(sahl::KernelOp k, AttnLayerPlan p, const ::sa::Layout &lay,
     // run (as the untiled form; the last pass's keys past T: whatever, masked by the post).
     const int64_t mr = std::max<int64_t>(1, std::min<int64_t>(gemvRpitch ? gemvMr : 1, G)), nS = kpRow / d;
     Value xq = placedA({H * G, K}, 0);
+    const bool h1 = cast<MemRefType>(p.q.getType()).getRank() == 2;      // (one KV head: q [G, hd], K [?, hd, D])
     sahl::StripOp::create(e.b, e.loc,
-                          memref::CollapseShapeOp::create(e.b, e.loc, p.q, SmallVector<ReassociationIndices>{{0, 1}, {2}}),
+                          h1 ? p.q
+                             : Value(memref::CollapseShapeOp::create(e.b, e.loc, p.q,
+                                                                     SmallVector<ReassociationIndices>{{0, 1}, {2}})),
                           xq)
         ->setAttr("sa.packed", e.b.getUnitAttr());
     // ceil(T / 8 D) (as the T loops' block count)
@@ -2303,7 +2306,8 @@ bool expandAttnLayer(sahl::KernelOp k, AttnLayerPlan p, const ::sa::Layout &lay,
         auto lp = sahl::LoopOp::create(e.b, e.loc, kpRow / kpPass, ArrayRef<int64_t>{8 * K * d, 8}, passes);
         OpBuilder::InsertionGuard guard(e.b);
         e.b.setInsertionPointToEnd(&lp.getBody().emplaceBlock());
-        Value w = view(p.kCache, {b, 0, 0, 0}, {ix(1), ix(8), ix(K), ix(d)}, {8, K, d});
+        Value w = h1 ? view(p.kCache, {0, 0, 0}, {ix(8), ix(K), ix(d)}, {8, K, d})
+                     : view(p.kCache, {b, 0, 0, 0}, {ix(1), ix(8), ix(K), ix(d)}, {8, K, d});
         for (int64_t g0 = 0; g0 < G; g0 += mr) {
           const int64_t n = std::min<int64_t>(mr, G - g0);
           auto gv = sahl::GemvOp::create(e.b, e.loc, e.sub(xq, {b * G + g0, 0}, {n, K}), w,
@@ -2681,7 +2685,9 @@ bool expandAttnChunkBlocked(sahl::KernelOp k, AttnChunkPlan c, const ::sa::Layou
     if (p0.kPacked) {
       // the packed K cache: the block's Tb / D groups are its tiles, loaded as they are
       // (docs/long_context_attention.md §6: no transpose)
-      Value kv = view(p0.kCache, {b, 0, 0, 0}, {ix(1), ix(tb / d), ix(K), ix(d)}, {tb / d, K, d});
+      Value kv = cast<MemRefType>(p0.kCache.getType()).getRank() == 3     // (one KV head)
+                     ? view(p0.kCache, {0, 0, 0}, {ix(tb / d), ix(K), ix(d)}, {tb / d, K, d})
+                     : view(p0.kCache, {b, 0, 0, 0}, {ix(1), ix(tb / d), ix(K), ix(d)}, {tb / d, K, d});
       Value kt = placedB({tb / d, K, d}, 0);
       sahl::LoadOp::create(e.b, e.loc, kv, kt)->setAttr("sa.advance", e.b.getI64IntegerAttr(adv));
       return kt;

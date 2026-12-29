@@ -71,7 +71,25 @@ VP_LANES = 16
 # with pad 16; valid's dimension 16 * Tg). Group g at kp index g + 1, kc's rows
 # 16 further: a prefill at position 0 rebuilds a dummy group -1 from 16 dummy
 # rows. The same int8 values, so the same logits. One sequence (slots = 1).
-K_PACKED = os.environ.get("SA_K_PACKED", "0") != "0"
+# SA_K_PACKED: 0 off, 1 on (an error where it cannot be), auto (the default) on
+# where it can and pays (k_packed_auto).
+K_PACKED_ENV = os.environ.get("SA_K_PACKED", "auto")
+
+
+def k_packed_auto(slots, max_len):
+    """Whether the export packs the K cache: SA_K_PACKED=0 / 1, or auto: one
+    sequence (decodeS's rows would need each row's group, pos / 16, on the
+    device: future_work §5 item 4), max_len a multiple of 16, the V cache packed,
+    and a target with the GEMV unit at D = 16 (SA_D, SA_GEMV_PORTS as for
+    compile_sa.sh: elsewhere the packed attention and the group write would run
+    on the host)."""
+    if K_PACKED_ENV == "0":
+        return False
+    ok = slots == 1 and max_len % VP_LANES == 0 and V_PACKED
+    if K_PACKED_ENV == "1":
+        assert ok, "packed K cache: one slot, max_len a multiple of 16, the V cache packed"
+        return True
+    return ok and os.environ.get("SA_D", "8") == "16" and int(os.environ.get("SA_GEMV_PORTS", "0") or 0) > 0
 
 
 def _at(layer, pos):
@@ -155,6 +173,7 @@ class SaCache(StaticCache):
     def __init__(self, config, max_cache_len, owner, kv_scales, slots=1):
         super().__init__(config=config, max_cache_len=max_cache_len)
         self.positions = None
+        self.chunk = None                       # ((row m, M) of a prefill chunk: _attention_rows)
         self.max_len = max_cache_len
         # the cache of `slots` sequences (docs/multirow_gemv_design.md §5.3): K one
         # buffer, slot s's layer l at rows (s * layers + l) * T (a row offset a
@@ -233,7 +252,7 @@ class SaCache(StaticCache):
                     return kf[base:base + n], vf[base:base + n]
                 kq, vq = _to_i8(kr * cache.inv_sk[i]), _to_i8(vr * cache.inv_sv[i])
                 base = (cache.slot * L + i) * T          # (slot 0: i * T, as with one slot)
-                if K_PACKED:
+                if owner.k_packed:
                     base += VP_LANES                     # (kc's 16 dummy rows first)
                 kc = owner.kc
                 for m in range(kr.shape[0]):          # row by row: a scalar position each (a decode step's write)
@@ -255,23 +274,37 @@ class SaCache(StaticCache):
                         kc.index_copy_(0, row, kq[m:m + 1])
                         owner.vc.index_copy_(0, row, vq[m:m + 1])
                 n = T if cache.T is None else cache.T    # (the first n rows: the positions attended)
-                if K_PACKED:
+                if owner.k_packed:
                     # the last ng groups of the attention length rebuilt from kc's rows:
                     # [16 ng, Hk, hd] -> [Hk, ng, hd, 16] at kp's groups tg - ng + 1 .. tg
-                    # (tg = T / 16; eagerly, without T, from the last position)
-                    assert kr.shape[0] <= VP_LANES, "packed K cache: prefill chunks of at most 16 rows"
-                    ng = 1 if kr.shape[0] == 1 else 2
+                    # (tg = T / 16; eagerly, without T, from the last position). A prefill
+                    # chunk's rows come one at a time (_attention_rows) and its attention
+                    # reads the last row's cache: that row rebuilds the chunk's two groups
+                    # (its rows span two at most), the others none. (Each row's own one
+                    # would leave the group before T / 16 out: the export's tg is the
+                    # chunk's, not the row's.)
+                    chunk = getattr(cache, "chunk", None)          # (row m of M, or None)
+                    if chunk is not None and chunk[0] < chunk[1] - 1:
+                        return buf(f"kp{i}")[:, 1:1 + n // VP_LANES], buf(f"vc{i}")[:, :n]
+                    rows_ = kr.shape[0] if chunk is None else chunk[1]
+                    assert rows_ <= VP_LANES, "packed K cache: prefill chunks of at most 16 rows"
+                    # (one KV head: two groups in decode too; one index alone became a dispatch
+                    # of its own, the i64 stored to DDR, instead of the scatter's index generic)
+                    ng = 1 if rows_ == 1 and cache.Hk > 1 else 2
                     tg = n // VP_LANES if cache.T is not None else int(cache.positions[-1]) // VP_LANES + 1
-                    r0 = base + (tg - ng) * VP_LANES
-                    grp = kc[r0:r0 + ng * VP_LANES].reshape(ng, VP_LANES, cache.Hk, -1).permute(2, 0, 3, 1)
                     # (a scatter into the layer's own buffer, its rows of hd 16 bytes, group g
                     # of head h at row h G2 + g, as V's: written in place; a slice assignment
                     # into one buffer of all layers made IREE copy the layer's groups out and
-                    # back each step)
+                    # back each step. Several heads: one scatter a group, each [16, Hk, hd] ->
+                    # [Hk, hd, 16], the decode step's form; one head: the two groups in one)
                     kpl = buf(f"kp{i}")
-                    rows = (torch.arange(cache.Hk)[:, None] * kpl.shape[1] + torch.arange(ng)[None, :]
-                            + (tg - ng + 1)).reshape(-1)
-                    kpl.view(-1, kpl.shape[2] * VP_LANES).index_copy_(0, rows, grp.reshape(cache.Hk * ng, -1))
+                    kv_rows = kpl.view(-1, kpl.shape[2] * VP_LANES)
+                    for g0, gn in ([(0, ng)] if cache.Hk == 1 else [(j, 1) for j in range(ng)]):
+                        r0 = base + (tg - ng + g0) * VP_LANES
+                        grp = kc[r0:r0 + gn * VP_LANES].reshape(gn, VP_LANES, cache.Hk, -1).permute(2, 0, 3, 1)
+                        rows = (torch.arange(cache.Hk)[:, None] * kpl.shape[1] + torch.arange(gn)[None, :]
+                                + (tg - ng + 1 + g0)).reshape(-1)
+                        kv_rows.index_copy_(0, rows, grp.reshape(cache.Hk * gn, -1))
                     return kpl[:, 1:1 + n // VP_LANES], buf(f"vc{i}")[:, :n]
                 if V_PACKED:
                     return kc[base:base + n], buf(f"vc{i}")[:, :n]
@@ -400,6 +433,7 @@ def _attention_rows(forward):
                 for n in names[:3]:
                     setattr(self, n, _Given(proj[n][:, m:m + 1]))
                 cache.positions = positions[m:m + 1]
+                cache.chunk = (m, M) if cache.row_slots is None else None   # (row m of a chunk: SaCache.update)
                 if cache.row_slots is not None:   # (decode2: row m on its sequence's slot)
                     cache.slot = cache.row_slots[m]
                 rope = getattr(self, "sa_rope", None)
@@ -415,6 +449,7 @@ def _attention_rows(forward):
             for n, v in saved.items():
                 setattr(self, n, v)
             cache.positions = positions
+            cache.chunk = None
             if cache.row_slots is not None:
                 cache.slot = 0
         if cache.row_slots is not None and len(set(cache.row_slots)) > 1:
@@ -517,14 +552,13 @@ class SaDecoder(HFDecoder):
         # read after they are written: the attention masks later positions)
         L = len(self.cache.layers)
         sfx = [""] + [f"_{sl}" for sl in range(1, slots)]          # (each slot's V buffers: SaCache)
-        self.register_buffer("kc", torch.zeros(slots * L * max_len + (VP_LANES if K_PACKED else 0), kv_dim,
+        self.k_packed = k_packed_auto(slots, max_len)
+        self.register_buffer("kc", torch.zeros(slots * L * max_len + (VP_LANES if self.k_packed else 0), kv_dim,
                                                dtype=torch.int8))
-        if K_PACKED:
+        if self.k_packed:
             # (the dummy group first, then max_len / 16 groups rounded up to 8 (the GEMV's
             # passes of 8 groups read the last pass whole), and one more, as V: a slice
             # [:, 1:1 + T / 16] is never the whole dimension)
-            assert slots == 1 and max_len % VP_LANES == 0 and V_PACKED, \
-                "packed K cache: one slot, max_len a multiple of 16, the V cache packed"
             for l in range(L):
                 self.register_buffer(f"kp{l}", torch.zeros(cfg.num_key_value_heads, -(-max_len // (8 * VP_LANES)) * 8 + 2,
                                                            hd, VP_LANES, dtype=torch.int8))
@@ -1091,6 +1125,8 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
         dyn_len = isinstance(w.cache, SaCache)
     t0 = time.time()
     S = getattr(w.cache, "slots", 1)
+    if getattr(w, "k_packed", False) and prefill > VP_LANES:
+        raise ValueError(f"packed K cache: prefill chunks of at most {VP_LANES} rows (SA_K_PACKED=0 for {prefill})")
     # name -> (kind, M, slot)
     progs = {"main": ("main", 1, 0)} \
         | ({"prefill": ("prefill", prefill, 0), "prefill_kv": ("prefill_kv", prefill, 0)} if prefill else {}) \
@@ -1110,7 +1146,7 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
                 raise ValueError("--dyn-len needs --attn (the sa KV cache)")
             args["valid"] = torch.zeros(max(M, 16), dtype=torch.float32)   # (not 1: no specialization)
             dT = torch.export.Dim("T", min=1, max=w.cache.max_len)
-            if K_PACKED:                         # (T a multiple of 16: the packed K cache's groups)
+            if getattr(w, "k_packed", False):    # (T a multiple of 16: the packed K cache's groups)
                 args["valid"] = torch.zeros(-(-max(M, 32) // VP_LANES) * VP_LANES, dtype=torch.float32)
                 dT = VP_LANES * torch.export.Dim("Tg", min=1, max=w.cache.max_len // VP_LANES)
             dyn = {"input_ids": None, "position_ids": None, "valid": {0: dT}}
@@ -1135,6 +1171,12 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
     aot.save_module_parameters(irpa, w)
     with open(os.path.join(out, "abi.txt"), "w") as f:      # (sa-llm-run --abi: test_hf_generic --skip-export)
         f.write("hfv\n" if dyn_len else "hf\n")
+    pad = os.path.join(out, "attn_pad.txt")                # (the packed K cache: T a multiple of 16, so
+    if getattr(w, "k_packed", False):                      # sa-llm-run --pad a multiple of 16)
+        with open(pad, "w") as f:
+            f.write(f"{VP_LANES}\n")
+    elif os.path.exists(pad):
+        os.remove(pad)
     flags = os.path.join(out, "compile_flags.txt")         # (compile_sa.sh: the compiler plans the SPAD for
     lines = []                                             # dynamic lengths up to max_dynamic, default 256)
     if getattr(w.cache, "max_len", 256) != 256:
