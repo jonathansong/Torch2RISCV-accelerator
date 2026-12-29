@@ -9,8 +9,9 @@ by token), and R_Y for a second sequence Y. Every other way to reach a state
 must give the same bytes:
   S1  slot 1 alone, decode only over Y (main_1): R_Y;
   S2  prefill of X[:p] on slot 0 and of Y[:q] on slot 1 (p != q: the rows at
-      different positions, the attention length the longer one's): R_X[p-1],
-      R_Y[q-1];
+      different positions and attention lengths, Y's crossing a bucket in S3;
+      decodeS with a valid per row: each row's own length, else the longer
+      one's): R_X[p-1], R_Y[q-1];
   S3  then decode steps of both together (sa_llm_eval_batch: decode2), each
       row: R_X[p+t], R_Y[q+t];
   S4  a batch of one session (not all slots: its own decode step): R_X;
@@ -161,6 +162,8 @@ def main():
     ap.add_argument("--mb", type=int, default=1100)
     ap.add_argument("--steps", type=int, default=4, help="decode2 steps (S3)")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--p", type=int, default=37, help="X's prompt (slot 0)")
+    ap.add_argument("--q", type=int, default=13, help="Y's prompt (slot 1)")
     ap.add_argument("--profile", type=int, default=0, help="S7: profiled steps of main and of decode2 (0: none)")
     ap.add_argument("--only-profile", action="store_true", help="skip S1-S4 (and S6)")
     ap.add_argument("--trace", help="the simulator's command trace (sa_sim_server.py --trace)")
@@ -171,7 +174,9 @@ def main():
         bundle = os.path.join(args.dir, "slots_bundle")
         stage(args.dir, bundle, args.prefill, args.n_ctx, args.pad, args.n_vocab)
     rng = np.random.default_rng(args.seed)
-    p, q, k = 5, 3, args.steps                      # (prompt lengths: chunks of 2 and a partial one)
+    # (prompt lengths: chunks of 2 and a partial one; by default rows in different
+    # attention lengths, Y crossing a bucket of 16 in S3: per-row lengths)
+    p, q, k = args.p, args.q, args.steps
     X = [int(t) for t in rng.integers(1, args.n_vocab, p + k)]
     Y = [int(t) for t in rng.integers(1, args.n_vocab, q + k)]
     sim = None

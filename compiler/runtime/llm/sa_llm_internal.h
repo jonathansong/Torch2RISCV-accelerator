@@ -51,6 +51,7 @@ struct sa_llm_engine {
       fn_slot_prefill_kv[SA_LLM_MAX_SLOTS];
   iree_vm_function_t fn_decode_all;  // decodeS (n_slots > 1): row s slot s's next token
   bool has_decode_all;
+  bool decode_all_rows;     // decodeS takes a valid per row (valid_s: row s's own length), not one
   float* valid;             // [n_ctx]
   int64_t* positions;       // [max(prefill_chunk, 1)]
   float* scratch;           // logits nobody asked for (prefill_kv's absent, decode steps before the last)
@@ -87,6 +88,11 @@ sa_llm_status_t sa_llm_open_from_flags(const sa_llm_steps_t* steps, sa_llm_engin
 // *out (allocated when NULL, its count in *out_count).
 iree_status_t sa_llm_call(sa_llm_engine_t* e, iree_vm_function_t f, const int64_t* tokens, const int64_t* positions,
                           uint32_t n, uint32_t last_pos, float** out, iree_host_size_t* out_count);
+// The same with one valid per row (decodeS with per-row lengths): row r's
+// attention over its positions <= row_last[r]
+iree_status_t sa_llm_call_rows(sa_llm_engine_t* e, iree_vm_function_t f, const int64_t* tokens,
+                               const int64_t* positions, uint32_t n, const uint32_t* row_last, uint32_t n_valid,
+                               float** out, iree_host_size_t* out_count);
 
 // The attention length for a step whose last position is last_pos.
 iree_host_size_t sa_llm_attention_len(const sa_llm_engine_t* e, uint32_t last_pos);

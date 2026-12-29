@@ -1,6 +1,6 @@
 # Two sequences in serving: per-row attention lengths, packed K per slot, the frameworks
 
-Status (2026-12-30): design, not implemented. `future_work.md` §5 item 4.
+Status (2026-12-30): P1 done (§8.1); P2–P6 open. `future_work.md` §5 item 4.
 
 The multi-row GEMV (`multirow_gemv_design.md`) gives `decode2`: one token of
 each of two sequences per step, every weight read once for both. On the board it
@@ -252,6 +252,31 @@ independent sequences.
 
 Each stage commits after its gate. P1 is the risky one (two dynamic dimensions
 through IREE); it starts with the 2-layer SmolLM2 export.
+
+### 8.1 P1: per-row lengths (2026-12-30)
+
+- **Export.** `decodeS` takes `valid`, `valid_1`, .. (at most 4 slots), one
+  `torch.export` dimension each. The example lengths differ per row (equal sizes
+  would be duck-sized into one symbol). `_attention_rows` sets `cache.T` to the
+  row's length next to its slot. `SA_ROW_VALID=0` exports the earlier form.
+- **Compiler.** No change. The 2-layer SmolLM2 with `--slots 2`, compiled with
+  `SA_GEMV_MR=2 SA_GEMV_RPITCH=1` (`build/p1/smol_s2`): 56 executables, all on
+  the accelerator, as many as with one `valid`. IREE keeps the two dimensions
+  apart: each row's attention is the same executable with its own T.
+- **Engine.** `decode_all_rows` from `decodeS`'s calling convention (2 + S
+  refs); `sa_llm_call_rows` passes one `valid` per row, each row's from its own
+  `n_past`. Old bundles keep one `valid`. `sa-llm-run --rvsched` refuses the
+  per-row form until §7.
+- **Checks** (sim):
+  - `test_llm_slots.py` now puts the rows in different lengths (X 37 tokens,
+    Y 13, Y crossing 16 during S3): S1–S4 bit-exact, with per-row lengths and
+    with one `valid` (`build/p1/smol_s2_one`);
+  - `dispatch_check` at T = 208 `--dirty`, 16 `--pos 0`, 256 `--dirty`: OK 56;
+  - E on a one-slot bundle: PASS.
+- **Work saved.** Two `decode2` steps with X at T = 208 and Y at 16, the sim's
+  traces through `perf_model` (128 B / cycle GEMV): 808k cycles with one `valid`,
+  756k per row (−6.4%), the same commands: the short row's attention loops run
+  over 16 positions instead of 208.
 
 ## 9. Open questions
 

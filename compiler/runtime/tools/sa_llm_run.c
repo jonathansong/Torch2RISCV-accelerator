@@ -275,6 +275,11 @@ static iree_status_t run_rows(sa_llm_engine_t* e, iree_allocator_t host) {
       if (pos[r] > first) first = pos[r];
     uint32_t last = first + (uint32_t)gen - 1;
     if (FLAG_pad <= 0) status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "--rvsched needs --pad");
+    // (the recorded step has one valid, the longest row's; per-row lengths need
+    // the table per row: docs/two_sequence_serving_design.md §7)
+    if (iree_status_is_ok(status) && e->decode_all_rows)
+      status = iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                                "--rvsched: decodeS with a valid per row (export with SA_ROW_VALID=0)");
     if (iree_status_is_ok(status))
       status = iree_vm_context_resolve_function(e->context, IREE_SV("sa_argmax.blockmax"), &fbm);
     if (iree_status_is_ok(status)) status = sa_context_get(&sc);

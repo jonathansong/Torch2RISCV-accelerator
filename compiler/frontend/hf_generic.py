@@ -74,6 +74,10 @@ VP_LANES = 16
 # SA_K_PACKED: 0 off, 1 on (an error where it cannot be), auto (the default) on
 # where it can and pays (k_packed_auto).
 K_PACKED_ENV = os.environ.get("SA_K_PACKED", "auto")
+# decodeS's attention length per row (valid, valid_1, ...: each sequence's own,
+# docs/two_sequence_serving_design.md §3.1); SA_ROW_VALID=0: one valid, the
+# longest row's, for all (the form before 2026-12-30)
+ROW_VALID = os.environ.get("SA_ROW_VALID", "1") != "0"
 
 
 def k_packed_auto(slots, max_len):
@@ -186,6 +190,9 @@ class SaCache(StaticCache):
         self.slots = slots
         self.slot = 0
         self.row_slots = None
+        # decodeS's attention length per row (each row's valid_s: its own
+        # sequence's; docs/two_sequence_serving_design.md §3.1), or None: T for all
+        self.row_T = None
         # the attention's length (export --dyn-len: valid's, a dynamic dimension;
         # None: the whole cache, max_len)
         self.T = None
@@ -425,6 +432,7 @@ def _attention_rows(forward):
         positions = cache.positions
         cos, sin = position_embeddings
         got = []                                 # (each row's query, the cache read, the scaling)
+        T0 = cache.T
         try:
             setattr(self, "o_proj", _Given(None))
             self.o_proj.forward = lambda x: x
@@ -436,6 +444,8 @@ def _attention_rows(forward):
                 cache.chunk = (m, M) if cache.row_slots is None else None   # (row m of a chunk: SaCache.update)
                 if cache.row_slots is not None:   # (decode2: row m on its sequence's slot)
                     cache.slot = cache.row_slots[m]
+                if cache.row_T is not None:       # (decodeS: row m attends over its own length)
+                    cache.T = cache.row_T[m]
                 rope = getattr(self, "sa_rope", None)
                 if rope is not None:             # (the table lookup of a decode step)
                     ty = getattr(self, "layer_type", None)
@@ -450,6 +460,7 @@ def _attention_rows(forward):
                 setattr(self, n, v)
             cache.positions = positions
             cache.chunk = None
+            cache.T = T0
             if cache.row_slots is not None:
                 cache.slot = 0
         if cache.row_slots is not None and len(set(cache.row_slots)) > 1:
@@ -1084,9 +1095,11 @@ class _Fn(torch.nn.Module):
         super().__init__()
         self.w, self.kind, self.slot = w, kind, slot
 
-    def forward(self, input_ids, position_ids, valid=None):
+    def forward(self, input_ids, position_ids, valid=None, valid_1=None, valid_2=None, valid_3=None):
         # --dyn-len: the attention over valid's length (the caller's: the last
-        # position + 1 rounded up to the array size) instead of the whole cache
+        # position + 1 rounded up to the array size) instead of the whole cache;
+        # decodeS: valid_s row s's (each sequence's own length, row s's valid
+        # the first; two_sequence_serving_design.md §3.1)
         cache = self.w.cache
         cache.T = None if valid is None else valid.shape[0]
         cache.slot = self.slot
@@ -1094,9 +1107,12 @@ class _Fn(torch.nn.Module):
             if self.kind == "main":
                 return self.w(input_ids, position_ids)
             if self.kind.startswith("decode"):
-                # (each row masked by its own position; the attention length
-                # valid's: the caller's for the longest of the sequences)
+                # (each row masked by its own position, attending over its own
+                # valid_s's length; without valid_1, valid's for every row)
                 cache.row_slots = list(range(input_ids.shape[1]))
+                if valid_1 is not None:
+                    rv = [valid, valid_1, valid_2, valid_3][:input_ids.shape[1]]
+                    cache.row_T = [v.shape[0] for v in rv]
                 return self.w.prefill(input_ids, position_ids, logits="all")
             return self.w.prefill(input_ids, position_ids,
                                   logits={"prefill": True, "prefill_all": "all"}.get(self.kind, False))
@@ -1105,6 +1121,7 @@ class _Fn(torch.nn.Module):
             cache.slot = 0
             if isinstance(cache, SaCache):
                 cache.row_slots = None
+                cache.row_T = None
 
 
 def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
@@ -1117,7 +1134,9 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
     None (the default): with the sa KV cache (--attn), dyn_len. A cache of S > 1
     slots (load(slots=S)): also main_s / prefill_s / prefill_kv_s on slot s
     (s >= 1; the unsuffixed ones are slot 0's) and decodeS (input_ids[1, S],
-    position_ids[1, S]: row s slot s's next token; logits [1, S, vocab])."""
+    position_ids[1, S]: row s slot s's next token; logits [1, S, vocab]; with
+    dyn_len valid, valid_1, ..: row s's attention length, each a dynamic
+    dimension of its own, or with SA_ROW_VALID=0 one valid for all rows)."""
     from iree.turbine import aot
     from iree.turbine.aot import decompositions
     os.makedirs(out, exist_ok=True)
@@ -1150,6 +1169,15 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
                 args["valid"] = torch.zeros(-(-max(M, 32) // VP_LANES) * VP_LANES, dtype=torch.float32)
                 dT = VP_LANES * torch.export.Dim("Tg", min=1, max=w.cache.max_len // VP_LANES)
             dyn = {"input_ids": None, "position_ids": None, "valid": {0: dT}}
+            if kind.startswith("decode") and ROW_VALID:
+                # (decodeS: one valid per row, each its own dimension)
+                assert S <= 4, "decodeS with per-row lengths: at most 4 slots"
+                for r in range(1, S):
+                    # (another example length each: equal sizes would be duck-sized into one symbol)
+                    args[f"valid_{r}"] = torch.zeros(args["valid"].shape[0] + VP_LANES * r, dtype=torch.float32)
+                    dyn[f"valid_{r}"] = {0: torch.export.Dim(f"T_{r}", min=1, max=w.cache.max_len) if not
+                                         getattr(w, "k_packed", False) else
+                                         VP_LANES * torch.export.Dim(f"Tg_{r}", min=1, max=w.cache.max_len // VP_LANES)}
         ep = torch.export.export(_Fn(w, kind, slot), (), args, dynamic_shapes=dyn, strict=False)
         # functional ATen (the cache writes as buffer mutations), with iree-turbine's
         # decomposition table (as aot.export(module) does: the frontend's usual op forms)

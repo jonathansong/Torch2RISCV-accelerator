@@ -269,6 +269,15 @@ static iree_status_t create_from_flags(sa_llm_engine_t* e) {
                                                               iree_make_cstring_view(name), &e->fn_decode_all);
     e->has_decode_all = iree_status_is_ok(st);
     iree_status_ignore(st);
+    if (e->has_decode_all) {
+      // (its inputs: tokens, positions, then one valid, or one per row: count
+      // the refs before the results in the calling convention "0rrr_r")
+      iree_vm_function_signature_t sig = iree_vm_function_signature(&e->fn_decode_all);
+      uint32_t refs = 0;
+      for (iree_host_size_t i = 1; i < sig.calling_convention.size && sig.calling_convention.data[i] != '_'; ++i)
+        refs += sig.calling_convention.data[i] == 'r';
+      e->decode_all_rows = refs == 2 + e->n_slots;
+    }
   }
   e->valid = calloc(e->steps.n_ctx, sizeof(float));
   uint32_t np = e->steps.prefill_chunk > e->n_slots ? e->steps.prefill_chunk : e->n_slots;
@@ -493,24 +502,42 @@ static iree_status_t make_view(sa_llm_engine_t* e, const void* data, iree_host_s
 
 iree_status_t sa_llm_call(sa_llm_engine_t* e, iree_vm_function_t f, const int64_t* tokens, const int64_t* positions,
                           uint32_t n, uint32_t last_pos, float** out, iree_host_size_t* out_count) {
+  return sa_llm_call_rows(e, f, tokens, positions, n, &last_pos, 1, out, out_count);
+}
+
+iree_status_t sa_llm_call_rows(sa_llm_engine_t* e, iree_vm_function_t f, const int64_t* tokens,
+                               const int64_t* positions, uint32_t n, const uint32_t* row_last, uint32_t n_valid,
+                               float** out, iree_host_size_t* out_count) {
   bool with_valid = e->steps.abi != SA_LLM_ABI_HF;
-  iree_host_size_t nv = sa_llm_attention_len(e, last_pos);
-  if (with_valid) {
-    for (iree_host_size_t i = 0; i < nv; ++i) e->valid[i] = i <= last_pos ? 1.0f : 0.0f;
+  if (!with_valid) n_valid = 0;
+  if (n_valid > SA_LLM_MAX_SLOTS) return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "%u valid inputs", n_valid);
+  // (each valid's values: 1 up to its row's last position; only its length
+  // matters to the export, the mask comes from the positions)
+  iree_host_size_t nv_max = 0;
+  for (uint32_t r = 0; r < n_valid; ++r) {
+    iree_host_size_t nv = sa_llm_attention_len(e, row_last[r]);
+    if (nv > nv_max) nv_max = nv;
   }
+  for (iree_host_size_t i = 0; i < nv_max; ++i) e->valid[i] = i <= row_last[0] ? 1.0f : 0.0f;
   iree_vm_list_t *inputs = NULL, *outputs = NULL;
-  iree_hal_buffer_view_t* views[3] = {NULL, NULL, NULL};
-  iree_status_t status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 3, e->host, &inputs);
+  iree_hal_buffer_view_t* views[2 + SA_LLM_MAX_SLOTS] = {NULL};
+  uint32_t nin = 2 + n_valid;
+  iree_status_t status = iree_vm_list_create(iree_vm_make_undefined_type_def(), nin, e->host, &inputs);
   if (iree_status_is_ok(status)) status = make_view(e, tokens, n, IREE_HAL_ELEMENT_TYPE_INT_64, &views[0]);
   if (iree_status_is_ok(status)) status = make_view(e, positions, n, IREE_HAL_ELEMENT_TYPE_INT_64, &views[1]);
-  if (iree_status_is_ok(status) && with_valid)
-    status = make_view(e, e->valid, nv, IREE_HAL_ELEMENT_TYPE_FLOAT_32, &views[2]);
-  for (int i = 0; i < (with_valid ? 3 : 2) && iree_status_is_ok(status); ++i) {
+  for (uint32_t r = 0; r < n_valid && iree_status_is_ok(status); ++r) {
+    if (r) {
+      for (iree_host_size_t i = 0; i < nv_max; ++i) e->valid[i] = i <= row_last[r] ? 1.0f : 0.0f;
+    }
+    status = make_view(e, e->valid, sa_llm_attention_len(e, row_last[r]), IREE_HAL_ELEMENT_TYPE_FLOAT_32,
+                       &views[2 + r]);
+  }
+  for (uint32_t i = 0; i < nin && iree_status_is_ok(status); ++i) {
     iree_vm_ref_t r = iree_hal_buffer_view_move_ref(views[i]);
     views[i] = NULL;
     status = iree_vm_list_push_ref_move(inputs, &r);
   }
-  for (int i = 0; i < 3; ++i) iree_hal_buffer_view_release(views[i]);
+  for (uint32_t i = 0; i < nin; ++i) iree_hal_buffer_view_release(views[i]);
   if (iree_status_is_ok(status)) status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 1, e->host, &outputs);
   if (iree_status_is_ok(status)) {
     double t0 = now_s();
@@ -674,17 +701,22 @@ sa_llm_status_t sa_llm_eval_batch(sa_llm_session_t* const* sessions, uint32_t n,
   e->last_chunks = 0;
   e->last_decodes = 1;
   e->last_transfer_s = e->last_invoke_s = 0;
-  // row s: slot s's session; the attention length the longest one's
+  // row s: slot s's session; the attention length each row's own
+  // (decode_all_rows), else the longest one's for all
   int64_t tok[SA_LLM_MAX_SLOTS];
-  uint32_t row_of[SA_LLM_MAX_SLOTS], last = 0;
+  uint32_t row_of[SA_LLM_MAX_SLOTS], row_last[SA_LLM_MAX_SLOTS], last = 0;
   for (uint32_t i = 0; i < n; ++i) {
     sa_llm_session_t* s = sessions[i];
     row_of[i] = s->slot;
     tok[s->slot] = tokens[i];
     e->positions[s->slot] = (int64_t)s->n_past;
+    row_last[s->slot] = s->n_past;
     if (s->n_past > last) last = s->n_past;
   }
-  iree_status_t status = sa_llm_call(e, e->fn_decode_all, tok, e->positions, n, last, &e->scratch, &e->scratch_count);
+  iree_status_t status =
+      e->decode_all_rows
+          ? sa_llm_call_rows(e, e->fn_decode_all, tok, e->positions, n, row_last, n, &e->scratch, &e->scratch_count)
+          : sa_llm_call(e, e->fn_decode_all, tok, e->positions, n, last, &e->scratch, &e->scratch_count);
   if (!iree_status_is_ok(status)) {
     r = fail_status(e, status, false);
     for (uint32_t i = 0; i < n; ++i) sessions[i]->valid = false;
