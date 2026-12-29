@@ -154,7 +154,7 @@ def main():
             return 0
         t0 = time.time()
         log = subprocess.run([os.path.join(COMPILER, "scripts", "compile_sa.sh"), args.out],
-                             capture_output=True, text=True, env=dict(os.environ, SA_COMPILE_FLAGS="--iree-sa-codegen-report"))
+                             capture_output=True, text=True, env=dict(os.environ, SA_COMPILE_FLAGS=(os.environ.get("SA_COMPILE_FLAGS", "") + " --iree-sa-codegen-report").strip()))
         if log.returncode:
             print(log.stderr[-3000:])
             return 1

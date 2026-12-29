@@ -1,0 +1,68 @@
+# CI tier 3 (docs/future_work.md §3): the simulator, xsim and the models, on a
+# self-hosted runner on the development machine (label sa-tier3; set up as in
+# docs/ci_runner.md: its own user, its own IREE build, ccache and venv under
+# ~/sa-ci). The same steps run locally with compiler/scripts/ci_tier3.sh.
+#
+# Only by hand on main: the repository is public, and a self-hosted runner must
+# never run code from a pull request.
+name: CI sim
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "ci_tier3.sh steps (build lit golden rtl e2e dispatch)"
+        default: "build lit golden rtl e2e dispatch"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-sim
+  cancel-in-progress: false
+
+jobs:
+  tier3:
+    name: tier 3
+    if: github.repository == 'jonathansong/Torch2RISCV-accelerator' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, x64, sa-tier3]
+    timeout-minutes: 360
+    env:
+      SA_JOBS: "8"
+      SA_LINK_JOBS: "1"
+      SA_CMAKE_EXTRA: -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+      CCACHE_MAXSIZE: 10G
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        id: py
+        with:
+          python-version: "3.13"
+
+      - name: Paths
+        # the IREE tree, the venv and the outputs persist between runs, outside the
+        # workspace; the models are copied there once (docs/ci_runner.md)
+        run: |
+          R=$HOME/sa-ci
+          {
+            echo "IREE_ROOT=$R/iree-v3.14.0"
+            echo "SA_VENV=$R/venv"
+            echo "SA_CI_PYTHON=${{ steps.py.outputs.python-path }}"
+            echo "SA_CI_MODELS=$R/llm_cache"
+            echo "SA_CI_OUT=$R/out"
+          } >> "$GITHUB_ENV"
+
+      - name: Steps
+        id: steps
+        env:
+          STEPS: ${{ inputs.steps }}
+        run: |
+          for s in $STEPS; do
+            case $s in build|lit|golden|rtl|e2e|dispatch) ;; *) echo "unknown step: $s"; exit 1 ;; esac
+          done
+          echo "list=$STEPS" >> "$GITHUB_OUTPUT"
+
+      - name: Tier 3
+        run: compiler/scripts/ci_tier3.sh venv ${{ steps.steps.outputs.list }}

@@ -201,6 +201,22 @@ class Interp:
     op_arith_andi = _int_bin(lambda a, b: a & b)
     op_arith_divsi = _int_bin(lambda a, b: np.trunc(a / b).astype(np.int64))
     op_arith_remsi = _int_bin(lambda a, b: a - np.trunc(a / b).astype(np.int64) * b)
+    op_arith_maxsi = _int_bin(np.maximum)
+    op_arith_minsi = _int_bin(np.minimum)
+
+    def _uint_bin(fn):
+        def f(self, op):
+            a, b = self.val(op.operands[0]), self.val(op.operands[1])
+            et = str(op.results[0].type)
+            w = width(et)
+            u = (lambda x: np.asarray(x, np.int64).astype(np.uint64)) if w == 64 else \
+                (lambda x: np.asarray(x, np.int64) & ((1 << w) - 1))
+            r = fn(u(a.arr), u(b.arr))
+            self.set(op.results[0], T(wrap(np.asarray(r).astype(np.int64), et), et))
+        return f
+
+    op_arith_minui = _uint_bin(np.minimum)
+    op_arith_maxui = _uint_bin(np.maximum)
 
     def op_arith_cmpi(self, op):
         pred = str(op.attributes["predicate"])

@@ -448,11 +448,20 @@ Each expert's weights then stream once per chunk instead of once per row. Plan i
   bytes and of its canonical disassembly). `golden.py --record` also keeps the bytes
   in `build/golden/exp`, where the comparison stays byte by byte; CI compares hashes.
   A deliberate codegen change shows in the diff of `expected.json`.
-- **Tier 3, nightly or on demand, self-hosted on the development machine:**
-  end-to-end runs on the simulator, `dispatch_check` and the RTL testbenches.
-  - Only on `schedule` / `workflow_dispatch` events on `main`, never on pull
-    requests: the repository is public.
-  - Each job under the memory cap.
+- **Tier 3, by hand, self-hosted on the development machine**
+  (`.github/workflows/ci-sim.yml`, locally `compiler/scripts/ci_tier3.sh`; the
+  runner's setup in [`ci_runner.md`](ci_runner.md): its own user, IREE build,
+  ccache and venv). Only `workflow_dispatch` on `main`, never on pull requests:
+  the repository is public. Locally (2026-12-29) about 40 min with a built
+  compiler:
+  - the tier 2 build plus the host runtime, lit and the golden corpus;
+  - rtl: the 47 RTL unit testbench runs in xsim (6 min);
+  - e2e: SmolLM2-135M-W8A8 compiled for the board's configuration (D = 16, 4 GEMV
+    ports, MR = 2, row pitch) and run on the simulator against transformers
+    (`test_hf_generic.py`, prefill and decode; 14 min);
+  - dispatch: its 1,534 dispatches against the oracle at T = 16, 48 and 256, with
+    dirty local memories and at position 0 (13 min). The oracle learned
+    `arith.maxsi` / `minsi` / `minui` / `maxui` for it (the prefill copies' bounds).
 - **Board runs stay manual.**
 
 **Codegen decision report.** `--iree-sa-codegen-report` prints only ok, failed or on
