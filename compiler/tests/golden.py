@@ -74,6 +74,9 @@ CASES = [
     ("kp_qwen3", "build/kp/qwen3_l2_t2048/sa_sources", ["--iree-sa-max-dynamic=2048"]),
     ("kp_smollm2", "build/kp/smollm2_l2_t2048/sa_sources", ["--iree-sa-max-dynamic=2048"]),
     ("kp_gemma", "build/kp/gemma_l2_t512/sa_sources", ["--iree-sa-max-dynamic=512"]),
+    # the full Llama-3.2-1B's attention kernels (decode, prefill chunk) as on the board: MR = 1, rv32 code,
+    # G = 4: at T = 2048 the softmax's sum lands within LEN words of ACC's end (a REDUCE through bank 0)
+    ("kp_llama_full", "build/kp/llamac_attn/sa_sources", ["--iree-sa-max-dynamic=2048", "--iree-sa-riscv"]),
 ]
 
 

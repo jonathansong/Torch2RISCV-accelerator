@@ -20189,6 +20189,23 @@
      "key": "321fb720d7ec7adcdfc4"
     }
    ]
+  },
+  "kp_llama_full": {
+   "flags": [
+    "--iree-sa-max-dynamic=2048",
+    "--iree-sa-riscv"
+   ],
+   "from": "build/kp/llamac_attn/sa_sources",
+   "entries": [
+    {
+     "name": "module_main$async_dispatch_14.mlir",
+     "key": "4ff6b0b0104b3b7d3f47"
+    },
+    {
+     "name": "module_prefill$async_dispatch_102.mlir",
+     "key": "a0fd2cc8008dbf2ec228"
+    }
+   ]
   }
  },
  "errors": {

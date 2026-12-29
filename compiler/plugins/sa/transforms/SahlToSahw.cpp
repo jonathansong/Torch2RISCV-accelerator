@@ -1345,6 +1345,33 @@ void Lowerer::ve(const Opd &s1, const std::optional<Opd> &s2, uint32_t dst, VTyp
     }
   }
   uint32_t len = uint32_t((n + d - 1) / d * d);
+  // The scheduler checks a REDUCE's destination for LEN words, as any VE output's
+  // (sa_sched.v), though it writes one word a row. A destination less than LEN
+  // words from ACC's end (bank 1's top: a long row's maximum or sum there) gets
+  // the result through a word in bank 0, then a copy of the rows' words.
+  // (Not with a dynamic destination or row length: their words are not known here.)
+  if (red != ::sa::RED_NONE && (dst >> 28) == ::sa::MEM_ACC && (dst & 0x0FFFFFFFu) + len / d > 2 * lay.cbank &&
+      llvm::none_of(dyn, [](const DynF &x) { return x.field == ::sa::DYN_VE_DST || x.field == ::sa::DYN_VE_ROWLEN; })) {
+    const uint32_t rows = rowlen ? std::max<uint32_t>(len / d / rowlen, 1) : 1;
+    const auto m = mem.mark();
+    const int saved = mem.preferBank;
+    mem.preferBank = 0;
+    auto w = mem.allocAcc(rows);
+    mem.preferBank = saved;
+    if (!w || *w + len / d > 2 * lay.cbank) {
+      fail("REDUCE destination near ACC's end and no room in bank 0");
+      return;
+    }
+    if (getenv("SA_ATTN_DEBUG"))
+      llvm::errs() << "REDUCE at ACC " << (dst & 0x0FFFFFFFu) << " (LEN " << len / d << " words): through " << *w << "\n";
+    ve(s1, s2, ::sa::acc(*w), out, n, op, A, B, fn, red, rowlen, valid, dyn, swapneg);
+    {
+      StaticLen fixed(*this);
+      ve({::sa::acc(*w)}, std::nullopt, dst, out, int64_t(rows) * d, ::sa::VOP_COPY);
+    }
+    mem.releaseAcc(m);
+    return;
+  }
   SmallVector<Value> dv;
   SmallVector<int32_t> df;
   SmallVector<bool> da;

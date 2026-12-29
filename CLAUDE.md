@@ -64,7 +64,9 @@ PicoRV32 control core). Start with `README.md`, then
   generalization, SwiGLU, decode-attention and prefill-chunk fusion on;
   `SA_FUSE_FFN=0`, `SA_FUSE_ATTN=0`, `SA_FUSE_ATTN_CHUNK=0`, `SA_GENERALIZE=0` turn
   them off). The chunk kernel needs an export from `hf_generic` of 2026-10-19 on
-  (an earlier export's prefill rows stay unfused).
+  (an earlier export's prefill rows stay unfused). The export packs the K cache by
+  default for one sequence at `SA_D=16` with GEMV ports (`SA_K_PACKED` auto; `0` off,
+  `1` forces it; `docs/long_context_attention.md` §6.1).
 
 ## Verification (before every commit that touches the compiler)
 

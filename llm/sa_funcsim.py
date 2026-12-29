@@ -347,7 +347,7 @@ class SaFuncSim:
         if not (mem_ok(it, m1) and (not use2 or mem_ok(t2, m2)) and mem_ok(ot, md)) or \
                 not self._range_ok(m1, w1, n1) or (use2 and not self._range_ok(m2, w2, n2)) or \
                 not self._range_ok(md, wd, nd):
-            raise SaError(ENG_VE, XERR_RANGE, msg="VE fp range")
+            raise SaError(ENG_VE, XERR_RANGE, msg=f"VE fp range (src {m1}:{w1}+{n1}, dst {md}:{wd}+{nd})")
         n1 = int(i1.max()) + 1                                       # words actually read
         a = self._read_fp(m1, w1, it, n1)[i1]                        # G x D
         if swapneg:

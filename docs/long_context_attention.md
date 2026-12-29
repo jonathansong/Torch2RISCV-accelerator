@@ -1,7 +1,8 @@
 # Decode attention at long context: analysis and a proposal
 
-Status: analysis (2026-12-29), [`future_work.md`](future_work.md) §5 item 2. Nothing
-here is implemented. The proposal at the end needs no RTL change.
+Status: analysis (2026-12-29), [`future_work.md`](future_work.md) §5 item 2. The
+proposal (§6, no RTL change) is implemented and on by default for one sequence
+since 2026-12-30 (§6.1).
 
 ## 1. The question
 
@@ -256,6 +257,13 @@ fused with the scatter. The two groups' transpose is a batch, [2, 16, 256] →
   There are no T blocks, transposes, EX or copies.
 - The chunk kernel (`expandAttnChunkBlocked`) LDs each block's Tb / 16 groups into
   SPAD_B as its K tiles, without the transpose.
+- A REDUCE whose destination lies less than LEN words from ACC's end goes through
+  a word in ACC bank 0, then a copy (`Lowerer::ve`). The scheduler checks a VE
+  output for LEN words, a REDUCE's too, though it writes one word a row
+  (`sa_sched.v`). Llama's decode kernel at MR = 1 (G = 4) put the softmax's sum at
+  ACC word 3969; at T = 2048 its LEN is 128 words, and the board stopped with
+  "VE range error". The 2-layer builds (MR = 2) placed it lower; golden case
+  `kp_llama_full` holds the full model's two attention kernels.
 - `dispatch_check` takes an ordinal whose bound is 1/16 of another's as T / 16, and
   a 64-bit push constant of a scatter's dispatch as the group index ⌈T / 16⌉ − 1.
   The oracle gained `divui`, `remui` and `shrui`.
@@ -295,6 +303,29 @@ Prefill per chunk of 16: 632 → 1142 ms from T = 64 to 2048, v3.1 622 → 1210.
 board gains more than the model's 1.48×: the per token cost of T falls 2.7×
 (the model 2.2× per layer), and v3.1's Qwen3 is 22% above its model (§8), most
 likely in the K path the packed layout removes.
+
+**By default, the four models** (2026-12-30): full exports with `SA_K_PACKED`
+unset (auto chose packed for each), v3.1's export options, MR = 1 and
+`--iree-sa-riscv` as v3.1's bundles; bundles `build/deploy_hfgen_<m>c_kp`, the rest
+hard-linked from `_v31`. Each: logits bit-exact with the functional simulator in
+17 / 17 steps; the engine, remote and llama.cpp tests (E, R, L) pass. Decode ms per
+step (`longctx --sweep`; v3.1 `_v31` the same days):
+
+| T | 64 | 256 | 512 | 1024 | 2048 |
+|---|---|---|---|---|---|
+| SmolLM2-135M, v3.1 | 28.1 | 32.5 | 39.2 | 53.1 | 80.7 |
+| SmolLM2-135M, packed K | 26.2 | 29.0 | 32.9 | 41.0 | 57.0 (1.42×) |
+| Qwen3-0.6B, v3.1 | 80.8 | 92.9 | 113.6 | 155.7 | 239.4 |
+| Qwen3-0.6B, packed K | 74.4 | 79.6 | 86.9 | 102.9 | 133.8 (1.79×) |
+| Llama-3.2-1B, v3.1 | 120.5 | 127.7 | 138.6 | 161.4 | 206.4 |
+| Llama-3.2-1B, packed K | 118.3 | 123.8 | 131.0 | 146.5 | 176.9 (1.17×) |
+
+Gemma-3-270M (max_len 512; T = 64, 128, 256, 512): v3.1 37.3, 37.6, 39.4, 42.9;
+packed 36.8, 37.0, 37.9, 39.4 (1.09× at 512). Prefill per chunk of 16 at the
+largest T: SmolLM2 500 → 484 ms, Qwen3 1210 → 1129, Llama 1475 → 1452, Gemma
+222.5 → 219.4; at T = 64 within 1% of v3.1. The first default bundles (before the
+chunk rebuild fix) had Gemma's prefill 3% slower: each row rebuilt a group.
+Llama's first bundle stopped at T = 2048 with the REDUCE range error above.
 
 ## 7. After that: the softmax on the VE
 
