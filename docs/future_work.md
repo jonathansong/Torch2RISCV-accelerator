@@ -580,7 +580,9 @@ multi-row GEMV). W4A8 is not planned.
    kernel. About a quarter faster for Granite, with no hardware change.
 4. **Two sequences in serving**: llama.cpp and vLLM through `sa_llm_eval_batch` and
    plan B rows, so the multi-row GEMV's throughput reaches a user. Per-row attention
-   lengths (`multirow_gemv_design.md` §6) go with it.
+   lengths (`multirow_gemv_design.md` §6) go with it. Design (2026-12-30):
+   [`two_sequence_serving_design.md`](two_sequence_serving_design.md), per-row
+   lengths, packed K per slot, the remote protocol and both frameworks, stages P1–P6.
 5. **Device-side argmax and Top-k**: an index-carrying max reduction for plan B, and
    sampling without moving the logits row (§2).
 6. **MoE prefill (M6).**
