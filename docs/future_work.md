@@ -566,6 +566,11 @@ multi-row GEMV). W4A8 is not planned.
    stage 4 traces: with the weights at 128 B / cycle, the rest of a step (per-command
    overhead, VE, the in-order dispatch) is a third of it. They decide whether any
    scheduling or tiling work follows.
+   - Decode attention at long context analysed (2026-12-29,
+     [`long_context_attention.md`](long_context_attention.md)): the K path (LD at
+     16 B / cycle, a VE transpose and score copies per block) is two thirds of the
+     per-token cost; out-of-order issue gives at most 4%. Proposed: q · Kᵀ on the
+     GEMV unit with a packed K cache, no RTL change, modelled 1.25–1.48× at T = 2048.
 3. **The MoE small items**: router + Top-k in one program, then the k-expert
    kernel. About a quarter faster for Granite, with no hardware change.
 4. **Two sequences in serving**: llama.cpp and vLLM through `sa_llm_eval_batch` and
