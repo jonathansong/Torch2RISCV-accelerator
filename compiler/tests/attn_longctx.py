@@ -225,9 +225,8 @@ def packed(args):
         os.makedirs(out, exist_ok=True)
         log = open(os.path.join(c, "compile.log")).read()
         num = lambda pat: int(re.search(r"main\$async_dispatch_(\d+)_" + pat, log).group(1))  # noqa: E731
-        tr_n = num("transpose_16x")
-        # (the group's store: the dispatch right after the transpose)
-        nums = {"attn": num(r"matmul_like_\d+x\d+xDx16x\d+_i32"), "tr": tr_n, "st": tr_n + 1}
+        # (the group write: kc's rows transposed and scattered into kp, one dispatch)
+        nums = {"attn": num(r"matmul_like_\d+x\d+xDx16x\d+_i32"), "kw": num(r"scatter_\d+x\d+x16xi8")}
         for name, n in nums.items():
             src = os.path.join(c, "sa_sources", f"module_main$async_dispatch_{n}.mlir")
             for t in TS if name == "attn" else (64,):
@@ -245,7 +244,7 @@ def packed(args):
         for ports in (8, 4):
             base = dataclasses.replace(arch_of(args.cal), gemv_ports=ports)
             tr = lambda p: PM.decode_trace(p, base)[0][1]  # noqa: E731
-            w = sum(timed(base, tr(os.path.join(out, f"{n}_T64.trace")))[0] for n in ("tr", "st"))
+            w = sum(timed(base, tr(os.path.join(out, f"{n}_T64.trace")))[0] for n in ("kw",))
             old = {t: timed(base, tr(os.path.join(OUT, f"{m}_T{t}.trace")))[0] for t in TS}
             new = {t: timed(base, tr(os.path.join(out, f"attn_T{t}.trace")))[0] + w for t in TS}
             so, sn = (old[2048] - old[256]) / 1792, (new[2048] - new[256]) / 1792

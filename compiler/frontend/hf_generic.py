@@ -60,7 +60,7 @@ SA_FP32 = set()
 V_PACKED = os.environ.get("SA_V_PACKED", "1") != "0"
 VP_LANES = 16
 # The K cache packed (docs/long_context_attention.md §6, q . K^T on the GEMV
-# unit): kp, per layer and KV head [max_len / 16 + 1, hd, 16], 16 consecutive
+# unit): kp<l>, per layer [Hk, ceil(max_len / 128) 8 + 2, hd, 16], 16 consecutive
 # keys a group, each a [hd, 16] block (the GEMV unit's weight layout and
 # SPAD_B's word layout), which the attention reads. The rows are still written
 # into kc as before; then the last group of the attention length T (a decode
@@ -264,9 +264,15 @@ class SaCache(StaticCache):
                     tg = n // VP_LANES if cache.T is not None else int(cache.positions[-1]) // VP_LANES + 1
                     r0 = base + (tg - ng) * VP_LANES
                     grp = kc[r0:r0 + ng * VP_LANES].reshape(ng, VP_LANES, cache.Hk, -1).permute(2, 0, 3, 1)
-                    h0 = i * cache.Hk
-                    owner.kp[h0:h0 + cache.Hk, tg - ng + 1:tg + 1] = grp
-                    return owner.kp[h0:h0 + cache.Hk, 1:1 + n // VP_LANES], buf(f"vc{i}")[:, :n]
+                    # (a scatter into the layer's own buffer, its rows of hd 16 bytes, group g
+                    # of head h at row h G2 + g, as V's: written in place; a slice assignment
+                    # into one buffer of all layers made IREE copy the layer's groups out and
+                    # back each step)
+                    kpl = buf(f"kp{i}")
+                    rows = (torch.arange(cache.Hk)[:, None] * kpl.shape[1] + torch.arange(ng)[None, :]
+                            + (tg - ng + 1)).reshape(-1)
+                    kpl.view(-1, kpl.shape[2] * VP_LANES).index_copy_(0, rows, grp.reshape(cache.Hk * ng, -1))
+                    return kpl[:, 1:1 + n // VP_LANES], buf(f"vc{i}")[:, :n]
                 if V_PACKED:
                     return kc[base:base + n], buf(f"vc{i}")[:, :n]
                 return kc[base:base + n], owner.vc[base:base + n]
@@ -519,8 +525,9 @@ class SaDecoder(HFDecoder):
             # [:, 1:1 + T / 16] is never the whole dimension)
             assert slots == 1 and max_len % VP_LANES == 0 and V_PACKED, \
                 "packed K cache: one slot, max_len a multiple of 16, the V cache packed"
-            self.register_buffer("kp", torch.zeros(L * cfg.num_key_value_heads, -(-max_len // (8 * VP_LANES)) * 8 + 2,
-                                                   hd, VP_LANES, dtype=torch.int8))
+            for l in range(L):
+                self.register_buffer(f"kp{l}", torch.zeros(cfg.num_key_value_heads, -(-max_len // (8 * VP_LANES)) * 8 + 2,
+                                                           hd, VP_LANES, dtype=torch.int8))
         if V_PACKED:
             # (16 positions more than attended: a slice [:, :T] is never the whole
             # block, so the export does not guard T != max_len on its layout)

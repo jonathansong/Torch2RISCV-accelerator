@@ -12,6 +12,7 @@
 // sahl.kernel at the position of its contraction (the anchor).
 #include <functional>
 
+#include "SaLin.h"
 #include "SahlDialect.h"
 #include "SahlKernels.h"
 #include "SahlPasses.h"
@@ -380,10 +381,101 @@ void expandLocalViews(func::FuncOp f) {
   }
 }
 
+// The rows of a scatter whose indices a generic with no inputs computes as
+// row r = r * stride + x, x a value of push constants defined outside it (the
+// packed K cache's groups: head h's at h G2 + T / 16 - n + 1, hf_generic):
+// {x (an index), stride}, or nothing. The body is evaluated at rows 0 / 1.
+static std::optional<std::pair<Value, int64_t>> pushConstRows(Value idx, linalg::GenericOp &g) {
+  auto alloc = idx.getDefiningOp<memref::AllocOp>();
+  if (!alloc) return std::nullopt;
+  g = {};
+  for (Operation *u : alloc->getUsers()) {
+    auto gg = dyn_cast<linalg::GenericOp>(u);
+    if (gg && gg.getNumDpsInits() == 1 && gg.getDpsInitOperand(0)->get() == idx) g = gg;
+  }
+  if (!g || g.getNumDpsInputs() != 0 || g.getNumLoops() != 1) return std::nullopt;
+  Block &b = g.getRegion().front();
+  Value x;
+  auto eval = [&](int64_t row) -> std::optional<int64_t> {   // (x as 0; x only added, once)
+    llvm::DenseMap<Value, int64_t> v;
+    llvm::DenseSet<Value> dep;                     // (the values that include x)
+    for (Operation &op : b) {
+      if (auto y = dyn_cast<linalg::YieldOp>(op)) {
+        auto it = v.find(y.getOperand(0));
+        if (it == v.end() || !dep.contains(y.getOperand(0))) return std::nullopt;
+        return it->second;
+      }
+      auto hasX = [&](Value a) { return dep.contains(a) || (x && a == x); };
+      auto get = [&](Value a) -> std::optional<int64_t> {
+        if (auto it = v.find(a); it != v.end()) return it->second;
+        if (auto c = getConstantIntValue(a)) return *c;
+        if (a.getParentBlock() != &b && linOf(a) && (!x || x == a)) {
+          x = a;
+          return 0;
+        }
+        return std::nullopt;
+      };
+      if (isa<linalg::IndexOp>(op)) v[op.getResult(0)] = row;
+      else if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp, arith::ExtUIOp>(op)) {
+        auto a = get(op.getOperand(0));
+        if (!a) return std::nullopt;
+        if (hasX(op.getOperand(0))) dep.insert(op.getResult(0));
+        v[op.getResult(0)] = *a;
+      } else if (isa<arith::AddIOp>(op)) {
+        auto a = get(op.getOperand(0)), c = get(op.getOperand(1));
+        if (!a || !c || (hasX(op.getOperand(0)) && hasX(op.getOperand(1)))) return std::nullopt;
+        if (hasX(op.getOperand(0)) || hasX(op.getOperand(1))) dep.insert(op.getResult(0));
+        v[op.getResult(0)] = *a + *c;
+      } else if (isa<arith::MulIOp>(op)) {         // (by constants only, of values without x)
+        auto a = get(op.getOperand(0)), c = get(op.getOperand(1));
+        if (!a || !c || hasX(op.getOperand(0)) || hasX(op.getOperand(1)) ||
+            (!getConstantIntValue(op.getOperand(0)) && !getConstantIntValue(op.getOperand(1))))
+          return std::nullopt;
+        v[op.getResult(0)] = *a * *c;
+      } else if (!isa<arith::ConstantOp>(op)) {
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  };
+  auto r0 = eval(0), r1 = eval(1);
+  if (!r0 || !r1 || !x || *r0 != 0 || *r1 <= 0) return std::nullopt;
+  return std::make_pair(x, *r1);
+}
+
 void replaceScatters(func::FuncOp f) {
   SmallVector<IREE::LinalgExt::ScatterOp> scs;
   f.walk([&](IREE::LinalgExt::ScatterOp sc) { scs.push_back(sc); });
   for (auto sc : scs) {
+    {                                             // R rows at r stride + a push constant: one strided store
+      auto uT = dyn_cast<MemRefType>(sc.getUpdates().getType());
+      auto oT = dyn_cast<MemRefType>(sc.getOriginal().getType());
+      linalg::GenericOp g;
+      Block &b = sc.getRegion().front();
+      auto y = dyn_cast<IREE::LinalgExt::YieldOp>(b.getTerminator());
+      if (uT && oT && sc.getDimensionMap() == ArrayRef<int64_t>{0} && uT.hasStaticShape() && oT.hasStaticShape() &&
+          uT.getRank() == oT.getRank() && uT.getShape().drop_front() == oT.getShape().drop_front() &&
+          uT.getElementType() == oT.getElementType() && y && y.getOperand(0) == b.getArgument(0)) {
+        if (auto pr = pushConstRows(sc.getIndices(), g)) {
+          auto [x, stride] = *pr;
+          OpBuilder bld(sc);
+          Value xi = x.getType().isIndex() ? x : Value(arith::IndexCastOp::create(bld, sc.getLoc(), bld.getIndexType(), x));
+          SmallVector<OpFoldResult> offs{xi}, sizes{bld.getIndexAttr(uT.getDimSize(0))}, strides{bld.getIndexAttr(stride)};
+          for (int64_t i = 1; i < uT.getRank(); ++i) {
+            offs.push_back(bld.getIndexAttr(0));
+            sizes.push_back(bld.getIndexAttr(uT.getDimSize(i)));
+            strides.push_back(bld.getIndexAttr(1));
+          }
+          Value dst = memref::SubViewOp::create(bld, sc.getLoc(), sc.getOriginal(), offs, sizes, strides);
+          sahl::StoreOp::create(bld, sc.getLoc(), sc.getUpdates(), dst);
+          Value idx = sc.getIndices();
+          sc.erase();
+          g.erase();
+          if (auto al = idx.getDefiningOp<memref::AllocOp>(); al && al->use_empty()) al.erase();
+          continue;
+        }
+      }
+    }
     {                                             // R rows at strided indices (the packed V cache)
       auto uT = dyn_cast<MemRefType>(sc.getUpdates().getType());
       auto oT = dyn_cast<MemRefType>(sc.getOriginal().getType());

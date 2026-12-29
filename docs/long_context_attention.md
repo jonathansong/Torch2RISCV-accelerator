@@ -175,12 +175,21 @@ prefill chunks of 16, teacher-forced). `dispatch_check` passes every dispatch at
 T = 16 to 2048, `--dirty`, `--pos 0`.
 
 **The cache write differs from the proposal.** There is no read-modify-write of one
-group. The rows are still written into `kc` as before. Then a transpose dispatch
-rebuilds whole groups from `kc`'s 16 rows, and a store dispatch writes them into
-`kp` `[L · Hk][⌈max_len / 128⌉ · 8 + 2][head_dim][16]`. It rebuilds the last group
-of the attention length T for a decode step, and the last two for a prefill chunk
-(at most 16 rows). Only whole 16-byte words are written, so no byte strobes and no
-RTL change.
+group. The rows are still written into `kc` as before. Then whole groups are
+rebuilt from `kc`'s 16 rows and written into the layer's `kp<l>`
+`[Hk][⌈max_len / 128⌉ · 8 + 2][head_dim][16]`. A decode step rebuilds the last group
+of the attention length T, a prefill chunk (at most 16 rows) the last two. Only
+whole 16-byte words are written, so no byte strobes and no RTL change.
+
+The write is an `index_copy_` into the layer's own buffer, viewed as rows of
+head_dim · 16 bytes: rows h · G₂ + T / 16 − n + 1, as the packed V cache's. IREE
+fuses the transpose into the scatter, one dispatch. The first version assigned a
+slice of one `kp` buffer for all layers. IREE then copied the layer's whole kp
+(2.1 MB for Qwen3) out and back around each store, as it did for V before
+(`iree_compiler_plan.md` §8.22). That is 120 MB a step: on the board the first
+bundle ran 146 ms a step slower than v3.1 at every T, while its slope was a third
+of v3.1's. The 2-layer stream IR showed the copies (4 `stream.cmd.copy` in `main`,
+0 after the fix).
 
 The group offset comes from T, not the position: `T / 16`. That avoids a division
 on the device. It is exact because the runtime pads T to a multiple of 16
@@ -197,9 +206,13 @@ Limits: one sequence (slots = 1), and `max_len` a multiple of 16.
 - A binding at one push constant's offset, viewed at another's, gets a tagged BASE
   with the second as a PARAM added to each DMA. This is `applyExpertBases`'
   mechanism without the id: no FENCE, no scratch.
-- An int8 [D, C] → [C, D] generic is lowered to TRANSPOSE. Any other permuted
-  result now fails. Before, `Lowerer::generic` ignored the result's map and
-  lowered a permutation as a copy.
+- An int8 [D, C] → [C, D] generic (or [D, C₁, C₂] → [C₁, C₂, D]) is lowered to
+  TRANSPOSE. Any other permuted result now fails. Before, `Lowerer::generic`
+  ignored the result's map and lowered a permutation as a copy.
+- sa-to-sahl rewrites a scatter whose row indices a generic without inputs
+  computes as r · stride + x, x from push constants, into one store to a strided
+  subview at x: the group write is LD, TRANSPOSE and one ST of Hk rows,
+  G₂ · head_dim · 16 bytes apart.
 - `matchAttnLayer` anchors on the packed contraction: q (h, g, k) · K (h, t, k, c)
   → (h, g, t, c). `expandAttnLayer`'s packed form works per KV head:
   - a LOOP_END of ⌈T / 128⌉ passes, the count from a push constant;
@@ -213,25 +226,45 @@ Limits: one sequence (slots = 1), and `max_len` a multiple of 16.
   There are no T blocks, transposes, EX or copies.
 - The chunk kernel (`expandAttnChunkBlocked`) LDs each block's Tb / 16 groups into
   SPAD_B as its K tiles, without the transpose.
-- `dispatch_check` takes an ordinal whose bound is 1/16 of another's as T / 16.
+- `dispatch_check` takes an ordinal whose bound is 1/16 of another's as T / 16, and
+  a 64-bit push constant of a scatter's dispatch as the group index ⌈T / 16⌉ − 1.
   The oracle gained `divui`, `remui` and `shrui`.
 
 **Speed.** `attn_longctx.py packed` times the compiled commands, the 2-layer builds
 `build/kp/<m>_l2_t2048` at the board's configuration, against v3.1's traces.
-Each layer and step includes the group write's two dispatches: 2.2k, 8.1k and 4.4k
+Each layer and step includes the group write's dispatch: 1.1k, 3.1k and 1.9k
 cycles.
 
 | 4 GEMV ports (the board) | SmolLM2 | Qwen3 | Llama |
 |---|---|---|---|
-| attention per layer at T = 2048 | 202k → 117k (1.73×) | 525k → 253k (2.07×) | 595k → 395k (1.51×) |
+| attention per layer at T = 2048 | 202k → 116k (1.74×) | 525k → 248k (2.12×) | 595k → 392k (1.52×) |
 | per token and layer | 92 → 52 (1.77×) | 240 → 108 (2.21×) | 271 → 177 (1.54×) |
-| decode ms per step at T = 64 | 28.2 → 25.8 | 80.8 → 75.4 | 120.5 → 117.2 |
-| decode ms per step at T = 2048 | 80.7 → 55.2 (1.46×) | 239.4 → 163.3 (1.47×) | 206.4 → 174.4 (1.18×) |
+| decode ms per step at T = 64 | 28.2 → 25.5 | 80.8 → 74.0 | 120.5 → 116.8 |
+| decode ms per step at T = 2048 | 80.7 → 54.9 (1.47×) | 239.4 → 161.9 (1.48×) | 206.4 → 174.0 (1.19×) |
 
 The whole step is the board's v3.1 sweep less the modelled saving, as in §5. These
 are close to the §5 what-if. At 8 ports (the stage 4 calibration's 128 B / cycle)
-the step gains are 1.51×, 1.50× and 1.20×. The board's `longctx --sweep` on a full
-bundle is the next check.
+the step gains are 1.52×, 1.51× and 1.21×.
+
+**On the board** (2026-12-29): the full Qwen3-0.6B, v3.1's export options
+(W8A8, KV scales per K channel calibrated on 2048 tokens, prefill chunks of 16),
+`SA_D=16 SA_GEMV_PORTS=4`, the overlay of record. Bundles
+`build/deploy_hfgen_qwen3c_kp1` (MR = 1, `--iree-sa-riscv`, as v3.1's bundle) and
+`_kp2` (MR = 2 with the row pitch). Both: logits bit-exact with the functional
+simulator in 17 / 17 steps, the same expected logits as v3.1's bundle. Decode ms
+per step from `board_run.py longctx --sweep` (v3.1: `deploy_hfgen_qwen3c_v31`, the
+same session):
+
+| T | 64 | 256 | 512 | 1024 | 2048 | ms per token of T |
+|---|---|---|---|---|---|---|
+| v3.1 | 80.8 | 92.9 | 113.6 | 155.7 | 239.4 | 0.080 |
+| packed K, MR = 1 | 74.4 | 79.5 | 86.8 | 102.8 | 133.8 (1.79×) | 0.030 |
+| packed K, MR = 2 | 73.7 | 78.5 | 84.8 | 99.3 | 126.9 (1.89×) | 0.027 |
+
+Prefill per chunk of 16: 632 → 1142 ms from T = 64 to 2048, v3.1 622 → 1210. The
+board gains more than the model's 1.48×: the per token cost of T falls 2.7×
+(the model 2.2× per layer), and v3.1's Qwen3 is 22% above its model (§8), most
+likely in the K path the packed layout removes.
 
 ## 7. After that: the softmax on the VE
 
@@ -257,6 +290,8 @@ change p's int8 rounding ([`fusion_design.md`](fusion_design.md) §6.4.4).
   models the bank hazards by address ranges and keeps the in-order dispatch.
 - The read-modify-write of the K row was an estimate from the LD / ST / VE
   costs. The implementation rebuilds whole groups instead (§6.1), timed from its
-  compiled commands.
+  compiled commands. The model of the step is a saving subtracted from a board
+  sweep: it saw neither the first version's whole-cache copies nor the part of
+  v3.1's cost the model misses (§6.1, on the board).
 - Prefill is not modelled here. Its chunk kernel reads and transposes K in
   each of its two passes, so the packed layout should help prefill too.

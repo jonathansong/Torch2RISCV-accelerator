@@ -125,22 +125,26 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
       cast<MemRefType>(g.getDpsInits()[0].getType()).getElementType().isInteger(64))
     return intScalar(g);
   // the result's map a permutation other than the identity: only an int8 [D, C] ->
-  // [C, D] transpose (the packed K cache's group, 16 rows of kc): TRANSPOSE's D x D
-  // blocks, block k at words k D, are then the transposed rows in order
+  // [C, D] transpose (the packed K cache's group, 16 rows of kc; or [D, C1, C2] ->
+  // [C1, C2, D], the result's map (d1, .., d0)): TRANSPOSE's D x D blocks, block k at
+  // words k D, are then the transposed rows in order
   if (g.getNumDpsInits() == 1 && maps.back().isPermutation() && !maps.back().isIdentity()) {
     Block &tb = g.getRegion().front();
     auto y = cast<linalg::YieldOp>(tb.getTerminator());
     auto st = nin == 1 ? dyn_cast<MemRefType>(g.getDpsInputs()[0].getType()) : MemRefType();
-    if (nloops != 2 || !st || !maps[0].isIdentity() || tb.getOperations().size() != 1 ||
+    bool rotation = nloops >= 2;                   // (d1, .., d_{n-1}, d0)
+    for (int i = 0; i < nloops && rotation; ++i)
+      rotation = maps.back().getResult(i) == getAffineDimExpr((i + 1) % nloops, g.getContext());
+    if (!rotation || !st || !maps[0].isIdentity() || tb.getOperations().size() != 1 ||
         y.getOperand(0) != tb.getArgument(0) || !st.getElementType().isInteger(8) || !st.hasStaticShape() ||
-        st.getDimSize(0) != d || st.getDimSize(1) % d || sel)
+        st.getDimSize(0) != d || (st.getNumElements() / d) % d || sel)
       return fail("generic with a permuted result other than an int8 [D, C] transpose");
     auto a = bufOf(g.getDpsInputs()[0]), b = bufOf(g.getDpsInits()[0]);
     if (!a || !b) return false;
     if (a->vt != ::sa::VT_I8 || b->vt != ::sa::VT_I8 || a->bcast || b->bcast || a->dyn || b->dyn)
       return fail("transpose operands not int8 rows");
     sahw::TransposeOp::create(bb, loc, int64_t(a->la), int64_t(b->la), st.getNumElements(),
-                              int64_t(::sa::vtypes(::sa::VT_I8, ::sa::VT_I8)), st.getDimSize(1) / d, ValueRange{});
+                              int64_t(::sa::vtypes(::sa::VT_I8, ::sa::VT_I8)), st.getNumElements() / d / d, ValueRange{});
     return true;
   }
   bool collapse = false, merge = false;

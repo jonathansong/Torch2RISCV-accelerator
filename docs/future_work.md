@@ -573,8 +573,10 @@ multi-row GEMV). W4A8 is not planned.
      GEMV unit with a packed K cache, no RTL change, modelled 1.25–1.48× at T = 2048.
      Implemented behind `SA_K_PACKED=1` (§6.1 there): bit-exact on the sim for SmolLM2,
      Qwen3 and Llama (2 layers); timed from its compiled commands at 4 ports,
-     1.46× / 1.47× / 1.18× a decode step at T = 2048. Next: a full bundle and the
-     board's `longctx --sweep`; then the default on.
+     1.47× / 1.48× / 1.19× a decode step at T = 2048. On the board (Qwen3-0.6B,
+     2026-12-29): bit-exact, decode at T = 2048 239.4 → 133.8 ms per step (1.79×;
+     126.9 with MR = 2), at T = 64 80.8 → 74.4. Next: the default on (the other
+     models' bundles, slots > 1).
 3. **The MoE small items**: router + Top-k in one program, then the k-expert
    kernel. About a quarter faster for Granite, with no hardware change.
 4. **Two sequences in serving**: llama.cpp and vLLM through `sa_llm_eval_batch` and

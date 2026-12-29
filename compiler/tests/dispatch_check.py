@@ -64,12 +64,20 @@ def push_constants(func, t, site=0):
             loads[op.results[0]] = ordinal
             n = max(n, ordinal + 1)
     vals = [t] * n
-    # a constant shifted left (the high word of a 64-bit value) is 0
+    # a constant shifted left (the high word of a 64-bit value) is 0; in a scatter's
+    # dispatch the low word is a group index (the packed K cache's first group
+    # rebuilt, T / 16 - n + 1, hf_generic): ceil(t / 16) - 1
+    scatter = any(op.name == "iree_linalg_ext.scatter" for op in ops_of(func))
     for op in ops_of(func):
         if op.name == "arith.shli":
             src = op.operands[0].owner
             if src.name == "arith.extui" and src.operands[0] in loads:
                 vals[loads[src.operands[0]]] = 0
+                lo = next((u.owner for u in op.results[0].uses if u.owner.name == "arith.ori"), None)
+                if scatter and lo is not None:
+                    other = lo.operands[0] if lo.operands[1] == op.results[0] else lo.operands[1]
+                    if other.owner.name == "arith.extui" and other.owner.operands[0] in loads:
+                        vals[loads[other.owner.operands[0]]] = max(0, -(-t // 16) - 1)
     # an fp32 push constant (a generalized executable's scale): a scale's size, not t's bits (a
     # denormal: every product 0, the results' signs all that is compared)
     for op in ops_of(func):
