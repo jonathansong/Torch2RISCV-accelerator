@@ -76,6 +76,7 @@ def push_constants(func, t, site=0):
         if op.name == "arith.bitcast" and op.operands[0] in loads and str(op.results[0].type) == "f32":
             vals[loads[op.operands[0]]] = int(np.float32(0.0123).view(np.uint32))
     # values fixed by util.assume.int (first call site)
+    bounds = {}
     for op in ops_of(func):
         if op.name != "util.assume.int":
             continue
@@ -92,6 +93,12 @@ def push_constants(func, t, site=0):
             m = re.findall(r"<umin = (\d+), umax = (\d+)", text.split("\n")[i + 1] if "\n" in text else text)
             if len(m) > site and m[site][0] == m[site][1]:
                 vals[loads[key]] = int(m[site][0])
+            elif len(m) == 1 and m[0][0] == "0":
+                bounds[loads[key]] = int(m[0][1])
+    # a length in groups of 16 (the packed K cache's T / 16): its bound 1/16 of another length's
+    for k, u in bounds.items():
+        if any(u * 16 == v for v in bounds.values()):
+            vals[k] = -(-t // 16)
     return vals
 
 

@@ -571,6 +571,10 @@ multi-row GEMV). W4A8 is not planned.
      16 B / cycle, a VE transpose and score copies per block) is two thirds of the
      per-token cost; out-of-order issue gives at most 4%. Proposed: q · Kᵀ on the
      GEMV unit with a packed K cache, no RTL change, modelled 1.25–1.48× at T = 2048.
+     Implemented behind `SA_K_PACKED=1` (§6.1 there): bit-exact on the sim for SmolLM2,
+     Qwen3 and Llama (2 layers); timed from its compiled commands at 4 ports,
+     1.46× / 1.47× / 1.18× a decode step at T = 2048. Next: a full bundle and the
+     board's `longctx --sweep`; then the default on.
 3. **The MoE small items**: router + Top-k in one program, then the k-expert
    kernel. About a quarter faster for Granite, with no hardware change.
 4. **Two sequences in serving**: llama.cpp and vLLM through `sa_llm_eval_batch` and

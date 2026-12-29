@@ -217,6 +217,9 @@ class Interp:
 
     op_arith_minui = _uint_bin(np.minimum)
     op_arith_maxui = _uint_bin(np.maximum)
+    op_arith_divui = _uint_bin(lambda a, b: a // b)
+    op_arith_remui = _uint_bin(lambda a, b: a % b)
+    op_arith_shrui = _uint_bin(lambda a, b: a >> b)
 
     def op_arith_cmpi(self, op):
         pred = str(op.attributes["predicate"])

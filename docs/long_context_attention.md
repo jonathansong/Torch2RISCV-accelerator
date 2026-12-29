@@ -166,6 +166,73 @@ against decode-only rows.
    - golden re-recorded for the attention cases;
    - the board's `longctx --sweep`.
 
+### 6.1 Implementation (2026-12-29)
+
+Implemented behind `SA_K_PACKED=1` at the export (default 0: the exports, golden
+and the release builds unchanged). Bit-exact: on the sim, the logits of the 2-layer
+SmolLM2, Qwen3 and Llama builds are byte-identical with and without it (decode,
+prefill chunks of 16, teacher-forced). `dispatch_check` passes every dispatch at
+T = 16 to 2048, `--dirty`, `--pos 0`.
+
+**The cache write differs from the proposal.** There is no read-modify-write of one
+group. The rows are still written into `kc` as before. Then a transpose dispatch
+rebuilds whole groups from `kc`'s 16 rows, and a store dispatch writes them into
+`kp` `[L · Hk][⌈max_len / 128⌉ · 8 + 2][head_dim][16]`. It rebuilds the last group
+of the attention length T for a decode step, and the last two for a prefill chunk
+(at most 16 rows). Only whole 16-byte words are written, so no byte strobes and no
+RTL change.
+
+The group offset comes from T, not the position: `T / 16`. That avoids a division
+on the device. It is exact because the runtime pads T to a multiple of 16
+(`sa_llm_attention_len`, pad = D). `kp`'s group g + 1 holds keys 16g to 16g + 15.
+Group 0 is a dummy: a chunk at position 0 rebuilds it from 16 dummy rows in front of
+`kc`. The spare groups at the end cover the GEMV's last pass of 8 strips.
+
+Limits: one sequence (slots = 1), and `max_len` a multiple of 16.
+
+**The compiler** (`sa` plugin):
+- `linOf` reads through `min(x, c)` of a dynamic length that cannot reach c at
+  `max_dynamic`, the bound IREE clamps the group offset to. `ddrOf` takes a
+  subview offset of T / 2ᵏ when the stride makes it exact.
+- A binding at one push constant's offset, viewed at another's, gets a tagged BASE
+  with the second as a PARAM added to each DMA. This is `applyExpertBases`'
+  mechanism without the id: no FENCE, no scratch.
+- An int8 [D, C] → [C, D] generic is lowered to TRANSPOSE. Any other permuted
+  result now fails. Before, `Lowerer::generic` ignored the result's map and
+  lowered a permutation as a copy.
+- `matchAttnLayer` anchors on the packed contraction: q (h, g, k) · K (h, t, k, c)
+  → (h, g, t, c). `expandAttnLayer`'s packed form works per KV head:
+  - a LOOP_END of ⌈T / 128⌉ passes, the count from a push constant;
+  - each pass ⌈G / MR⌉ GEMV commands of 8 strips over the int8 q rows (MR = 2
+    with the row pitch);
+  - each GEMV's DDR address and ACC address advance by the loop's strides (the
+    new `sa.advance_acc`, `DYN_DMA_LADDR`);
+  - the rows' int32 scores land contiguous in ACC, by the head's parity; then the
+    previous head's softmax and p · V run as before.
+
+  There are no T blocks, transposes, EX or copies.
+- The chunk kernel (`expandAttnChunkBlocked`) LDs each block's Tb / 16 groups into
+  SPAD_B as its K tiles, without the transpose.
+- `dispatch_check` takes an ordinal whose bound is 1/16 of another's as T / 16.
+  The oracle gained `divui`, `remui` and `shrui`.
+
+**Speed.** `attn_longctx.py packed` times the compiled commands, the 2-layer builds
+`build/kp/<m>_l2_t2048` at the board's configuration, against v3.1's traces.
+Each layer and step includes the group write's two dispatches: 2.2k, 8.1k and 4.4k
+cycles.
+
+| 4 GEMV ports (the board) | SmolLM2 | Qwen3 | Llama |
+|---|---|---|---|
+| attention per layer at T = 2048 | 202k → 117k (1.73×) | 525k → 253k (2.07×) | 595k → 395k (1.51×) |
+| per token and layer | 92 → 52 (1.77×) | 240 → 108 (2.21×) | 271 → 177 (1.54×) |
+| decode ms per step at T = 64 | 28.2 → 25.8 | 80.8 → 75.4 | 120.5 → 117.2 |
+| decode ms per step at T = 2048 | 80.7 → 55.2 (1.46×) | 239.4 → 163.3 (1.47×) | 206.4 → 174.4 (1.18×) |
+
+The whole step is the board's v3.1 sweep less the modelled saving, as in §5. These
+are close to the §5 what-if. At 8 ports (the stage 4 calibration's 128 B / cycle)
+the step gains are 1.51×, 1.50× and 1.20×. The board's `longctx --sweep` on a full
+bundle is the next check.
+
 ## 7. After that: the softmax on the VE
 
 With K on the GEMV, the per-token cost left is mostly the per-row softmax. For
@@ -188,7 +255,8 @@ change p's int8 rounding ([`fusion_design.md`](fusion_design.md) §6.4.4).
   smaller than shown; its ratio is the modelled part's.
 - The GEMV what-if builds the commands from the p · V commands' fields. It
   models the bank hazards by address ranges and keeps the in-order dispatch.
-- The read-modify-write of the K row is an estimate from the LD / ST / VE
-  costs. It has not been compiled.
+- The read-modify-write of the K row was an estimate from the LD / ST / VE
+  costs. The implementation rebuilds whole groups instead (§6.1), timed from its
+  compiled commands.
 - Prefill is not modelled here. Its chunk kernel reads and transposes K in
   each of its two passes, so the packed layout should help prefill too.

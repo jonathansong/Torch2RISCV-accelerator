@@ -9,6 +9,27 @@
 
 namespace mlir::iree_compiler::sa {
 
+static int64_t linMaxDynamic = 0;
+
+void setLinMaxDynamic(int64_t maxDynamic) { linMaxDynamic = maxDynamic; }
+
+// v a dynamic length (through casts, + / * by constants, / and >> by constants)
+static bool fromWorkloadOrdinal(Value v) {
+  for (Operation *op = v.getDefiningOp(); op; op = op->getOperand(0).getDefiningOp()) {
+    if (isa<IREE::TensorExt::DispatchWorkloadOrdinalOp>(op)) return true;
+    if (!isa<arith::IndexCastUIOp, arith::IndexCastOp, arith::ExtUIOp, arith::ExtSIOp, arith::TruncIOp, arith::AddIOp,
+             arith::MulIOp, arith::ShRUIOp, arith::DivUIOp, arith::MinUIOp, arith::MinSIOp>(op))
+      return false;
+    if (isa<arith::AddIOp, arith::MulIOp, arith::MinUIOp, arith::MinSIOp>(op) && !getConstantIntValue(op->getOperand(1))) {
+      if (!getConstantIntValue(op->getOperand(0))) return false;
+      return fromWorkloadOrdinal(op->getOperand(1));
+    }
+  }
+  return false;
+}
+
+bool isDynamicLength(Value v) { return fromWorkloadOrdinal(v); }
+
 std::optional<Lin> linOf(Value v) {
   if (auto c = getConstantIntValue(v)) return Lin{-1, 1, 0, *c};
   Operation *op = v.getDefiningOp();
@@ -49,6 +70,16 @@ std::optional<Lin> linOf(Value v) {
     for (int i = 0; i < 2; ++i)
       if (auto c = getConstantIntValue(op->getOperand(1 - i)))
         if (auto l = linOf(op->getOperand(i))) return Lin{l->ord, l->mul, l->shift, l->add + *c};
+    return std::nullopt;
+  }
+  if (isa<arith::MinUIOp, arith::MinSIOp>(op) && linMaxDynamic > 0) {
+    for (int i = 0; i < 2; ++i) {
+      auto c = getConstantIntValue(op->getOperand(1 - i));
+      if (!c || !fromWorkloadOrdinal(op->getOperand(i))) continue;
+      auto l = linOf(op->getOperand(i));
+      if (l && !l->isConst() && l->mul >= 0 && l->add >= 0 && ((linMaxDynamic * l->mul) >> l->shift) + l->add <= *c)
+        return l;
+    }
     return std::nullopt;
   }
   return std::nullopt;

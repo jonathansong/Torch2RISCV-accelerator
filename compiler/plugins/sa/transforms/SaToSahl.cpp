@@ -643,8 +643,10 @@ LogicalResult groupKernels(func::FuncOp f, const TargetConfig &cfg) {
     std::function<bool(Value)> hoist = [&](Value v) -> bool {
       Operation *p = v.getDefiningOp();
       if (!p || p->getBlock() != &blk || p->isBeforeInBlock(k)) return true;
+      // (and index arithmetic: e.g. the packed K cache's T = 16 (T / 16), a view's size)
       if (!isa<memref::AllocOp, memref::DimOp, memref::SubViewOp, memref::CastOp, memref::ExpandShapeOp,
-               memref::CollapseShapeOp, arith::ConstantOp>(p))
+               memref::CollapseShapeOp, arith::ConstantOp, arith::MulIOp, arith::AddIOp, arith::ShRUIOp,
+               arith::DivUIOp, arith::IndexCastOp, arith::IndexCastUIOp>(p))
         return false;
       for (Value o : p->getOperands())
         if (!hoist(o)) return false;

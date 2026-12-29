@@ -59,6 +59,19 @@ SA_FP32 = set()
 # the same int8 values, so the same logits. SA_V_PACKED=0: the row-major cache.
 V_PACKED = os.environ.get("SA_V_PACKED", "1") != "0"
 VP_LANES = 16
+# The K cache packed (docs/long_context_attention.md §6, q . K^T on the GEMV
+# unit): kp, per layer and KV head [max_len / 16 + 1, hd, 16], 16 consecutive
+# keys a group, each a [hd, 16] block (the GEMV unit's weight layout and
+# SPAD_B's word layout), which the attention reads. The rows are still written
+# into kc as before; then the last group of the attention length T (a decode
+# step), or the last two (a prefill chunk of at most 16 rows), are rebuilt from
+# kc's rows (a transpose, whole 16-byte words: the ST cannot write single bytes).
+# The groups' offsets come from T, not the position (no division by 16 on the
+# device): T = the last position + 1 rounded up to 16 (sa_llm_attention_len
+# with pad 16; valid's dimension 16 * Tg). Group g at kp index g + 1, kc's rows
+# 16 further: a prefill at position 0 rebuilds a dummy group -1 from 16 dummy
+# rows. The same int8 values, so the same logits. One sequence (slots = 1).
+K_PACKED = os.environ.get("SA_K_PACKED", "0") != "0"
 
 
 def _at(layer, pos):
@@ -194,6 +207,7 @@ class SaCache(StaticCache):
         # (the dequantization scales: SA_FP32 attribution; per channel [Hk, G, hd])
         self.kv_v = [vec(kv[i, 1], (Hk, 1, hd)) if self.v_ch[i] else float(x) for i, x in enumerate(kv1[:, 1])]
         self.hd = hd
+        self.Hk = Hk
         self.a_v = [vec(kv[i, 1] * np.float32(1.0 / 127.0), (Hk, 1, hd)) if self.v_ch[i] else _f32c(float(x) / 127.0)
                     for i, x in enumerate(kv1[:, 1])]
         cache, T, L = self, max_cache_len, len(self.layers)
@@ -207,8 +221,9 @@ class SaCache(StaticCache):
                 vr = value_states[0].transpose(0, 1).reshape(value_states.shape[2], -1)
                 if "kv" in SA_FP32:                   # (attribution: an fp32 cache beside the int8 one)
                     sx = f"{cache.slot}" if cache.slot else ""     # (each slot's)
-                    kf = owner.__dict__.setdefault("_kf" + sx, torch.zeros(owner.kc.shape, dtype=torch.float32))
-                    vf = owner.__dict__.setdefault("_vf" + sx, torch.zeros(owner.kc.shape, dtype=torch.float32))  # (row-major)
+                    rows = (cache.slots * L * T, kr.shape[1])                       # (row-major, whatever kc's layout)
+                    kf = owner.__dict__.setdefault("_kf" + sx, torch.zeros(rows, dtype=torch.float32))
+                    vf = owner.__dict__.setdefault("_vf" + sx, torch.zeros(rows, dtype=torch.float32))
                     base = (cache.slot * L + i) * T
                     for m in range(kr.shape[0]):
                         row = cache.positions[m:m + 1] + base
@@ -218,6 +233,8 @@ class SaCache(StaticCache):
                     return kf[base:base + n], vf[base:base + n]
                 kq, vq = _to_i8(kr * cache.inv_sk[i]), _to_i8(vr * cache.inv_sv[i])
                 base = (cache.slot * L + i) * T          # (slot 0: i * T, as with one slot)
+                if K_PACKED:
+                    base += VP_LANES                     # (kc's 16 dummy rows first)
                 kc = owner.kc
                 for m in range(kr.shape[0]):          # row by row: a scalar position each (a decode step's write)
                     if V_PACKED:
@@ -238,6 +255,18 @@ class SaCache(StaticCache):
                         kc.index_copy_(0, row, kq[m:m + 1])
                         owner.vc.index_copy_(0, row, vq[m:m + 1])
                 n = T if cache.T is None else cache.T    # (the first n rows: the positions attended)
+                if K_PACKED:
+                    # the last ng groups of the attention length rebuilt from kc's rows:
+                    # [16 ng, Hk, hd] -> [Hk, ng, hd, 16] at kp's groups tg - ng + 1 .. tg
+                    # (tg = T / 16; eagerly, without T, from the last position)
+                    assert kr.shape[0] <= VP_LANES, "packed K cache: prefill chunks of at most 16 rows"
+                    ng = 1 if kr.shape[0] == 1 else 2
+                    tg = n // VP_LANES if cache.T is not None else int(cache.positions[-1]) // VP_LANES + 1
+                    r0 = base + (tg - ng) * VP_LANES
+                    grp = kc[r0:r0 + ng * VP_LANES].reshape(ng, VP_LANES, cache.Hk, -1).permute(2, 0, 3, 1)
+                    h0 = i * cache.Hk
+                    owner.kp[h0:h0 + cache.Hk, tg - ng + 1:tg + 1] = grp
+                    return owner.kp[h0:h0 + cache.Hk, 1:1 + n // VP_LANES], buf(f"vc{i}")[:, :n]
                 if V_PACKED:
                     return kc[base:base + n], buf(f"vc{i}")[:, :n]
                 return kc[base:base + n], owner.vc[base:base + n]
@@ -264,10 +293,14 @@ def sa_attention(module, query, key, value, attention_mask, scaling=None, dropou
     if SA_FP32 & {"kv", "q", "probs"}:
         return _sa_attention_fp32(module, query, key, value, scaling)
     H, M, hd = query.shape[1], query.shape[2], query.shape[3]
-    T = key.shape[0]
-    Hk = key.shape[1] // hd
+    if key.dim() == 4:                                                           # (packed: Hk, T / 16, hd, 16)
+        Hk, T = key.shape[0], key.shape[1] * VP_LANES
+        kh = key.to(torch.int32)
+    else:
+        T = key.shape[0]
+        Hk = key.shape[1] // hd
+        kh = key.to(torch.int32).reshape(T, Hk, hd).permute(1, 2, 0)              # (Hk, hd, T)
     G = H // Hk
-    kh = key.to(torch.int32).reshape(T, Hk, hd).permute(1, 2, 0)                  # (Hk, hd, T)
     if V_PACKED:                                                                 # (Hk, hd / 16, T, 16)
         vh = value.to(torch.int32).unflatten(0, (Hk, hd // VP_LANES))          # (T not reshaped: no export guard)
     else:
@@ -286,7 +319,10 @@ def sa_attention(module, query, key, value, attention_mask, scaling=None, dropou
     outs = []
     for m in range(M):
         qq, s_q = qs[m]
-        sc = torch.matmul(qq.to(torch.int32), kh)                                # (Hk, G, T) int32
+        if key.dim() == 4:      # sum_d (Hk, G, 1, hd, 1) * (Hk, 1, T / 16, hd, 16) -> (Hk, G, T / 16, 16): a GEMV over K
+            sc = (qq.to(torch.int32)[:, :, None, :, None] * kh[:, None]).sum(dim=3, dtype=torch.int32).reshape(Hk, G, T)
+        else:
+            sc = torch.matmul(qq.to(torch.int32), kh)                            # (Hk, G, T) int32
         a_k = cache.a_k[l]
         if scaling is not None and abs(scaling * np.sqrt(cache.hd) - 1.0) > 1e-9:
             a_k = _f32c(cache.kv_k[l] * float(scaling))
@@ -405,6 +441,11 @@ def _sa_attention_fp32(module, query, key, value, scaling):
     T = key.shape[0]
     Hk = key.shape[1] // hd
     G = H // Hk
+    if key.dim() == 4:                           # (the packed int8 K cache: back to [T, kv_dim])
+        T = key.shape[1] * VP_LANES
+        key = key.permute(1, 3, 0, 2).reshape(T, -1)
+        Hk = key.shape[1] // hd
+        G = H // Hk
     if value.dim() == 3:                         # (the packed int8 V cache: back to [T, kv_dim])
         value = value.permute(1, 0, 2).reshape(T, -1)
     kv32 = key.is_floating_point()               # ("kv": the fp32 cache)
@@ -470,7 +511,16 @@ class SaDecoder(HFDecoder):
         # read after they are written: the attention masks later positions)
         L = len(self.cache.layers)
         sfx = [""] + [f"_{sl}" for sl in range(1, slots)]          # (each slot's V buffers: SaCache)
-        self.register_buffer("kc", torch.zeros(slots * L * max_len, kv_dim, dtype=torch.int8))
+        self.register_buffer("kc", torch.zeros(slots * L * max_len + (VP_LANES if K_PACKED else 0), kv_dim,
+                                               dtype=torch.int8))
+        if K_PACKED:
+            # (the dummy group first, then max_len / 16 groups rounded up to 8 (the GEMV's
+            # passes of 8 groups read the last pass whole), and one more, as V: a slice
+            # [:, 1:1 + T / 16] is never the whole dimension)
+            assert slots == 1 and max_len % VP_LANES == 0 and V_PACKED, \
+                "packed K cache: one slot, max_len a multiple of 16, the V cache packed"
+            self.register_buffer("kp", torch.zeros(L * cfg.num_key_value_heads, -(-max_len // (8 * VP_LANES)) * 8 + 2,
+                                                   hd, VP_LANES, dtype=torch.int8))
         if V_PACKED:
             # (16 positions more than attended: a slice [:, :T] is never the whole
             # block, so the export does not guard T != max_len on its layout)
@@ -1052,8 +1102,11 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
             if not isinstance(w.cache, SaCache):
                 raise ValueError("--dyn-len needs --attn (the sa KV cache)")
             args["valid"] = torch.zeros(max(M, 16), dtype=torch.float32)   # (not 1: no specialization)
-            dyn = {"input_ids": None, "position_ids": None,
-                   "valid": {0: torch.export.Dim("T", min=1, max=w.cache.max_len)}}
+            dT = torch.export.Dim("T", min=1, max=w.cache.max_len)
+            if K_PACKED:                         # (T a multiple of 16: the packed K cache's groups)
+                args["valid"] = torch.zeros(-(-max(M, 32) // VP_LANES) * VP_LANES, dtype=torch.float32)
+                dT = VP_LANES * torch.export.Dim("Tg", min=1, max=w.cache.max_len // VP_LANES)
+            dyn = {"input_ids": None, "position_ids": None, "valid": {0: dT}}
         ep = torch.export.export(_Fn(w, kind, slot), (), args, dynamic_shapes=dyn, strict=False)
         # functional ATen (the cache writes as buffer mutations), with iree-turbine's
         # decomposition table (as aot.export(module) does: the frontend's usual op forms)

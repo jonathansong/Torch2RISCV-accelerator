@@ -25,8 +25,18 @@ struct Lin {
 };
 
 // The Lin of an index / integer value (push constants through casts,
-// util.assume.int, 64-bit lo | hi << 32, * and + by constants).
+// util.assume.int, 64-bit lo | hi << 32, * and + by constants; a clamp
+// min(x, c) of a dynamic length's Lin that never reaches c, see below).
 std::optional<Lin> linOf(Value v);
+
+// The target's max_dynamic: a dynamic length (a workload ordinal) is at most it,
+// so min(x, c) of a Lin x of one is x when x(max_dynamic) <= c (a slice's bound
+// IREE clamps an offset to, e.g. the packed K cache's group at T / 16). 0: no
+// clamp is taken. The same for every dispatch of a compile (set by the lowering).
+void setLinMaxDynamic(int64_t maxDynamic);
+
+// v a dynamic length (a workload ordinal through casts and + * / >> by constants).
+bool isDynamicLength(Value v);
 
 }  // namespace mlir::iree_compiler::sa
 

@@ -101,6 +101,7 @@ public:
       : f(f), cfg(cfg), d(cfg.d), lay(uint32_t(cfg.d), uint32_t(cfg.spadBytes), uint32_t(cfg.accBytes)),
         templ(t),
         regB(body), bb(OpBuilder::atBlockEnd(&body.getRegion().front())), loc(f.getLoc()), mem(lay) {
+    setLinMaxDynamic(cfg.maxDynamic);
   }
 
   bool run();
@@ -195,9 +196,14 @@ private:
     int64_t idOff = 0;
     int64_t stride = 0;        // bytes per id
     int64_t maxId = 0;         // the table's rows - 1
+    // or, without an id: a push constant's byte offset (a view at a dynamic length's
+    // offset of a binding already at a push constant's: the packed K cache's group of
+    // a layer, its BASE the layer's), added as a PARAM of it
+    std::optional<Lin> pcOff;
   };
   llvm::MapVector<Value, ExpertBase> expertBases;   // (in creation order: the prologue's is deterministic)
   std::map<std::tuple<const void *, int64_t, int64_t, int64_t, const void *>, Value> expertTagged;
+  std::map<std::pair<const void *, Lin>, Value> pcTagged;
   // the id's DDR (base, byte offset) if |index| is index_cast(memref.load) of one
   std::optional<std::pair<Value, int64_t>> expertId(Value index);
   bool applyExpertBases();

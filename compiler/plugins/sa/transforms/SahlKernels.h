@@ -176,10 +176,14 @@ struct FfnPlan {
 //           local copy's DDR source)) -> i32 [H, G, nb, D], epilogue (the sum
 //           [H, G], scalars) -> out f32 [H, G, nb, D] (local, left to what follows).
 struct AttnLayerPlan {
-  linalg::BatchMatmulOp bmm;
+  // the scores' contraction: a batch matmul of q and the K cache's rows [T, H, hd], or
+  // (kPacked, docs/long_context_attention.md §6) a generic of q [H, G, hd] and the packed
+  // K cache's groups [H, T / D, hd, D] -> [H, G, T / D, D] (q . K^T on the GEMV unit)
+  linalg::LinalgOp bmm;
+  bool kPacked = false;
   Value q, sq;                                 // local
   Value kCache, vCache, pos;                   // DDR
-  Value tK, tP, tV;                            // the dynamic lengths (of the K slice, p, the V slice)
+  Value tK, tP, tV;                            // the dynamic lengths (of the K slice, p, the V slice; kPacked: tK is T)
   linalg::GenericOp scoresEpi, maxR, probs, sumR, pv, pvEpi;
   Value out;                                   // pvEpi's result (local)
   Value maxInit, sumInit;                      // the reductions' fill values
@@ -216,7 +220,9 @@ int64_t rowsKBlock(int64_t k, const ::sa::Layout &lay, int64_t d);
 class KernelMatcher {
  public:
   explicit KernelMatcher(const TargetConfig &cfg)
-      : cfg(cfg), d(cfg.d), lay(uint32_t(cfg.d), uint32_t(cfg.spadBytes), uint32_t(cfg.accBytes)) {}
+      : cfg(cfg), d(cfg.d), lay(uint32_t(cfg.d), uint32_t(cfg.spadBytes), uint32_t(cfg.accBytes)) {
+    setLinMaxDynamic(cfg.maxDynamic);
+  }
 
   // Every match of a function, in the lowering's order: the linear layers and
   // attention (as the target configuration's micro-kernels allow), then the
@@ -231,9 +237,9 @@ class KernelMatcher {
            lay.acc0 + k / d + 2 <= lay.cbank;
   }
   bool matchAttention(linalg::BatchMatmulOp bmm);
-  // a fused dispatch's attention core, anchored at the scores' batch matmul (AttnLayerPlan)
-  // (plan / cover given: the plan only, not recorded)
-  bool matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *plan = nullptr,
+  // a fused dispatch's attention core, anchored at the scores' batch matmul, or the
+  // packed K cache's contraction (AttnLayerPlan) (plan / cover given: the plan only, not recorded)
+  bool matchAttnLayer(linalg::LinalgOp bmm, AttnLayerPlan *plan = nullptr,
                       SmallVector<Operation *> *coverOut = nullptr);
   // a prefill chunk's rows (AttnChunkPlan), anchored at the first row's scores
   bool matchAttnChunk(Block &blk);

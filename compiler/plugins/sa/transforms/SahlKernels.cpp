@@ -70,6 +70,13 @@ void KernelMatcher::matchAll(func::FuncOp f) {
       if (owned.contains(m.getOperation())) return;
       if (m->getParentOp() == f.getOperation()) matchAttnLayer(m);
     });
+  // (the packed K cache's scores: a generic of 5 loops, one a reduction)
+  if (cfg.ukernel("attention") && cfg.gemvPorts)
+    f.walk([&](linalg::GenericOp g) {
+      if (owned.contains(g.getOperation()) || g->getParentOp() != f.getOperation()) return;
+      if (g.getNumLoops() == 5 && g.getNumReductionLoops() == 1 && g.getNumDpsInputs() == 2 && g.getNumDpsInits() == 1)
+        matchAttnLayer(g);
+    });
   if (cfg.ukernel("attention"))
     f.walk([&](linalg::BatchMatmulOp m) {
       if (!owned.contains(m.getOperation())) matchAttention(m);
@@ -620,7 +627,22 @@ static void usersOf(Value v, SmallVectorImpl<Operation *> &out) {
   }
 }
 
-bool KernelMatcher::matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *planOut,
+// acc += a * b (either order): a contraction's body
+static bool mulAddBody(linalg::LinalgOp op) {
+  Block &b = op->getRegion(0).front();
+  if (b.getOperations().size() != 3) return false;
+  auto add = cast<linalg::YieldOp>(b.getTerminator()).getOperand(0).getDefiningOp<arith::AddIOp>();
+  if (!add) return false;
+  for (int i = 0; i < 2; ++i) {
+    auto mul = add->getOperand(i).getDefiningOp<arith::MulIOp>();
+    if (!mul || add->getOperand(1 - i) != b.getArgument(2)) continue;
+    Value x = mul.getLhs(), y = mul.getRhs();
+    if ((x == b.getArgument(0) && y == b.getArgument(1)) || (x == b.getArgument(1) && y == b.getArgument(0))) return true;
+  }
+  return false;
+}
+
+bool KernelMatcher::matchAttnLayer(linalg::LinalgOp bmm, AttnLayerPlan *planOut,
                                    SmallVector<Operation *> *coverOut) {
   static const bool dbg = getenv("SA_ATTN_DEBUG") != nullptr;
   auto no = [&](const char *why) {
@@ -629,7 +651,7 @@ bool KernelMatcher::matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *pla
   };
   AttnLayerPlan p;
   p.bmm = bmm;
-  SmallVector<Operation *> cover = {bmm};
+  SmallVector<Operation *> cover = {bmm.getOperation()};
   // the readers of the value `self` writes into the local v (or a view of it):
   // the uses after `self` in its block up to the buffer's next write (bufferization
   // reuses buffers; inside the core's sahl.kernel, at the expansion, its uses there)
@@ -685,12 +707,38 @@ bool KernelMatcher::matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *pla
   if (!k || !ddrRoot(k->view)) return no("K");
   auto kt = cast<MemRefType>(k->view.getType());
   Value kLen = cacheLength(k->view);
-  // [T, H, hd], or [T, hd] for one KV head
-  if (!(kt.getRank() == 3 || (kt.getRank() == 2 && p.H == 1)) || !kt.isDynamicDim(0) ||
-      (kt.getRank() == 3 && kt.getDimSize(1) != p.H) || kt.getDimSize(kt.getRank() - 1) != p.hd ||
-      !kt.getElementType().isInteger(8) || !kLen)
-    return no("K view");
-  p.kCache = k->view, p.tK = kLen;
+  if (auto g = dyn_cast<linalg::GenericOp>(bmm.getOperation())) {
+    // the packed K cache: (h, g, t, c, k): q (h, g, k) . K (h, t, k, c) -> (h, g, t, c), its
+    // groups [H, ?, hd, D] a view of a binding with groups to spare: the GEMV's last 8
+    // strips past T / D read inside it (8 groups a LOOP_END pass, expandAttnLayer)
+    MLIRContext *ctx = g.getContext();
+    auto dm = [&](ArrayRef<unsigned> r) {
+      SmallVector<AffineExpr> es;
+      for (unsigned x : r) es.push_back(getAffineDimExpr(x, ctx));
+      return AffineMap::get(5, 0, es, ctx);
+    };
+    auto maps = g.getIndexingMapsArray();
+    auto it = g.getIteratorTypesArray();
+    bool form = maps[0] == dm({0, 1, 4}) && maps[1] == dm({0, 2, 4, 3}) && maps[2] == dm({0, 1, 2, 3}) &&
+                it[4] == utils::IteratorType::reduction && mulAddBody(bmm);
+    auto sv = k->view.getDefiningOp<memref::SubViewOp>();
+    auto src = sv ? dyn_cast<MemRefType>(sv.getSource().getType()) : MemRefType();
+    const int64_t spare = (cfg.maxDynamic / d + 7) / 8 * 8;
+    if (!form || kt.getRank() != 4 || kt.getDimSize(0) != p.H || !kt.isDynamicDim(1) || kt.getDimSize(2) != p.hd ||
+        kt.getDimSize(3) != d || !kt.getElementType().isInteger(8) || !kLen || !src || src.isDynamicDim(1) ||
+        ShapedType::isDynamic(sv.getStaticOffsets()[1]) || sv.getStaticOffsets()[1] + spare > src.getDimSize(1) ||
+        cfg.maxDynamic % d)
+      return no("packed K view");
+    p.kPacked = true;
+    p.kCache = k->view;
+  } else {
+    // [T, H, hd], or [T, hd] for one KV head
+    if (!(kt.getRank() == 3 || (kt.getRank() == 2 && p.H == 1)) || !kt.isDynamicDim(0) ||
+        (kt.getRank() == 3 && kt.getDimSize(1) != p.H) || kt.getDimSize(kt.getRank() - 1) != p.hd ||
+        !kt.getElementType().isInteger(8) || !kLen)
+      return no("K view");
+    p.kCache = k->view, p.tK = kLen;
+  }
   cover.append(k->cover.begin(), k->cover.end());
   // the accumulator: filled, the scores' epilogue
   Value acc = bmm.getDpsInits()[0];
@@ -731,6 +779,7 @@ bool KernelMatcher::matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *pla
   auto pa = localRoot(P).getDefiningOp<memref::AllocOp>();
   if (!pt.getElementType().isInteger(8) || !pa || pa.getDynamicSizes().size() != 1) return no("p");
   p.tP = pa.getDynamicSizes()[0];
+  if (p.kPacked) p.tK = p.tP;                    // (T: p's length; the groups' is T / D)
   cover.append({p.maxR, p.probs});
   rs = readers(P, p.probs);
   linalg::GenericOp pExt;
@@ -788,7 +837,7 @@ bool KernelMatcher::matchAttnLayer(linalg::BatchMatmulOp bmm, AttnLayerPlan *pla
     *coverOut = cover;
     return true;
   }
-  record(bmm, cover);
+  record(bmm.getOperation(), cover);
   attnLayers[bmm.getOperation()] = p;
   return true;
 }
@@ -840,9 +889,16 @@ bool KernelMatcher::matchAttnChunk(Block &blk) {
     if (dbg) llvm::errs() << "attn-chunk: " << why << "\n";
     return false;
   };
-  SmallVector<linalg::BatchMatmulOp> bmms;
-  for (Operation &op : blk)
+  // the rows' scores: batch matmuls, or the packed K cache's contractions (5 loops, K's
+  // extension [H, ?, hd, D]; p . V's has the same maps, its V [H, hd / D, ?, D])
+  SmallVector<linalg::LinalgOp> bmms;
+  for (Operation &op : blk) {
     if (auto b = dyn_cast<linalg::BatchMatmulOp>(&op)) bmms.push_back(b);
+    auto g = dyn_cast<linalg::GenericOp>(&op);
+    if (!g || g.getNumLoops() != 5 || g.getNumReductionLoops() != 1 || g.getNumDpsInputs() != 2) continue;
+    auto kt = cast<MemRefType>(g.getDpsInputs()[1].getType());
+    if (kt.getRank() == 4 && kt.isDynamicDim(1) && !kt.isDynamicDim(2)) bmms.push_back(g);
+  }
   if (bmms.size() < 2) return false;
   // the chunk kernel takes D rows (expandAttnChunkBlocked); fewer rows (a small M,
   // two sequences' decode rows) match one decode kernel each (matchAttnLayer):
@@ -856,7 +912,7 @@ bool KernelMatcher::matchAttnChunk(Block &blk) {
     Operation *x = a.getDefiningOp(), *y = b.getDefiningOp();
     return x && y && OperationEquivalence::isEquivalentTo(x, y, OperationEquivalence::IgnoreLocations);
   };
-  for (linalg::BatchMatmulOp bm : bmms) {
+  for (linalg::LinalgOp bm : bmms) {
     AttnLayerPlan p;
     SmallVector<Operation *> cv;
     if (!matchAttnLayer(bm, &p, &cv)) return no("a row's core");
@@ -885,7 +941,7 @@ bool KernelMatcher::matchAttnChunk(Block &blk) {
   // each row's q path: the last writers of q and s_q before its scores, back to DDR
   for (auto [i, p] : llvm::enumerate(c.rows)) {
     llvm::SetVector<Operation *> s;
-    SmallVector<std::pair<Value, Operation *>> work = {{p.q, p.bmm}, {p.sq, p.scoresEpi}};
+    SmallVector<std::pair<Value, Operation *>> work = {{p.q, p.bmm.getOperation()}, {p.sq, p.scoresEpi}};
     while (!work.empty()) {
       auto [v, at] = work.pop_back_val();
       if (ddrRoot(v)) continue;

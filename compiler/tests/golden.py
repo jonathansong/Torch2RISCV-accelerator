@@ -67,6 +67,11 @@ CASES = [
     # v2.4 release (docs/results_v2.4.md): Granite-3.1-1B-A400M, 24 layers, the speed and quality builds
     ("rel_granite24", "build/moe/granite/granite24/sa_sources", ["--iree-sa-max-dynamic=64"]),
     ("rel_granite24q", "build/moe/granite/granite24q/sa_sources", ["--iree-sa-max-dynamic=2048"]),
+    # the packed K cache (SA_K_PACKED=1, docs/long_context_attention.md §6): q . K^T on the GEMV unit,
+    # the chunk kernel's K blocks without a transpose, the group write; 2 layers, D = 16, 4 ports, MR = 2,
+    # row pitch; Qwen3 (G = 2, head_dim 128) and SmolLM2 (G = 3, head_dim 64)
+    ("kp_qwen3", "build/kp/qwen3_l2_t2048/sa_sources", ["--iree-sa-max-dynamic=2048"]),
+    ("kp_smollm2", "build/kp/smollm2_l2_t2048/sa_sources", ["--iree-sa-max-dynamic=2048"]),
 ]
 
 

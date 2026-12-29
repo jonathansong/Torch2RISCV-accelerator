@@ -11,6 +11,11 @@ the stage 4 calibration (build/perfmodel/qwen3g_cal.json, 128 B / cycle GEMV).
     attn_longctx.py capture       the traces into build/attn_lc/traces (~3 min)
     attn_longctx.py report        model against the board's sweep, the cost per
                                   token by command class, the what-ifs
+    attn_longctx.py packed        the implemented packed K cache (SA_K_PACKED=1, §6):
+                                  its 2-layer compiles build/kp/<m>_l2_t2048 (compile_sa.sh at
+                                  the board's configuration) captured the same way (the
+                                  attention, the group write's transpose and store), timed
+                                  against v3.1's traces at 8 and 4 GEMV ports
 
 What-ifs (on the same commands, edited):
   no transpose   the K cache already in the array's B form: each block's LD writes
@@ -31,6 +36,7 @@ import dataclasses
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -212,12 +218,51 @@ def report(args):
         print(f"   (K on the GEMV includes the packed K row's write, {kw / 1e3:.1f}k cycles per layer and step)")
 
 
+def packed(args):
+    for m, (_c, _n, layers, _hq, _hk, _hd, b64, b2048) in MODELS.items():
+        c = os.path.join(REPO, "build", "kp", f"{m}_l2_t2048")
+        out = os.path.join(c, "traces")
+        os.makedirs(out, exist_ok=True)
+        log = open(os.path.join(c, "compile.log")).read()
+        num = lambda pat: int(re.search(r"main\$async_dispatch_(\d+)_" + pat, log).group(1))  # noqa: E731
+        tr_n = num("transpose_16x")
+        # (the group's store: the dispatch right after the transpose)
+        nums = {"attn": num(r"matmul_like_\d+x\d+xDx16x\d+_i32"), "tr": tr_n, "st": tr_n + 1}
+        for name, n in nums.items():
+            src = os.path.join(c, "sa_sources", f"module_main$async_dispatch_{n}.mlir")
+            for t in TS if name == "attn" else (64,):
+                tp = os.path.join(out, f"{name}_T{t}.trace")
+                if os.path.exists(tp):
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    os.symlink(os.path.abspath(src), os.path.join(tmp, os.path.basename(src)))
+                    r = subprocess.run([sys.executable, os.path.join(HERE, "dispatch_check.py"), tmp,
+                                        os.path.join(c, "bins"), "--t", str(t)],
+                                       env=dict(os.environ, SA_DC_TRACE=tp), capture_output=True, text=True)
+                    if r.returncode:
+                        sys.exit(r.stdout + r.stderr)
+        print(f"== {m}: dispatches {nums}")
+        for ports in (8, 4):
+            base = dataclasses.replace(arch_of(args.cal), gemv_ports=ports)
+            tr = lambda p: PM.decode_trace(p, base)[0][1]  # noqa: E731
+            w = sum(timed(base, tr(os.path.join(out, f"{n}_T64.trace")))[0] for n in ("tr", "st"))
+            old = {t: timed(base, tr(os.path.join(OUT, f"{m}_T{t}.trace")))[0] for t in TS}
+            new = {t: timed(base, tr(os.path.join(out, f"attn_T{t}.trace")))[0] + w for t in TS}
+            so, sn = (old[2048] - old[256]) / 1792, (new[2048] - new[256]) / 1792
+            ms = {t: bt - (old[t] - new[t]) * layers / (base.mhz * 1e3) for t, bt in ((64, b64), (2048, b2048))}
+            print(f"   {ports} ports: per layer and step (cycles, the group write's {w / 1e3:.1f}k included) "
+                  + ", ".join(f"T{t} {old[t] / 1e3:.1f}k -> {new[t] / 1e3:.1f}k" for t in (64, 2048))
+                  + f" ({old[2048] / new[2048]:.2f}x); per token {so:.0f} -> {sn:.0f} ({so / sn:.2f}x); decode ms per "
+                  f"step (board less the modelled saving) T64 {b64} -> {ms[64]:.1f}, T2048 {b2048} -> {ms[2048]:.1f} "
+                  f"({b2048 / ms[2048]:.2f}x)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("what", choices=("capture", "report"))
+    ap.add_argument("what", choices=("capture", "report", "packed"))
     ap.add_argument("--cal", default=os.path.join(REPO, "build", "perfmodel", "qwen3g_cal.json"))
     args = ap.parse_args()
-    capture(args) if args.what == "capture" else report(args)
+    {"capture": capture, "report": report, "packed": packed}[args.what](args)
 
 
 if __name__ == "__main__":

@@ -18293,34 +18293,1310 @@
      "key": "55fdd19c6fa3796036f2"
     }
    ]
+  },
+  "kp_qwen3": {
+   "flags": [
+    "--iree-sa-max-dynamic=2048"
+   ],
+   "from": "build/kp/qwen3_l2_t2048/sa_sources",
+   "entries": [
+    {
+     "name": "module_main$async_dispatch_0.mlir",
+     "key": "a7c3c088d833f983259f"
+    },
+    {
+     "name": "module_main$async_dispatch_1.mlir",
+     "key": "c7cc33d099995de11488"
+    },
+    {
+     "name": "module_main$async_dispatch_10.mlir",
+     "key": "0782969925b634460ba9"
+    },
+    {
+     "name": "module_main$async_dispatch_11.mlir",
+     "key": "18959dcee5cb88d92e8c"
+    },
+    {
+     "name": "module_main$async_dispatch_12.mlir",
+     "key": "94eb921e8257af190468"
+    },
+    {
+     "name": "module_main$async_dispatch_13.mlir",
+     "key": "dda78b7691787ee9834e"
+    },
+    {
+     "name": "module_main$async_dispatch_14.mlir",
+     "key": "389ad5a3404e9c540b36"
+    },
+    {
+     "name": "module_main$async_dispatch_15.mlir",
+     "key": "9f434a21f4c3bf0ecd2a"
+    },
+    {
+     "name": "module_main$async_dispatch_16.mlir",
+     "key": "2451722a03d64dcb6f13"
+    },
+    {
+     "name": "module_main$async_dispatch_17.mlir",
+     "key": "d57c9d0da6c60564888b"
+    },
+    {
+     "name": "module_main$async_dispatch_22.mlir",
+     "key": "eb2457b5d6dfb76203af"
+    },
+    {
+     "name": "module_main$async_dispatch_23.mlir",
+     "key": "d464229a614493fbfbbf"
+    },
+    {
+     "name": "module_main$async_dispatch_3.mlir",
+     "key": "3e33806e7e3c22f7e6ec"
+    },
+    {
+     "name": "module_main$async_dispatch_33.mlir",
+     "key": "1fa9878c2a3092285c95"
+    },
+    {
+     "name": "module_main$async_dispatch_4.mlir",
+     "key": "16c7bb3ba5453dd5f4d4"
+    },
+    {
+     "name": "module_main$async_dispatch_49.mlir",
+     "key": "3459ec6061012537bf13"
+    },
+    {
+     "name": "module_main$async_dispatch_5.mlir",
+     "key": "80876d80e36846efa00e"
+    },
+    {
+     "name": "module_main$async_dispatch_6.mlir",
+     "key": "41b47a330189e0196746"
+    },
+    {
+     "name": "module_main$async_dispatch_7.mlir",
+     "key": "4f2ebe5c2cf971b54898"
+    },
+    {
+     "name": "module_main$async_dispatch_8.mlir",
+     "key": "3e80568e9df3f6245a5f"
+    },
+    {
+     "name": "module_main$async_dispatch_9.mlir",
+     "key": "f17355e4608dad7df5c2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_0.mlir",
+     "key": "80f278163fd2641a6cf6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_1.mlir",
+     "key": "0d5edaf411b53dac0ef7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_10.mlir",
+     "key": "6fdddf1d4d00aa54e7fd"
+    },
+    {
+     "name": "module_prefill$async_dispatch_100.mlir",
+     "key": "5a4133b4bf16e0c84fe4"
+    },
+    {
+     "name": "module_prefill$async_dispatch_102.mlir",
+     "key": "4a504d095e4824a1cbcc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_103.mlir",
+     "key": "761b2d7a85f87c88fa52"
+    },
+    {
+     "name": "module_prefill$async_dispatch_104.mlir",
+     "key": "e7f96b2a6c8f5722a68a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_106.mlir",
+     "key": "1f046c2e2f2a767911bc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_108.mlir",
+     "key": "946fe20ecb9efa8bf479"
+    },
+    {
+     "name": "module_prefill$async_dispatch_109.mlir",
+     "key": "cea61da4fe1e533b49ab"
+    },
+    {
+     "name": "module_prefill$async_dispatch_11.mlir",
+     "key": "34c543ab9e723348ee1d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_110.mlir",
+     "key": "71b47172139575347074"
+    },
+    {
+     "name": "module_prefill$async_dispatch_112.mlir",
+     "key": "6e2ab18bafb38ddd1403"
+    },
+    {
+     "name": "module_prefill$async_dispatch_114.mlir",
+     "key": "15e335a4cf34c5b72a02"
+    },
+    {
+     "name": "module_prefill$async_dispatch_115.mlir",
+     "key": "d76d9890bca9f5fc8137"
+    },
+    {
+     "name": "module_prefill$async_dispatch_118.mlir",
+     "key": "fd43a679b3dd570aabc5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_119.mlir",
+     "key": "18742addf041019af8e9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_12.mlir",
+     "key": "298bba8b0bff0dba51fb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_120.mlir",
+     "key": "7ac23d7aa0f9a1a9374d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_121.mlir",
+     "key": "8876c5353951607ad5db"
+    },
+    {
+     "name": "module_prefill$async_dispatch_122.mlir",
+     "key": "55dce819decac7d88317"
+    },
+    {
+     "name": "module_prefill$async_dispatch_123.mlir",
+     "key": "1fabef58a32452f64b06"
+    },
+    {
+     "name": "module_prefill$async_dispatch_124.mlir",
+     "key": "4de028b0cd70d774a8a3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_125.mlir",
+     "key": "3b737c7c95451efd77f0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_126.mlir",
+     "key": "2ef7890d72b7a5ff379f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_127.mlir",
+     "key": "e507aaf2c45d8c4f6134"
+    },
+    {
+     "name": "module_prefill$async_dispatch_128.mlir",
+     "key": "b20a08b9e0b8825814f9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_129.mlir",
+     "key": "8c0d137d68753e41fb75"
+    },
+    {
+     "name": "module_prefill$async_dispatch_13.mlir",
+     "key": "10334187ef862bc9b221"
+    },
+    {
+     "name": "module_prefill$async_dispatch_130.mlir",
+     "key": "289183985170236dd0da"
+    },
+    {
+     "name": "module_prefill$async_dispatch_14.mlir",
+     "key": "e4f1a26c48d21973a7db"
+    },
+    {
+     "name": "module_prefill$async_dispatch_140.mlir",
+     "key": "c5c035d95ec14e4e4790"
+    },
+    {
+     "name": "module_prefill$async_dispatch_141.mlir",
+     "key": "7c4782611e17c313ac4f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_144.mlir",
+     "key": "1628e170d5fece68aac1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_145.mlir",
+     "key": "3e058a8e9279748e4899"
+    },
+    {
+     "name": "module_prefill$async_dispatch_148.mlir",
+     "key": "208719dddf4be43391d8"
+    },
+    {
+     "name": "module_prefill$async_dispatch_149.mlir",
+     "key": "af308242e6fec115f654"
+    },
+    {
+     "name": "module_prefill$async_dispatch_15.mlir",
+     "key": "2cabf8046d5006913409"
+    },
+    {
+     "name": "module_prefill$async_dispatch_152.mlir",
+     "key": "bfb3bd9443b174a97889"
+    },
+    {
+     "name": "module_prefill$async_dispatch_153.mlir",
+     "key": "4a7dbce504366ce249ae"
+    },
+    {
+     "name": "module_prefill$async_dispatch_156.mlir",
+     "key": "96f77635e598fb9d82e0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_157.mlir",
+     "key": "5413d3e66f19b29830d2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_16.mlir",
+     "key": "c66b74c55a4b70347e34"
+    },
+    {
+     "name": "module_prefill$async_dispatch_160.mlir",
+     "key": "6fe9c34e98bc8ed3725c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_161.mlir",
+     "key": "e2dfa9a6ee2c8b2c9311"
+    },
+    {
+     "name": "module_prefill$async_dispatch_164.mlir",
+     "key": "1c896fcef1e26430005a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_165.mlir",
+     "key": "b86e48ddeae1a17ee76c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_168.mlir",
+     "key": "b53d46bf2ea772019f58"
+    },
+    {
+     "name": "module_prefill$async_dispatch_169.mlir",
+     "key": "cb23a4619be4f5a58b39"
+    },
+    {
+     "name": "module_prefill$async_dispatch_17.mlir",
+     "key": "38b9da79937ae5375db0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_172.mlir",
+     "key": "f3ce80ab5e99e514ebfe"
+    },
+    {
+     "name": "module_prefill$async_dispatch_173.mlir",
+     "key": "b40f795bcd35ae897b46"
+    },
+    {
+     "name": "module_prefill$async_dispatch_176.mlir",
+     "key": "d9cac2a38ab1f6ef1313"
+    },
+    {
+     "name": "module_prefill$async_dispatch_177.mlir",
+     "key": "7f0956dc33ee2b375828"
+    },
+    {
+     "name": "module_prefill$async_dispatch_18.mlir",
+     "key": "fa4793b816529984c624"
+    },
+    {
+     "name": "module_prefill$async_dispatch_180.mlir",
+     "key": "df9e27d4f083f2dc4306"
+    },
+    {
+     "name": "module_prefill$async_dispatch_181.mlir",
+     "key": "c1933691e21a8fae6b7b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_184.mlir",
+     "key": "d42d8b71b620622bffbb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_185.mlir",
+     "key": "bcbba71b62da59c10121"
+    },
+    {
+     "name": "module_prefill$async_dispatch_188.mlir",
+     "key": "ef839c032c69b730f317"
+    },
+    {
+     "name": "module_prefill$async_dispatch_189.mlir",
+     "key": "4acce52fe381016fa833"
+    },
+    {
+     "name": "module_prefill$async_dispatch_192.mlir",
+     "key": "ee2bcb81433a3a589756"
+    },
+    {
+     "name": "module_prefill$async_dispatch_193.mlir",
+     "key": "c29ee56c5221a647833c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_196.mlir",
+     "key": "e2e2328a8510cb404159"
+    },
+    {
+     "name": "module_prefill$async_dispatch_197.mlir",
+     "key": "081bc1373338472cb190"
+    },
+    {
+     "name": "module_prefill$async_dispatch_2.mlir",
+     "key": "fcdc6b0d22698e452492"
+    },
+    {
+     "name": "module_prefill$async_dispatch_20.mlir",
+     "key": "f13beb48e0993692573a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_200.mlir",
+     "key": "737d5f2a484d1131bb46"
+    },
+    {
+     "name": "module_prefill$async_dispatch_201.mlir",
+     "key": "f95ddee19aadf556092f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_218.mlir",
+     "key": "bafcf23ac89c9d8c6d37"
+    },
+    {
+     "name": "module_prefill$async_dispatch_22.mlir",
+     "key": "bd7a05a7d25112e39499"
+    },
+    {
+     "name": "module_prefill$async_dispatch_24.mlir",
+     "key": "91e8fd2054ead0e50f6e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_25.mlir",
+     "key": "d2d92289246f34877d7c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_26.mlir",
+     "key": "05de2315bbaa425dd3e5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_28.mlir",
+     "key": "76c55e9d4b3493d3226f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_3.mlir",
+     "key": "07803339aa81bb5ab9d1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_30.mlir",
+     "key": "91c0a7c817a4c13ac3a5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_31.mlir",
+     "key": "7d5aa6e5530ee9794ed0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_32.mlir",
+     "key": "e1565d89dde295154e3d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_34.mlir",
+     "key": "3efa6a0c675cedeafa3f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_36.mlir",
+     "key": "b67304f03e32fc33c0e0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_37.mlir",
+     "key": "050b7e858c6603297280"
+    },
+    {
+     "name": "module_prefill$async_dispatch_38.mlir",
+     "key": "2bd29a1e243d306d5a12"
+    },
+    {
+     "name": "module_prefill$async_dispatch_4.mlir",
+     "key": "f2fcb400877d9c8bb1e0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_40.mlir",
+     "key": "fce73ef0d7119f7b1289"
+    },
+    {
+     "name": "module_prefill$async_dispatch_42.mlir",
+     "key": "77d1433163b785754933"
+    },
+    {
+     "name": "module_prefill$async_dispatch_43.mlir",
+     "key": "9cf55f16e68cb7d84517"
+    },
+    {
+     "name": "module_prefill$async_dispatch_44.mlir",
+     "key": "966377d19ae804d4e6d6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_46.mlir",
+     "key": "14fd992a9650b9d60d07"
+    },
+    {
+     "name": "module_prefill$async_dispatch_48.mlir",
+     "key": "32130e1d7b453a161468"
+    },
+    {
+     "name": "module_prefill$async_dispatch_49.mlir",
+     "key": "a25baae5aa0c548f6d33"
+    },
+    {
+     "name": "module_prefill$async_dispatch_5.mlir",
+     "key": "d667efe8b8f753515f8a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_50.mlir",
+     "key": "10d9c54bf8d1251987fc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_52.mlir",
+     "key": "8a5a7d5efdbeb74e7237"
+    },
+    {
+     "name": "module_prefill$async_dispatch_54.mlir",
+     "key": "71ce0fe5fcf92bcccc89"
+    },
+    {
+     "name": "module_prefill$async_dispatch_55.mlir",
+     "key": "6eb5a2aa0b8e8b1061ff"
+    },
+    {
+     "name": "module_prefill$async_dispatch_56.mlir",
+     "key": "92af6f6d6af4a12adb82"
+    },
+    {
+     "name": "module_prefill$async_dispatch_58.mlir",
+     "key": "5e33a27092f37eb36c12"
+    },
+    {
+     "name": "module_prefill$async_dispatch_6.mlir",
+     "key": "8e2b33a5ce82ba1c4d45"
+    },
+    {
+     "name": "module_prefill$async_dispatch_60.mlir",
+     "key": "aa3fd1864f219178703a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_61.mlir",
+     "key": "46fd818a337e760cb187"
+    },
+    {
+     "name": "module_prefill$async_dispatch_62.mlir",
+     "key": "acc091de6e9de618a65e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_64.mlir",
+     "key": "83977a51781ff237a76d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_66.mlir",
+     "key": "e41b39672b8789536ed3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_67.mlir",
+     "key": "06273309e84b525547ff"
+    },
+    {
+     "name": "module_prefill$async_dispatch_68.mlir",
+     "key": "f66abe26bbbe53b9b4a7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_7.mlir",
+     "key": "baecd6b777e3938867ef"
+    },
+    {
+     "name": "module_prefill$async_dispatch_70.mlir",
+     "key": "2c1b79c281db8f574852"
+    },
+    {
+     "name": "module_prefill$async_dispatch_72.mlir",
+     "key": "404370530c952e0a8ec1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_73.mlir",
+     "key": "8cebb18eba13d03a1b2b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_74.mlir",
+     "key": "3a5f804eb8985160805a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_76.mlir",
+     "key": "d90fb051863eadaf18a3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_78.mlir",
+     "key": "acceac3583f6a4d810bb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_79.mlir",
+     "key": "447d2b13df380a2eb6e6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_8.mlir",
+     "key": "64e7893c9575a736d202"
+    },
+    {
+     "name": "module_prefill$async_dispatch_80.mlir",
+     "key": "3e8ca0421f269b411b37"
+    },
+    {
+     "name": "module_prefill$async_dispatch_82.mlir",
+     "key": "b5dc32cf126afcda16c7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_84.mlir",
+     "key": "122b53d7c269f8d4b8de"
+    },
+    {
+     "name": "module_prefill$async_dispatch_85.mlir",
+     "key": "dc7e700a0c5c2d5aa16e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_86.mlir",
+     "key": "e3aaf823575642f6e4b7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_88.mlir",
+     "key": "9198cf1b72a3fc77456e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_9.mlir",
+     "key": "f8b24d240a470dc1e4c1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_90.mlir",
+     "key": "957c349f15f24ca962ab"
+    },
+    {
+     "name": "module_prefill$async_dispatch_91.mlir",
+     "key": "367b4f21c5a8715e3839"
+    },
+    {
+     "name": "module_prefill$async_dispatch_92.mlir",
+     "key": "3baf72d8eec84ccbfcc2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_94.mlir",
+     "key": "621bdea9737b6cb37df3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_96.mlir",
+     "key": "229736deeef26d2592f1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_97.mlir",
+     "key": "b5fdde5d97b7e6343725"
+    },
+    {
+     "name": "module_prefill$async_dispatch_98.mlir",
+     "key": "dc1500990b786cf1615a"
+    },
+    {
+     "name": "module_prefill_kv$async_dispatch_218.mlir",
+     "key": "95e85a2f4e83a6f73256"
+    }
+   ]
+  },
+  "kp_smollm2": {
+   "flags": [
+    "--iree-sa-max-dynamic=2048"
+   ],
+   "from": "build/kp/smollm2_l2_t2048/sa_sources",
+   "entries": [
+    {
+     "name": "module_main$async_dispatch_0.mlir",
+     "key": "c85e125465d436c43c58"
+    },
+    {
+     "name": "module_main$async_dispatch_1.mlir",
+     "key": "cab3beeffc3c0762b813"
+    },
+    {
+     "name": "module_main$async_dispatch_10.mlir",
+     "key": "628274928540f6ec300a"
+    },
+    {
+     "name": "module_main$async_dispatch_11.mlir",
+     "key": "04113fe91a0ece1d5e06"
+    },
+    {
+     "name": "module_main$async_dispatch_12.mlir",
+     "key": "00b181eaff5e2611660a"
+    },
+    {
+     "name": "module_main$async_dispatch_13.mlir",
+     "key": "9b405043367aea0c298a"
+    },
+    {
+     "name": "module_main$async_dispatch_14.mlir",
+     "key": "1cbedba9aab3bb8e46ac"
+    },
+    {
+     "name": "module_main$async_dispatch_15.mlir",
+     "key": "7aa55bd34a0a6af3077d"
+    },
+    {
+     "name": "module_main$async_dispatch_16.mlir",
+     "key": "888724c4ac0ceaafa7af"
+    },
+    {
+     "name": "module_main$async_dispatch_21.mlir",
+     "key": "eabde1b9263e8dcdd339"
+    },
+    {
+     "name": "module_main$async_dispatch_22.mlir",
+     "key": "2ff7c71e2950012403b8"
+    },
+    {
+     "name": "module_main$async_dispatch_3.mlir",
+     "key": "4ec8d8270661f25e4f2a"
+    },
+    {
+     "name": "module_main$async_dispatch_31.mlir",
+     "key": "ab357ee57e162e95c2d3"
+    },
+    {
+     "name": "module_main$async_dispatch_4.mlir",
+     "key": "bbb327aafbbeb3bf8103"
+    },
+    {
+     "name": "module_main$async_dispatch_47.mlir",
+     "key": "43ff2c4492b39c70b966"
+    },
+    {
+     "name": "module_main$async_dispatch_5.mlir",
+     "key": "fccca00dd05a42f3258a"
+    },
+    {
+     "name": "module_main$async_dispatch_6.mlir",
+     "key": "33abfb027f41dce02742"
+    },
+    {
+     "name": "module_main$async_dispatch_7.mlir",
+     "key": "e06efd0866187567c0f3"
+    },
+    {
+     "name": "module_main$async_dispatch_8.mlir",
+     "key": "00d9c437e38f3eaec6be"
+    },
+    {
+     "name": "module_main$async_dispatch_9.mlir",
+     "key": "9d45ac6b3dfc67d18940"
+    },
+    {
+     "name": "module_prefill$async_dispatch_0.mlir",
+     "key": "eb640957834fdfb3c208"
+    },
+    {
+     "name": "module_prefill$async_dispatch_1.mlir",
+     "key": "2de220aa165e8caa049e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_10.mlir",
+     "key": "b9abde5181db916702f2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_102.mlir",
+     "key": "eeeefe53f75ebe496f8e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_103.mlir",
+     "key": "4969ad6bc242c3e3c653"
+    },
+    {
+     "name": "module_prefill$async_dispatch_104.mlir",
+     "key": "5a0baaf9a463c9dc90df"
+    },
+    {
+     "name": "module_prefill$async_dispatch_105.mlir",
+     "key": "9291436f13231eb24880"
+    },
+    {
+     "name": "module_prefill$async_dispatch_106.mlir",
+     "key": "d2e9c3d4643040916ccf"
+    },
+    {
+     "name": "module_prefill$async_dispatch_107.mlir",
+     "key": "bceb77f65d2b0365acde"
+    },
+    {
+     "name": "module_prefill$async_dispatch_11.mlir",
+     "key": "8749148f8bd4eb0646e6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_110.mlir",
+     "key": "ba9ee62e503730fa5676"
+    },
+    {
+     "name": "module_prefill$async_dispatch_111.mlir",
+     "key": "dca2a8f19ef2ae675f09"
+    },
+    {
+     "name": "module_prefill$async_dispatch_112.mlir",
+     "key": "e9281656e084c44b0140"
+    },
+    {
+     "name": "module_prefill$async_dispatch_113.mlir",
+     "key": "3bc8b092c217f417091b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_114.mlir",
+     "key": "84dbc621979ae7b2cd05"
+    },
+    {
+     "name": "module_prefill$async_dispatch_12.mlir",
+     "key": "424e870b571772e0dae7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_122.mlir",
+     "key": "23fbf07db1788735a561"
+    },
+    {
+     "name": "module_prefill$async_dispatch_123.mlir",
+     "key": "b06b7d9ff88d1b041147"
+    },
+    {
+     "name": "module_prefill$async_dispatch_124.mlir",
+     "key": "dabd19c495b4aec951c7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_125.mlir",
+     "key": "d29ee451afdb56bd8cef"
+    },
+    {
+     "name": "module_prefill$async_dispatch_126.mlir",
+     "key": "e68f3600875dd1b58803"
+    },
+    {
+     "name": "module_prefill$async_dispatch_127.mlir",
+     "key": "3ca950c04aea57a2263c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_128.mlir",
+     "key": "ff52fed5934323437017"
+    },
+    {
+     "name": "module_prefill$async_dispatch_129.mlir",
+     "key": "b0becc7ce99ea4f4c3da"
+    },
+    {
+     "name": "module_prefill$async_dispatch_13.mlir",
+     "key": "ab57f7912be45311479f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_130.mlir",
+     "key": "4245280a29e2b7961ab3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_131.mlir",
+     "key": "ee703a862c2c44ce52eb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_132.mlir",
+     "key": "3413ece16b1ffe270536"
+    },
+    {
+     "name": "module_prefill$async_dispatch_133.mlir",
+     "key": "e46bff087dcf8c8552d3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_134.mlir",
+     "key": "262691fbc80b9e793cde"
+    },
+    {
+     "name": "module_prefill$async_dispatch_135.mlir",
+     "key": "aea69642a67747a1192e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_136.mlir",
+     "key": "5a69c3e361c0b3e44d48"
+    },
+    {
+     "name": "module_prefill$async_dispatch_137.mlir",
+     "key": "9a86f46e472e3cb5f42e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_138.mlir",
+     "key": "96d57c17788eb9e52189"
+    },
+    {
+     "name": "module_prefill$async_dispatch_139.mlir",
+     "key": "74956697d7f4705bb5fc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_14.mlir",
+     "key": "ce5130d26b7acab75d9d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_140.mlir",
+     "key": "6a9757f80fbba7273102"
+    },
+    {
+     "name": "module_prefill$async_dispatch_141.mlir",
+     "key": "5942cd57e33823755e93"
+    },
+    {
+     "name": "module_prefill$async_dispatch_142.mlir",
+     "key": "bc5e9e2f75e6ddae2b03"
+    },
+    {
+     "name": "module_prefill$async_dispatch_143.mlir",
+     "key": "f9da092c3c78ca0ab7b7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_144.mlir",
+     "key": "39f20666bc5df8f9ae37"
+    },
+    {
+     "name": "module_prefill$async_dispatch_145.mlir",
+     "key": "b2089c150939d3526d11"
+    },
+    {
+     "name": "module_prefill$async_dispatch_146.mlir",
+     "key": "d2fe72de5e8568f2aef7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_147.mlir",
+     "key": "d86e4895c8195dfe326c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_148.mlir",
+     "key": "539c94280f6ecdc1f11b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_149.mlir",
+     "key": "4555fe889f3bfc711d2a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_15.mlir",
+     "key": "aefceb54f5c2a8b86fef"
+    },
+    {
+     "name": "module_prefill$async_dispatch_150.mlir",
+     "key": "a267c055b47dbde22002"
+    },
+    {
+     "name": "module_prefill$async_dispatch_151.mlir",
+     "key": "bbc2735dafaa3427747e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_152.mlir",
+     "key": "1e5f7ffbd9e14c270acc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_153.mlir",
+     "key": "63c0f009cebf307c7aa2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_154.mlir",
+     "key": "9d61dfb502eb9115a896"
+    },
+    {
+     "name": "module_prefill$async_dispatch_155.mlir",
+     "key": "50378156caa4bda5a5c6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_156.mlir",
+     "key": "37cb5da98d02b7698cc7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_157.mlir",
+     "key": "74b73f622882b77bdc0c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_158.mlir",
+     "key": "004f8b9ba0b9bae454f3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_159.mlir",
+     "key": "c339b3bedd8e2f8f2a7a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_16.mlir",
+     "key": "85854e46cba7dcb2b589"
+    },
+    {
+     "name": "module_prefill$async_dispatch_160.mlir",
+     "key": "c9dbc2c1c5513c4a60c1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_161.mlir",
+     "key": "b9f05379743de8c01eba"
+    },
+    {
+     "name": "module_prefill$async_dispatch_162.mlir",
+     "key": "5e73fa27f2fedb373250"
+    },
+    {
+     "name": "module_prefill$async_dispatch_163.mlir",
+     "key": "8383d77892e2230d6562"
+    },
+    {
+     "name": "module_prefill$async_dispatch_164.mlir",
+     "key": "9e70ebddaf3355b0f296"
+    },
+    {
+     "name": "module_prefill$async_dispatch_165.mlir",
+     "key": "f70034cabf1e0f72e59a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_166.mlir",
+     "key": "0ab71f11750d86e6e33a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_167.mlir",
+     "key": "03eb529f0709e2d15853"
+    },
+    {
+     "name": "module_prefill$async_dispatch_168.mlir",
+     "key": "824cc82f1e8698ec4327"
+    },
+    {
+     "name": "module_prefill$async_dispatch_169.mlir",
+     "key": "697991c22b119435d0de"
+    },
+    {
+     "name": "module_prefill$async_dispatch_17.mlir",
+     "key": "ec45c6c5c5aed57da40a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_18.mlir",
+     "key": "7df99eab35dcc4a04735"
+    },
+    {
+     "name": "module_prefill$async_dispatch_186.mlir",
+     "key": "92a9c55d6dd059866e52"
+    },
+    {
+     "name": "module_prefill$async_dispatch_2.mlir",
+     "key": "a4bd3a4f3eb43ed07a02"
+    },
+    {
+     "name": "module_prefill$async_dispatch_20.mlir",
+     "key": "6eaf6c42cea2e8fa9611"
+    },
+    {
+     "name": "module_prefill$async_dispatch_22.mlir",
+     "key": "18aa3265112ada1cee7d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_23.mlir",
+     "key": "bb3ddd3f60f0a3db344d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_24.mlir",
+     "key": "99fa4196a3ad3a06238f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_25.mlir",
+     "key": "440723fddf35630cd481"
+    },
+    {
+     "name": "module_prefill$async_dispatch_27.mlir",
+     "key": "c597b0a7cd9ef6500e8f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_28.mlir",
+     "key": "14f2ef19ff881bbdf6a9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_29.mlir",
+     "key": "01d9c726585dfe0c49c4"
+    },
+    {
+     "name": "module_prefill$async_dispatch_3.mlir",
+     "key": "3754fd8cb7fea03cfe21"
+    },
+    {
+     "name": "module_prefill$async_dispatch_30.mlir",
+     "key": "2ec7758d9cc1816ce988"
+    },
+    {
+     "name": "module_prefill$async_dispatch_32.mlir",
+     "key": "68a38324c18bf0b69e30"
+    },
+    {
+     "name": "module_prefill$async_dispatch_33.mlir",
+     "key": "1444b953cb8b5b0ee3f5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_34.mlir",
+     "key": "a1511ca3f76c22755151"
+    },
+    {
+     "name": "module_prefill$async_dispatch_35.mlir",
+     "key": "866416c34763d780437b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_37.mlir",
+     "key": "b2a5bcaaee566de35e05"
+    },
+    {
+     "name": "module_prefill$async_dispatch_38.mlir",
+     "key": "cd040e2056dd95d00531"
+    },
+    {
+     "name": "module_prefill$async_dispatch_39.mlir",
+     "key": "b24cf3f2f1fa10209926"
+    },
+    {
+     "name": "module_prefill$async_dispatch_4.mlir",
+     "key": "58cdac2fff647e225100"
+    },
+    {
+     "name": "module_prefill$async_dispatch_40.mlir",
+     "key": "2ab82da4f8b1199df738"
+    },
+    {
+     "name": "module_prefill$async_dispatch_42.mlir",
+     "key": "5e7b8e9566eb5b357da4"
+    },
+    {
+     "name": "module_prefill$async_dispatch_43.mlir",
+     "key": "6c2c1b3c9f2c88d67fd0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_44.mlir",
+     "key": "ad79457a892fa497a725"
+    },
+    {
+     "name": "module_prefill$async_dispatch_45.mlir",
+     "key": "53b3db3f4ae21a6413a6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_47.mlir",
+     "key": "f441bf30c6cd9e1654e3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_48.mlir",
+     "key": "c3cf62195d7656fc8e77"
+    },
+    {
+     "name": "module_prefill$async_dispatch_49.mlir",
+     "key": "77ddb33380899681a9d3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_5.mlir",
+     "key": "a63fcb27137c994267c5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_50.mlir",
+     "key": "0591f8706111118b4721"
+    },
+    {
+     "name": "module_prefill$async_dispatch_52.mlir",
+     "key": "613271265e028a1d8aec"
+    },
+    {
+     "name": "module_prefill$async_dispatch_53.mlir",
+     "key": "e822b4bbd55bbeac37e8"
+    },
+    {
+     "name": "module_prefill$async_dispatch_54.mlir",
+     "key": "92bc1ce7b8fe758cd137"
+    },
+    {
+     "name": "module_prefill$async_dispatch_55.mlir",
+     "key": "a6252b9555c7a674f165"
+    },
+    {
+     "name": "module_prefill$async_dispatch_57.mlir",
+     "key": "d15bd0a682d44429e4d3"
+    },
+    {
+     "name": "module_prefill$async_dispatch_58.mlir",
+     "key": "1672460738f8ce4f15f9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_59.mlir",
+     "key": "651999494b377dfc3681"
+    },
+    {
+     "name": "module_prefill$async_dispatch_6.mlir",
+     "key": "44867d03652d6981ef76"
+    },
+    {
+     "name": "module_prefill$async_dispatch_60.mlir",
+     "key": "e03ecacbf34bfbfbb36f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_62.mlir",
+     "key": "7e8d925db2d3c97461d9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_63.mlir",
+     "key": "126f7d4735253f5f73d2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_64.mlir",
+     "key": "5ded19f8bea874e0f296"
+    },
+    {
+     "name": "module_prefill$async_dispatch_65.mlir",
+     "key": "ab1f8a2497ce2ff0e4b1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_67.mlir",
+     "key": "7af3267412a6cacc2d74"
+    },
+    {
+     "name": "module_prefill$async_dispatch_68.mlir",
+     "key": "81b5a797bcfabace4c93"
+    },
+    {
+     "name": "module_prefill$async_dispatch_69.mlir",
+     "key": "206a9db0bc3b83e0ca6a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_7.mlir",
+     "key": "da0c384e61d793ac694d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_70.mlir",
+     "key": "c0b70b446029bcab120d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_72.mlir",
+     "key": "4480f235f58373da683e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_73.mlir",
+     "key": "79eb58c3141da5271092"
+    },
+    {
+     "name": "module_prefill$async_dispatch_74.mlir",
+     "key": "0fdf19e7372369166f46"
+    },
+    {
+     "name": "module_prefill$async_dispatch_75.mlir",
+     "key": "bb91c9b45f8e7967448d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_77.mlir",
+     "key": "9ac4a3d2e5a7a00d0d90"
+    },
+    {
+     "name": "module_prefill$async_dispatch_78.mlir",
+     "key": "90a4cd810a22f22cf2b6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_79.mlir",
+     "key": "ba0dff8d7f0b6dc24197"
+    },
+    {
+     "name": "module_prefill$async_dispatch_8.mlir",
+     "key": "5cf78a19153b5ec1f874"
+    },
+    {
+     "name": "module_prefill$async_dispatch_80.mlir",
+     "key": "48a93f37f64444353809"
+    },
+    {
+     "name": "module_prefill$async_dispatch_82.mlir",
+     "key": "61c1a30f490c4bdcabd5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_83.mlir",
+     "key": "cb5fc90dc9cd797d2400"
+    },
+    {
+     "name": "module_prefill$async_dispatch_84.mlir",
+     "key": "dcb2fa8b415142921b58"
+    },
+    {
+     "name": "module_prefill$async_dispatch_85.mlir",
+     "key": "7d5a14c0de2d066b2173"
+    },
+    {
+     "name": "module_prefill$async_dispatch_87.mlir",
+     "key": "1840c54044aac3d61672"
+    },
+    {
+     "name": "module_prefill$async_dispatch_88.mlir",
+     "key": "6e3e3885039b6b48c750"
+    },
+    {
+     "name": "module_prefill$async_dispatch_89.mlir",
+     "key": "3808fecdd215e245e6fe"
+    },
+    {
+     "name": "module_prefill$async_dispatch_9.mlir",
+     "key": "7cb4a3e991b09e69c8d5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_90.mlir",
+     "key": "802ea8be4bb1206cd00b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_92.mlir",
+     "key": "4ec001a78e7179f94008"
+    },
+    {
+     "name": "module_prefill$async_dispatch_93.mlir",
+     "key": "5f96f0330d19384d542a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_94.mlir",
+     "key": "e0b385e91f724e7b4e5c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_95.mlir",
+     "key": "ea7d3ba8f36ea41a9ede"
+    },
+    {
+     "name": "module_prefill$async_dispatch_97.mlir",
+     "key": "cddffafbc27a0e870b6f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_98.mlir",
+     "key": "de3ceba54c333da4c4c0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_99.mlir",
+     "key": "8cdc19a8d86c47461f4d"
+    },
+    {
+     "name": "module_prefill_kv$async_dispatch_186.mlir",
+     "key": "1dbcb2095a25a96d7b9b"
+    }
+   ]
   }
  },
  "errors": {
-  "d14542752d0fc8c85684": "build/golden/src/d14542752d0fc8c85684.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "e19954e8aecfe6aee7b6": "build/golden/src/e19954e8aecfe6aee7b6.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "ce2b4bd95de273c84bdc": "build/golden/src/ce2b4bd95de273c84bdc.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "7e9a72da3a1905c5902a": "build/golden/src/7e9a72da3a1905c5902a.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "228d04b3b9b685646668": "build/golden/src/228d04b3b9b685646668.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "9c78a04c164e5d3f8daa": "build/golden/src/9c78a04c164e5d3f8daa.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "8197f1aa99ae8292d045": "build/golden/src/8197f1aa99ae8292d045.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "04071979a48edaadc7bb": "build/golden/src/04071979a48edaadc7bb.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "5c66d068aac51e4935e6": "build/golden/src/5c66d068aac51e4935e6.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "a33d900b7b9478bc5319": "build/golden/src/a33d900b7b9478bc5319.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "bb54218537cd565d15e0": "build/golden/src/bb54218537cd565d15e0.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "574a1cc9b083a70c2b93": "build/golden/src/574a1cc9b083a70c2b93.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "51daad945702eeac5d29": "build/golden/src/51daad945702eeac5d29.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "b54fe4264bacee6c1f94": "build/golden/src/b54fe4264bacee6c1f94.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "00a9cec2a18bd4a6a5cf": "build/golden/src/00a9cec2a18bd4a6a5cf.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "6e0e4823e3167049edb5": "build/golden/src/6e0e4823e3167049edb5.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "f665e06d826d19fc5353": "build/golden/src/f665e06d826d19fc5353.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "39c258621a7006a2bd39": "build/golden/src/39c258621a7006a2bd39.mlir:36:15: error: properties dictionary is missing required attribute: indexing_maps\n        %20 = iree_linalg_ext.attention {indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d4, d3)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d4, d2)>, affine_map<(d0, d1, d2, d3, d4) -> ()>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d4)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2)>]} ins(%14, %15, %16, %cst, %18 : tensor<3x3x64xf32>, tensor<3x256x64xf32>, tensor<3x256x64xf32>, f32, tensor<3x3x256xi1>) outs(%19 : tensor<3x3x64xf32>) {\n              ^",
-  "a4940a67546e5fc722e4": "build/golden/src/a4940a67546e5fc722e4.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "a518b0a691dcc87f0309": "build/golden/src/a518b0a691dcc87f0309.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "18625097bf6312d979e7": "build/golden/src/18625097bf6312d979e7.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "1debae0539ee45240012": "build/golden/src/1debae0539ee45240012.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "87dd4674a71b4d4dc49e": "build/golden/src/87dd4674a71b4d4dc49e.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "2b1adf9c70d5a5cfebf2": "build/golden/src/2b1adf9c70d5a5cfebf2.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "4670f06a7aaa33b9e6c7": "build/golden/src/4670f06a7aaa33b9e6c7.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
-  "a27ce7c1c0766fdb93af": "build/golden/src/a27ce7c1c0766fdb93af.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^"
+  "00a9cec2a18bd4a6a5cf": "compiler/tests/golden/src/00a9cec2a18bd4a6a5cf.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "04071979a48edaadc7bb": "compiler/tests/golden/src/04071979a48edaadc7bb.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "18625097bf6312d979e7": "compiler/tests/golden/src/18625097bf6312d979e7.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "1debae0539ee45240012": "compiler/tests/golden/src/1debae0539ee45240012.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "228d04b3b9b685646668": "compiler/tests/golden/src/228d04b3b9b685646668.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "2b1adf9c70d5a5cfebf2": "compiler/tests/golden/src/2b1adf9c70d5a5cfebf2.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "39c258621a7006a2bd39": "compiler/tests/golden/src/39c258621a7006a2bd39.mlir:36:15: error: properties dictionary is missing required attribute: indexing_maps\n        %20 = iree_linalg_ext.attention {indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d4, d3)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d4, d2)>, affine_map<(d0, d1, d2, d3, d4) -> ()>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d4)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2)>]} ins(%14, %15, %16, %cst, %18 : tensor<3x3x64xf32>, tensor<3x256x64xf32>, tensor<3x256x64xf32>, f32, tensor<3x3x256xi1>) outs(%19 : tensor<3x3x64xf32>) {\n              ^",
+  "4670f06a7aaa33b9e6c7": "compiler/tests/golden/src/4670f06a7aaa33b9e6c7.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "51daad945702eeac5d29": "compiler/tests/golden/src/51daad945702eeac5d29.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "574a1cc9b083a70c2b93": "compiler/tests/golden/src/574a1cc9b083a70c2b93.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "5c66d068aac51e4935e6": "compiler/tests/golden/src/5c66d068aac51e4935e6.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "6e0e4823e3167049edb5": "compiler/tests/golden/src/6e0e4823e3167049edb5.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "7e9a72da3a1905c5902a": "compiler/tests/golden/src/7e9a72da3a1905c5902a.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "8197f1aa99ae8292d045": "compiler/tests/golden/src/8197f1aa99ae8292d045.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "87dd4674a71b4d4dc49e": "compiler/tests/golden/src/87dd4674a71b4d4dc49e.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "9c78a04c164e5d3f8daa": "compiler/tests/golden/src/9c78a04c164e5d3f8daa.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "a27ce7c1c0766fdb93af": "compiler/tests/golden/src/a27ce7c1c0766fdb93af.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "a33d900b7b9478bc5319": "compiler/tests/golden/src/a33d900b7b9478bc5319.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "a4940a67546e5fc722e4": "compiler/tests/golden/src/a4940a67546e5fc722e4.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "a518b0a691dcc87f0309": "compiler/tests/golden/src/a518b0a691dcc87f0309.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "b54fe4264bacee6c1f94": "compiler/tests/golden/src/b54fe4264bacee6c1f94.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "bb54218537cd565d15e0": "compiler/tests/golden/src/bb54218537cd565d15e0.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "ce2b4bd95de273c84bdc": "compiler/tests/golden/src/ce2b4bd95de273c84bdc.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "d14542752d0fc8c85684": "compiler/tests/golden/src/d14542752d0fc8c85684.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "e19954e8aecfe6aee7b6": "compiler/tests/golden/src/e19954e8aecfe6aee7b6.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^",
+  "f665e06d826d19fc5353": "compiler/tests/golden/src/f665e06d826d19fc5353.mlir:2:3: error: failed to run translation of source executable to target executable for backend #hal.executable.target<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>\n  hal.executable.variant public @sa_desc_v1 target(<\"sa\", \"sa-desc-v1\", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 8 : i64, dyn_fields = 2 : i64, max_dynamic = 256 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {\n  ^"
  }
 }

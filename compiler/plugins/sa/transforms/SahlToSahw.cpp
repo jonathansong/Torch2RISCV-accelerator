@@ -74,7 +74,8 @@ bool Lowerer::applyExpertBases() {
   if (blk.empty()) return fail("expert slice in an empty body");
   Operation *first = &blk.front();
   OpBuilder pb(first);
-  sahw::FenceOp::create(pb, loc, int64_t(0));
+  // (the ids are the previous dispatch's: a FENCE; push constants' offsets need none)
+  if (llvm::any_of(expertBases, [](auto &kv) { return !kv.second.pcOff; })) sahw::FenceOp::create(pb, loc, int64_t(0));
   // the scratch: an output-only binding (every use a sahl.store into it or a view of it)
   std::optional<Ddr> scratch;
   auto outputOnly = [&](Value v) {
@@ -104,7 +105,8 @@ bool Lowerer::applyExpertBases() {
   std::map<std::tuple<const void *, int64_t, int64_t>, Value> pOf;
   for (auto &[tagged, eb] : expertBases) {
     auto key = std::make_tuple(eb.idBase.getAsOpaquePointer(), eb.idOff, eb.stride);
-    Value &p = pOf[key];
+    Value pcP = eb.pcOff ? paramFor(*eb.pcOff) : Value();
+    Value &p = eb.pcOff ? pcP : pOf[key];
     if (!p) {
       if (eb.stride <= 0 || eb.maxId * eb.stride >= (int64_t(1) << 31))
         return fail("expert slice: the table's byte offsets beyond 32 bits");
@@ -343,6 +345,10 @@ bool Lowerer::lowerBlock(Block &block) {
     // an f32 push constant (a generalized scale): read by the element-wise op that uses it
     if (auto bc = dyn_cast<arith::BitcastOp>(op); bc && bc.getType().isF32() && linOf(bc.getIn())) continue;
     if (isa<arith::AddIOp, arith::MulIOp>(op) && op->hasAttr("sa.index")) continue;   // (an expanded kernel's count: its Lin used)
+    // (index arithmetic of push constants: a view's size, its Lin read by the view's users)
+    if (isa<arith::AddIOp, arith::MulIOp>(op) && op->getResult(0).getType().isIndex() && linOf(op->getResult(0))) continue;
+    // a clamp of a dynamic length that never takes effect (linOf: read through it by its users)
+    if (isa<arith::MinUIOp, arith::MinSIOp>(op) && linOf(op->getResult(0))) continue;
     if (auto l = dyn_cast<sahl::LoadOp>(op)) {
       bool rawTopkInput = false;
       for (auto topk : block.getOps<sahl::TopkOp>())
@@ -806,8 +812,19 @@ std::optional<Lowerer::Ddr> Lowerer::ddrOf(Value v, bool allowPitch) {
             ++di;
             continue;
           }
-          auto l = linOf(s.getOffsets()[di++]);
-          if (!l || dynElems || l->shift) return fail("dynamic subview"), std::nullopt;
+          Value ov = s.getOffsets()[di++];
+          auto l = linOf(ov);
+          if (!l || dynElems) return fail("dynamic subview"), std::nullopt;
+          if (l->shift) {
+            // a dynamic length over 2^k (the packed K cache's group at T / 16): exact
+            // as the runtime pads attention lengths to a multiple of 16
+            // (sa_llm_attention_len, pad = D = 16), so ((T mul) >> k) str = T (mul str / 2^k)
+            const int64_t ms = l->mul * str;
+            if (!isDynamicLength(ov) || l->isConst() || l->shift > 4 || ms % (int64_t(1) << l->shift))
+              return fail("dynamic subview"), std::nullopt;
+            dynElems = Lin{l->ord, ms >> l->shift, 0, l->add * str};
+            continue;
+          }
           if (l->isConst()) {
             elem += l->add * str;
           } else {
@@ -845,8 +862,26 @@ std::optional<Lowerer::Ddr> Lowerer::ddrOf(Value v, bool allowPitch) {
     uint32_t es = esize(r.et);
     if (!es) return fail("DDR element type"), std::nullopt;
     if (expert && dynElems) return fail("DDR view at an expert id and a push constant"), std::nullopt;
-    if (dynElems) {                                // the base: the binding + the push constant's bytes
-      if (!off.isConst()) return fail("dynamic subview of a binding at a dynamic offset"), std::nullopt;
+    if (dynElems && !off.isConst()) {
+      // the binding at one push constant's offset (its BASE), the view at another's:
+      // a BASE tagged with the second as a PARAM added to each DMA's address
+      Lin pc{dynElems->ord, dynElems->mul * es, 0, dynElems->add * es};
+      if (pc.mul % 16 || pc.add % 16) return fail("dynamic subview not 16-byte aligned"), std::nullopt;
+      if (expert) return fail("DDR view at an expert id and two push constants"), std::nullopt;
+      Value real = baseFor(int(sub.getBinding().getZExtValue()), off);
+      Value &tagged = pcTagged[{real.getAsOpaquePointer(), pc}];
+      if (!tagged) {
+        auto b = real.getDefiningOp<sahw::BaseOp>();
+        tagged = sahw::BaseOp::create(regB, loc, regB.getType<sahw::BaseType>(), b.getBinding(), b.getConstant(),
+                                      b.getMul(), b.getShift(), b.getAdd(), IntegerAttr());
+        ExpertBase eb;
+        eb.real = real;
+        eb.pcOff = pc;
+        expertBases[tagged] = eb;
+      }
+      r.base = tagged;
+      r.off = elem * es;
+    } else if (dynElems) {                         // the base: the binding + the push constant's bytes
       Lin b{dynElems->ord, dynElems->mul * es, 0, dynElems->add * es + off.add};
       if (b.mul % 8 || b.add % 8) return fail("dynamic subview not 8-byte aligned"), std::nullopt;
       r.base = baseFor(int(sub.getBinding().getZExtValue()), b);
@@ -1219,8 +1254,13 @@ bool Lowerer::gemv(sahl::GemvOp g) {
   if (mrows > 1) {
     auto ct = cast<MemRefType>(g.getAcc().getType());
     const int64_t S = cast<MemRefType>(g.getW().getType()).getDimSize(0);
-    if (!xt.hasStaticShape() || !xt.getLayout().isIdentity() || x->n != xt.getNumElements() ||
-        ct.getNumElements() != mrows * S * d)
+    // (x: rows of a buffer, contiguous: a view of the packed K cache's q rows, expandAttnLayer)
+    SmallVector<int64_t> xs;
+    int64_t xo;
+    const bool xRows = !xt.getLayout().isIdentity() && succeeded(xt.getStridesAndOffset(xs, xo)) &&
+                       xs[1] == 1 && xs[0] == xt.getDimSize(1);
+    if (!xt.hasStaticShape() || (!xt.getLayout().isIdentity() && !xRows) ||
+        (!xRows && x->n != xt.getNumElements()) || ct.getNumElements() != mrows * S * d)
       return fail("gemv: two rows of x (x [M, K] contiguous, acc [M S, D] or [M, S, D])");
     if (ct.getRank() == 3) {
       SmallVector<int64_t> st;
@@ -1271,6 +1311,14 @@ bool Lowerer::gemv(sahl::GemvOp g) {
     if (rpitch) ld.setGemvRpitch(rpitch);
   }
   advanced(ld, adv);
+  // (sa.advance_acc = j: the results too, strides[j] ACC words a pass: the packed K
+  // cache's scores, expandAttnLayer)
+  if (auto a = g->getAttrOfType<IntegerAttr>("sa.advance_acc")) {
+    if (!adv || size_t(a.getInt()) >= loopParams.size()) return fail("gemv: sa.advance_acc outside a sahl.loop");
+    ld.getDynMutable().append(loopParams[a.getInt()]);
+    ld.setDynFields(ArrayRef<int32_t>{::sa::DYN_DMA_DDR, ::sa::DYN_DMA_LADDR});
+    ld.setDynAdd(ArrayRef<bool>{true, true});
+  }
   return true;
 }
 

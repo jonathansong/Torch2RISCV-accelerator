@@ -2080,7 +2080,7 @@ bool expandAttention(sahl::KernelOp k, AttnPlan p, const ::sa::Layout &lay, int6
 // interleave false (SaCodegen's retry after ACC full, tile_shrink > 0): one set of the
 // heads' buffers, each head's post right after its scores (in order, less ACC).
 bool expandAttnLayer(sahl::KernelOp k, AttnLayerPlan p, const ::sa::Layout &lay, int64_t d, int64_t attnBlock,
-                     int64_t maxDyn, bool interleave) {
+                     int64_t maxDyn, bool interleave, int64_t gemvMr, bool gemvRpitch) {
   const int64_t npar = interleave ? 2 : 1;
   const int64_t H = p.H, G = p.G, K = p.hd, sb = lay.sbank, nt = K / d;
   if (K % d || G > d || 2 * K > sb) return notExpanded(k, __LINE__);
@@ -2109,10 +2109,15 @@ bool expandAttnLayer(sahl::KernelOp k, AttnLayerPlan p, const ::sa::Layout &lay,
   const bool shared = d % G == 0 || H * G <= d;
   const int64_t nA = shared ? (H * G + d - 1) / d : H, aRows = shared ? std::min<int64_t>(d, H * G) : G;
   const bool whole = qWords + nA * K + (pInBank1 ? 0 : rowWordsU) <= sb && rawWords <= sb && (aRows + d) * K / d <= sb;
-  const int64_t tb = nb * d, blocks = maxDyn / tb + 1, rowElems = whole ? maxDyn : blocks * tb;
-  // p's row: the untiled form as above; the tiled form in bank 0 after the A tiles (K words each)
-  const int64_t pAt = whole ? (pInBank1 ? sb + rawWords : nA * K) : nA * K;
-  if (!whole && qWords + pAt + (rowElems + d - 1) / d > sb) return notExpanded(k, __LINE__);
+  // (the packed K cache: the scores of 8 groups, 8 D keys, a GEMV pass; its rows that long)
+  const int64_t kpPass = 8 * d, kpRow = (maxDyn + kpPass - 1) / kpPass * kpPass, kpX = H * G * K / d;
+  const int64_t tb = nb * d, blocks = maxDyn / tb + 1,
+                rowElems = p.kPacked ? kpRow : whole ? maxDyn : blocks * tb;
+  // p's row: the untiled form as above; the tiled form in bank 0 after the A tiles (K words
+  // each); the packed K cache's after the int8 q rows
+  const int64_t pAt = p.kPacked ? kpX : whole ? (pInBank1 ? sb + rawWords : nA * K) : nA * K;
+  if (p.kPacked && ((H * G * K) % d || kpX + kpRow / d > sb)) return notExpanded(k, __LINE__);
+  if (!p.kPacked && !whole && qWords + pAt + (rowElems + d - 1) / d > sb) return notExpanded(k, __LINE__);
 
   Expander e{OpBuilder(k), k.getLoc(), d};
   MLIRContext *ctx = k.getContext();
@@ -2131,7 +2136,9 @@ bool expandAttnLayer(sahl::KernelOp k, AttnLayerPlan p, const ::sa::Layout &lay,
   {
     const int64_t hbMax = nb > 1 && (tb / 2) * K >= 8192 ? tb / 2 : tb;
     auto c = sahl::ClaimSpadOp::create(
-        e.b, e.loc, whole ? sb + rawWords + (pInBank1 ? rowWordsU : 0) : sb + std::max<int64_t>(2 * K, hbMax * K / d));
+        e.b, e.loc, p.kPacked ? kpX + kpRow / d
+                    : whole   ? sb + rawWords + (pInBank1 ? rowWordsU : 0)
+                              : sb + std::max<int64_t>(2 * K, hbMax * K / d));
     c->setAttr("sa.relative", e.b.getUnitAttr());
   }
   auto placedA = [&](ArrayRef<int64_t> shape, int64_t word) {
@@ -2201,6 +2208,20 @@ bool expandAttnLayer(sahl::KernelOp k, AttnLayerPlan p, const ::sa::Layout &lay,
       io.replaceAllUsesWith(linalg::IndexOp::create(ib, io.getLoc(), 0).getResult());
       io.erase();
     });
+    // x % c + (x / c) c -> x (the packed K cache's key index, [T / D, D] collapsed by IREE)
+    g1.walk([&](arith::AddIOp a) {
+      for (int i = 0; i < 2; ++i) {
+        auto rem = a->getOperand(i).getDefiningOp<arith::RemSIOp>();
+        auto mul = a->getOperand(1 - i).getDefiningOp<arith::MulIOp>();
+        auto div = mul ? mul.getLhs().getDefiningOp<arith::DivSIOp>() : arith::DivSIOp();
+        if (!rem || !div) continue;
+        auto c0 = getConstantIntValue(rem.getRhs()), c1 = getConstantIntValue(div.getRhs()),
+             c2 = getConstantIntValue(mul.getRhs());
+        if (rem.getLhs() != div.getLhs() || !c0 || !c1 || !c2 || *c0 != *c1 || *c1 != *c2 || *c0 <= 0) continue;
+        a.replaceAllUsesWith(rem.getLhs());
+        return;
+      }
+    });
     return ok;
   };
   auto scalar = [&](Value init) {
@@ -2249,6 +2270,59 @@ bool expandAttnLayer(sahl::KernelOp k, AttnLayerPlan p, const ::sa::Layout &lay,
     return ok;
   };
 
+  if (p.kPacked) {
+    // q . K^T on the GEMV unit (docs/long_context_attention.md §6): x the int8 q rows (all
+    // heads', SPAD_A word 0), the weight strips head b's packed groups [T / D, hd, D], 8 a
+    // command (8 D keys). Per head a LOOP_END of ceil(T / 8 D) passes (the strips 8 groups on
+    // in DDR, the scores 8 words on in ACC), mr rows of x a command (GEMV_MR, the rows' scores
+    // a row pitch apart: CAPS bit 29); the head's G rows of int32 scores [G, T, D] by its
+    // parity in ACC bank 0 / 1. Then the previous head's rows' post while the loop's commands
+    // run (as the untiled form; the last pass's keys past T: whatever, masked by the post).
+    const int64_t mr = std::max<int64_t>(1, std::min<int64_t>(gemvRpitch ? gemvMr : 1, G)), nS = kpRow / d;
+    Value xq = placedA({H * G, K}, 0);
+    sahl::StripOp::create(e.b, e.loc,
+                          memref::CollapseShapeOp::create(e.b, e.loc, p.q, SmallVector<ReassociationIndices>{{0, 1}, {2}}),
+                          xq)
+        ->setAttr("sa.packed", e.b.getUnitAttr());
+    // ceil(T / 8 D) (as the T loops' block count)
+    const int64_t lgP = int64_t(llvm::Log2_64(uint64_t(kpPass)));
+    if (lgP + int64_t(llvm::Log2_64(uint64_t(Mp))) > 15) return notExpanded(k, __LINE__);
+    auto mulP = arith::MulIOp::create(e.b, e.loc, p.tK, arith::ConstantIndexOp::create(e.b, e.loc, Mp - 1));
+    mulP->setAttr("sa.index", e.b.getUnitAttr());
+    Value shP = arith::ShRUIOp::create(e.b, e.loc, mulP,
+                                       arith::ConstantIndexOp::create(e.b, e.loc, lgP + int64_t(llvm::Log2_64(uint64_t(Mp)))));
+    auto passes = arith::AddIOp::create(e.b, e.loc, shP, arith::ConstantIndexOp::create(e.b, e.loc, 1));
+    passes->setAttr("sa.index", e.b.getUnitAttr());
+    Value rows[2];
+    for (int64_t par = 0; par < npar; ++par) {
+      rows[par] = e.alloc({G, nS, d}, i32, "acc", "");
+      sahl::ReserveOp::create(e.b, e.loc, rows[par], false)->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(par));
+    }
+    for (int64_t b = 0; b <= H; ++b) {
+      if (b < H) {
+        auto lp = sahl::LoopOp::create(e.b, e.loc, kpRow / kpPass, ArrayRef<int64_t>{8 * K * d, 8}, passes);
+        OpBuilder::InsertionGuard guard(e.b);
+        e.b.setInsertionPointToEnd(&lp.getBody().emplaceBlock());
+        Value w = view(p.kCache, {b, 0, 0, 0}, {ix(1), ix(8), ix(K), ix(d)}, {8, K, d});
+        for (int64_t g0 = 0; g0 < G; g0 += mr) {
+          const int64_t n = std::min<int64_t>(mr, G - g0);
+          auto gv = sahl::GemvOp::create(e.b, e.loc, e.sub(xq, {b * G + g0, 0}, {n, K}), w,
+                                         e.sub(rows[b % npar], {g0, 0, 0}, {n, 8, d}), false);
+          gv->setAttr("sa.advance", e.b.getI64IntegerAttr(0));
+          gv->setAttr("sa.advance_acc", e.b.getI64IntegerAttr(1));
+        }
+      }
+      const int64_t pb = interleave ? b - 1 : b;
+      if (pb >= 0 && pb < H)
+        for (int64_t g = 0; g < G; ++g) {
+          Value row = memref::CollapseShapeOp::create(e.b, e.loc, e.sub(rows[pb % npar], {g, 0, 0}, {1, nS, d}),
+                                                      SmallVector<ReassociationIndices>{{0, 1, 2}});
+          if (!post(pb, g, row, interleave ? pb & 1 : -1)) return notExpanded(k, __LINE__);
+        }
+    }
+    eraseKernel(k);
+    return true;
+  }
   // the A tiles (§8.22 step b): D query rows of q each (int32 in ACC: one VE copy to int8)
   // as rows of staging in bank 1, transposed into the [K, D] form after them, each D x D
   // block transposed into the A form (bank 0, K words a tile). One EX a head with its
@@ -2410,7 +2484,9 @@ bool expandAttnChunkBlocked(sahl::KernelOp k, AttnChunkPlan c, const ::sa::Layou
   if (failed(cast<MemRefType>(p0.kCache.getType()).getStridesAndOffset(kst, koff)) || ShapedType::isDynamic(kst[0]) ||
       failed(vt.getStridesAndOffset(vst, voff)) || ShapedType::isDynamic(vst[vt.getRank() - 3]))
     return notExpanded(k, __LINE__);
-  const int64_t rowPitch = kst[0];                    // (bytes between K's rows of T)
+  // (bytes between K's rows of T; the packed K cache's groups: hd D bytes a group of D keys)
+  const int64_t rowPitch = p0.kPacked ? K : kst[0];
+  if (p0.kPacked && tb % d) return notExpanded(k, __LINE__);
   Expander e{OpBuilder(k), k.getLoc(), d};
   MLIRContext *ctx = k.getContext();
   Type f32 = Float32Type::get(ctx), i8 = IntegerType::get(ctx, 8), i32 = IntegerType::get(ctx, 32);
@@ -2602,6 +2678,14 @@ bool expandAttnChunkBlocked(sahl::KernelOp k, AttnChunkPlan c, const ::sa::Layou
     });
   };
   auto kBlock = [&](int64_t b, int64_t adv) {          // head b's block of K rows -> its tiles (SPAD_B bank 0)
+    if (p0.kPacked) {
+      // the packed K cache: the block's Tb / D groups are its tiles, loaded as they are
+      // (docs/long_context_attention.md §6: no transpose)
+      Value kv = view(p0.kCache, {b, 0, 0, 0}, {ix(1), ix(tb / d), ix(K), ix(d)}, {tb / d, K, d});
+      Value kt = placedB({tb / d, K, d}, 0);
+      sahl::LoadOp::create(e.b, e.loc, kv, kt)->setAttr("sa.advance", e.b.getI64IntegerAttr(adv));
+      return kt;
+    }
     Value kv = cast<MemRefType>(p0.kCache.getType()).getRank() == 3
                    ? view(p0.kCache, {0, b, 0}, {ix(tb), ix(1), ix(K)}, {tb, K})
                    : view(p0.kCache, {0, 0}, {ix(tb), ix(K)}, {tb, K});
@@ -2766,12 +2850,12 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
       }
       if (k.getKind() == "attn_layer") {
         for (Operation &o : k.getBody().front()) {
-          auto bm = dyn_cast<linalg::BatchMatmulOp>(&o);
+          auto bm = dyn_cast<linalg::LinalgOp>(&o);
           if (!bm || !o.hasAttr("sahl.anchor")) continue;
           KernelMatcher km(cfg);
           if (!km.matchAttnLayer(bm) ||
               !expandAttnLayer(k, km.attnLayers[bm.getOperation()], lay, cfg.d, cfg.attnBlock, cfg.maxDynamic,
-                               /*interleave=*/cfg.tileShrink == 0))
+                               /*interleave=*/cfg.tileShrink == 0, cfg.gemvMr, cfg.gemvRpitch != 0))
             notExpanded(k, __LINE__);
           break;
         }
