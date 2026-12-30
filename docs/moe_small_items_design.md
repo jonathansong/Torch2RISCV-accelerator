@@ -1,0 +1,297 @@
+# MoE decode: the Top-k calls and one kernel over a layer's experts
+
+Design of `future_work.md` §5 item 3, "the MoE small items", for Granite-3.1-1B-A400M
+(24 layers, Top-8 of 32 experts, I = 512) on the v3.1 overlay (128 B / cycle GEMV,
+128 KiB core local memory). It replaces the estimates of
+[`moe_native_lowering_design.md`](moe_native_lowering_design.md) §22, which were made at
+64 B / cycle.
+
+## 1. Summary
+
+A Granite decode step takes 77.6 ms on the board (v3.1, 12.9 tok/s). Two items
+target it, and neither changes the hardware.
+
+| Item | Today, per step | Proposal | Expected |
+|---|---|---|---|
+| **T: the Top-k calls** | 24 calls, 8.1 ms of device time: 33.8k cycles each, 25 cycles per instruction (the code runs from DDR) | T1: the Top-k code in the core's local memory; T2 (optional): the calls inside the step's batch | T1 about 6 ms, T2 about 1 ms |
+| **K: one kernel over a layer's k experts** | 17 dispatches per layer, 163k cycles: 62% of the weight-stream rate | one dispatch per layer; the buffers alternate between experts and the command order is pipelined, so the GEMV unit streams without gaps; the combine goes into the downs | 8–10 ms (floor 12 ms) |
+
+Together they would take the step from 77.6 ms to about 60–64 ms, a speed-up of
+1.2–1.3×.
+
+The name "router + Top-k in one program" in `future_work.md` assumed the router's
+dispatch boundary was what cost the time. The measurements below show otherwise:
+- the code fetch from DDR costs most;
+- the split of the batch around each call costs about 1 ms per step;
+- the router itself is 622 cycles per layer.
+
+Merging the router into the Top-k program is therefore not pursued (§2.4).
+
+## 2. Where a Granite decode step goes
+
+### 2.1 On the board
+
+The source is v3.1's `profile 40 --prompt 32 --batch`:
+`build/deploy_moe_granite24q_v31/results/d967bac/.../profile_batch/perf.csv`, over
+39 steps.
+
+| Part | Per step | Wall |
+|---|---|---:|
+| 25 descriptor lists (the step is split at each Top-k call) | 6.18 M cycles of device time | 62.4 ms |
+| 24 Top-8 calls (`main$async_dispatch_21_topk_1x32xf32`, RISC-V code) | 812k cycles: 33.8k per call; 1,364 instructions retired per call (24.8 cycles per instruction) | 8.7 ms |
+| the rest of the runtime (embedding, logits, host) | | 6.5 ms |
+| **step** | | **77.6 ms** |
+
+Each list costs about 25 µs of host time beyond its device time, and each call
+about 23 µs: about 1.1 ms per step for the 24 splits.
+
+### 2.2 The model
+
+The trace comes from 2 layers of Granite: the export `build/moe/granite/l2` (2026-10)
+recompiled with today's compiler into `build/moe/granite/l2_v314`, then traced on the
+sim (`build/perfmodel/granite_l2.trace`). `compiler/tests/moe_kexpert_whatif.py`
+models it with `qwen3g_cal.json` and `--gemv-ports 8` (128 B / cycle).
+
+One layer is 232.2k cycles:
+- the experts, 163.1k (70%);
+- attention, norms, router and softmax, 69.0k.
+
+Scaled to 24 layers plus the embedding and classifier, the model gives 6.07 M cycles
+against the board's 6.18 M (−1.8%). The model is close enough to rank the options.
+
+The experts of one layer, one dispatch at a time:
+
+| Dispatch (one call) | Cycles | Weights | Stream at 128 B / cycle | Rate |
+|---|---:|---:|---:|---:|
+| gate / up of an expert (×8) | 13,271 | 1.05 MB | 8,192 | 62% |
+| down of an expert (×8) | 6,568 | 0.52 MB | 4,096 | 62% |
+| combine (8 terms + residual) | 4,835 | | | |
+| **layer** | **163,120** | 12.6 MB | 98,304 | 60% |
+
+Where the 5.1k cycles of a gate / up go beyond its stream:
+- **command starts**: its 16 GEMV loads of 64 KB cost 585 cycles each against 512 of
+  streaming, 1,170 in all;
+- **the id prologue**: LD the id, VE × N·K, ST, FENCE, LDPARAM: 218 cycles, once per
+  dispatch;
+- **the row scales**: two loads of 256 B per 128 KB chunk (81 cycles each), on the
+  same LD engine as the weights: 1,300 cycles;
+- **the tail**: after the last weight load, the gating of the last chunk, the amax
+  and the int8 output: 1,900 cycles with nothing to overlap them.
+
+A down has the same shape at half the size, and its dequantization and ST are
+partly exposed per chunk. The combine is fully serial: 9 loads of 4 KB, 8 VE adds
+and an ST.
+
+At 64 B / cycle the same tails were 23% of a gate / up's stream (§22 there). At
+128 B / cycle the stream halved, so the fixed costs weigh twice as much.
+
+## 3. K: one kernel over a layer's experts
+
+### 3.1 What the model says about the options
+
+Layer 0's experts, per layer and per step of 24 layers:
+
+| Schedule | Cycles per layer | Saved per step |
+|---|---:|---:|
+| separate dispatches (today) | 163,120 | |
+| one list, the id prologue once | 158,336 | 1.2 ms |
+| the same, without any FENCE | 158,262 | 1.2 ms |
+| the same, issued out of order (perf_model's H2, window 64) | 149,405 | 3.3 ms |
+| floor: the LD engine's busy time, today's loads | 134,754 | 6.8 ms |
+| floor: the GEMV commands back to back | 112,832 | 12.1 ms |
+| floor: the weight stream | 98,304 | 15.6 ms |
+
+- **Merging the dispatches alone gives little.** One list, or even one list without
+  fences, saves only the 15 extra id prologues.
+- **Hardware out-of-order issue would recover only a quarter of the gap.** The H2
+  model keeps today's address conflicts, and consecutive experts reuse the same
+  scratchpad and ACC buffers, so they serialize anyway.
+
+The gain comes from what the compiler decides:
+- which buffer each expert uses;
+- the order of the commands;
+- how many loads each expert needs.
+
+Under in-order issue, the command order is the schedule. This is a compiler and
+architecture question of the kind the research priority asks for: on this
+machine, a compiler schedule can do what out-of-order hardware cannot.
+
+**Target.** The LD engine is the critical resource. Today's loads are 134.8k cycles
+per layer. Two changes remove about 10k of them:
+- one load of 4 KB per expert for its row scales, instead of 16 loads of 256 B;
+- no combine loads, since the terms are accumulated on chip.
+
+The VE has 60.8k cycles of work per layer, so it fits under the stream. The
+target is **120–130k cycles per layer**:
+- saves 33–43k per layer, 8–10 ms per step;
+- the floor of back-to-back GEMV commands, 12.1 ms, bounds it.
+
+### 3.2 Region
+
+`FormMoeRegions` gets a mode, `--iree-sa-moe-fuse-experts` (off until accepted, like
+the other fusions). From each Top-k anchor, it forms one dispatch region that holds:
+- the softmax of the k selected values (today 2 dispatches, 827 cycles per layer);
+- the k experts' gate / up, SwiGLU, amax and int8;
+- their downs with dequantization and the weight w_j;
+- the sum of the k terms and the residual.
+
+`iree-sa-isolate-moe-experts` is not run in this mode. It exists because IREE fused
+the 8 down epilogues and their sum into one dispatch of 30 bindings
+(`moe_native_lowering_design.md` §23): each expert's intermediate was a separate
+tensor. Inside the region the intermediates are internal, and the bindings are the
+tables and vectors:
+
+- x_q and its scale;
+- the k values and k ids;
+- W_gu and s_gu;
+- W_d and s_d;
+- the residual;
+- the output.
+
+That is about 10 of the 15 BASE registers.
+
+### 3.3 Kernel `moe_experts`
+
+The kernel is composed from today's pieces: `expandFfn`'s chunk loop and the linear
+kernel. It differs from them in four places.
+
+1. **Ids to offsets, once.**
+   - LD the k ids. VE multiplies them by N·K for each weight table (the exact f32
+     product of `moe_native_lowering_design.md` §6.2, checked at compile time).
+   - ST 2k words into a scratch word area, then one FENCE.
+   - Before each expert's commands, LDPARAMs load that expert's offsets into PARAM
+     registers. The scales use LDPARAM's `mul` directly.
+   - LDPARAM reads DDR when the descriptor is fetched, and the dynamic slots are
+     applied at fetch. A PARAM can therefore be reused for the next expert as soon
+     as the previous expert's commands have been fetched: no more than two experts'
+     PARAMs are needed at once. To confirm in `sa_cmdfetch.v`'s test (§6).
+2. **Row scales in one load per expert and table** (4 KB for gate / up), held in
+   the scratchpad for the expert's chunks.
+3. **The terms accumulated on chip.** Each down's epilogue adds w_j · y_j into an
+   f32 vector that stays in the scratchpad, in the same order as today's combine
+   (term 0 first, the residual last). The f32 sums are then the same, and the
+   logits are byte-equal with the split form. There is one ST per layer.
+4. **The schedule** (stage K2). In GEMV order the stream is G0, G1, D0, G2, D1, …,
+   G7, D6, D7 (G: gate / up, D: down).
+   - Expert j's tail (gating of its last chunk, amax, int8 h_q) is issued on the VE
+     between expert j + 1's first weight loads.
+   - D_j's dequantization and accumulation runs under G_{j+2}.
+   - Buffers alternate by expert parity:
+     - two h_q buffers;
+     - the gate / up chunk outputs in alternating ACC halves;
+     - two scale areas.
+
+     Consecutive experts therefore have no address conflict.
+   - The x the GEMV unit holds switches between the layer input (K = 1024) and h_q
+     (K = 512) at each G / D boundary: a reload of 1 KB or 0.5 KB, small next to an
+     expert.
+
+   The schedule is first written by hand in the kernel generator for this pattern.
+   A general interleaver of two command streams at `sahw` level, which the dense
+   path could reuse, is left for later.
+
+**Front end.** About 1,600 descriptors per layer at today's per-command fetch cost,
+about 10% of the layer's time, issued ahead of the engines. The model checks it.
+
+**Two sequences** (MR = 2): rows that pick different experts are out of scope here.
+Each row keeps its own k experts.
+
+## 4. T: the Top-k calls
+
+### 4.1 Why a call costs 33.8k cycles
+
+`buildRawTopk` (`SahwToRiscv.cpp`) costs 1,364 instructions per call for 32 scores
+and k = 8:
+- a load, a key and a compare per score;
+- an insertion into a sorted list of 8 in the stack for each score that beats the
+  8th;
+- 16 output stores.
+
+The code is an `rv_only` export with code embedded in the executable. `sa_loader.c`
+copies embedded code into the local memory only when `SA_RV=embedded`. Granite runs
+without `SA_RV`, so its Top-k runs from DDR at about 25 cycles per instruction.
+
+### 4.2 T1: the code in the local memory
+
+- **Change.** An export whose code is required (`rv_only`) is placed in the local
+  memory whatever `SA_RV` says, when the overlay has one and the code fits. Granite's
+  Top-k is a few hundred bytes.
+- **Expected.** From the local memory, the core runs at 4.3 cycles per 32-bit
+  instruction and 3.8 per 16-bit one (`local_memory_t1.md`).
+  - The 1,364 instructions take about 5.5k cycles.
+  - The 32 score loads and 16 stores still go to DDR through HPC1. The scores come
+    from the router's ST: the cost depends on how `sa_rv_ldparam` reads on the board
+    (to measure).
+  - Estimate: 6–10k cycles per call against 33.8k; 5.7–6.7 ms per step.
+- **Runtime only.** The dense models have no `rv_only` exports and are unchanged.
+
+### 4.3 T2: the calls inside the batch (optional)
+
+Today `sa_rv_call` flushes the batch, so the 24 calls split a step into 25 lists,
+and each split costs the host about 48 µs.
+
+The fix: the runtime appends the call to the step's batch as an item, and rt_fw
+runs the lists and calls of one ring entry in order. rvsched's tables already hold
+such items (`rvsched.h`, `RVS_CALL`); a new ring entry type would use the same item
+loop without the decode loop.
+
+- **Gain:** about 1 ms per step (25 ring entries to 1).
+- **Cost:** a new rt_fw version, plus the sim transport and the runtime.
+- **Decision:** after T1 and K are measured. The same mechanism is what item 5
+  (device-side argmax and Top-k sampling) needs, which may decide it.
+
+### 4.4 Router + Top-k in one program: not pursued
+
+A program that issued the router's GEMV and then ran the Top-k would save only the
+router's dispatch (622 cycles per layer). The scores still have to go from the ACC
+through an ST to DDR before the core can read them. After T2 the transition from
+list to call is inside one ring entry anyway.
+
+A Top-k on the VE instead of the core would need the index-carrying max reduction of
+item 5 (RTL). It is noted there.
+
+## 5. Stages
+
+| Stage | Content | Acceptance |
+|---|---|---|
+| **T1** | `rv_only` code in the local memory (`sa_loader.c`) | Board: Granite `llm --decode-only` 28 / 28 bit-exact with the sim; the Top-k cycles per call and the step (`profile 40 --prompt 32 --batch`) against v3.1's 33.8k / 77.6 ms; one dense model's `llm` unchanged |
+| **K0** | The what-if of the scheduled kernel: the command stream of §3.3 built from the trace's commands, with renamed buffers, the G / D order, the combine folded and the scale loads batched, modeled | ≥ 25k cycles saved per layer (≥ 6 ms per step), else stop at K1's merge |
+| **K1** | The region (§3.2) and the kernel without the schedule (experts one after another, the terms accumulated on chip, the scales in one load) | `dispatch_check` of the new executable at T = 16, 32, 48, 64 and `--pos 0`; the Granite 2-layer logits byte-equal with the split build on the sim; golden: a new case, the other cases unchanged; lit tests for the region and the kernel |
+| **K2** | The schedule (§3.3 item 4) | The same bit-exactness; the model on the new trace within 5% of K0's prediction |
+| **K3** | The board: `granite24q` recompiled (no new export) | 28 / 28 bit-exact with the sim; the profile against T1's; then the mode on by default |
+| **T2** | Optional (§4.3) | Decided after K3 |
+
+All of T and K are compiler and runtime work: no new export, no new bitstream.
+Release v3.2 follows once item 6 (MoE prefill) is on the board too (`future_work.md` §5).
+
+## 6. Risks and open questions
+
+- **LDPARAM at fetch.** The plan assumes a PARAM can be overwritten as soon as its
+  users have been fetched (§3.3 item 1).
+  - Confirm in `sa_cmdfetch.v`'s testbench, or keep a PARAM per expert and table.
+    The latter needs 4 per expert in flight, more than the 8 registers allow for
+    two experts beside the loop PARAMs.
+  - Each LDPARAM also stalls the fetch for one DDR read. It is hidden while the
+    engines' queues are full, which the model checks.
+- **ACC and scratchpad room** for two experts at once: two gate / up chunk outputs,
+  two h_q (0.5 KB each), two scale areas (4 KB), and the f32 accumulator (4 KB).
+  The allocation is checked at K1. If it does not fit, the scales go back to one
+  load per chunk (about 1k cycles per expert).
+- **Bit-exactness of the sum.** The order of the f32 adds must be today's combine's.
+  If IREE's combine sums in another order (a tree), the kernel follows that order.
+- **The model's accuracy.** The model is 1.8% under the board for the whole step,
+  but it was never checked on a kernel scheduled like K2. K2's trace and K3's board
+  run check it.
+- **The local memory's room** (T1): the Top-k code competes only with code placed
+  under `SA_RV=embedded`. Granite does not use that.
+
+## 7. Reproduction
+
+```
+compiler/scripts/moe_granite_l2_trace.sh   # IREE_BUILD set: the Oct export recompiled, the RISC-V image, the sim trace
+python3 compiler/tests/moe_kexpert_whatif.py --trace build/perfmodel/granite_l2.trace \
+    --cal build/perfmodel/qwen3g_cal.json --gemv-ports 8
+```
+
+The board numbers of §2.1 are from
+`build/deploy_moe_granite24q_v31/results/d967bac/moe_granite24q_v31/d16_100mhz_w128_p6_gemv_np4_pcpi/profile_batch/perf.csv`.

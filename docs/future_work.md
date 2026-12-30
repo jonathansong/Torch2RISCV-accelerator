@@ -36,8 +36,8 @@ gain, cost and first step, and proposes an order (§5).
 | ~~250 MHz read bridge + 128 B / cycle GEMV~~ (§1.5) | **done 2026-12-22**: decode ×1.36–1.80 on the board (model ×1.39–1.75), logits unchanged | | §1.5 |
 | ~~Multi-row GEMV (two sequences per step)~~ | **done 2026-12-27**: `decode2` 1.43–1.69× one sequence's tokens/s; MR = 4 estimated at 2.0–2.9× but does not fit the LUTs | | [`multirow_gemv_design.md`](multirow_gemv_design.md) |
 | ~~W4A8 weights~~ | **not planned** (2026-12-27); was decode ×1.48 (Qwen3, model) | | §1.1 |
-| **MoE: one kernel over a layer's k experts** | up to about 18% of a Granite decode step | 1–2 weeks | [`moe_native_lowering_design.md`](moe_native_lowering_design.md) §22, §24 |
-| **MoE: router + Top-k in one RISC-V program** | up to 8.8% of a Granite step (24 Top-8 calls, 0.38 ms each) | days | same, §25 |
+| **MoE: one kernel over a layer's k experts** | 8–10 ms of Granite's 77.6 ms decode step at 128 B / cycle (floor 12 ms; 2026-12-31) | 1–2 weeks | [`moe_small_items_design.md`](moe_small_items_design.md) §3 |
+| **MoE: the Top-k calls** | 24 calls, 8.1 ms of the step, the code fetched from DDR: in the local memory about 6 ms less | days | [`moe_small_items_design.md`](moe_small_items_design.md) §4 |
 | ~~PicoRV32 instruction memory~~ | **done 2026-12-27** (128 KiB UltraRAM): plan A within 2–19% of the lists, from 20–101% | | [`local_memory_t1.md`](local_memory_t1.md) |
 | Index-carrying max reduction (argmax on the accelerator) | the core's per-row argmax scan, 1–2 ms per step in plan B, growing with the rows | days (RTL + compiler) | [`riscv_backend_design.md`](riscv_backend_design.md) §7.1, §7.3 |
 | H2 / LD command pipelining | ×1.04–1.05 alone (before stage 4; rerun on its traces, §1.4) | medium | `generality_implementation_plan.md` §17.6 |
@@ -576,8 +576,11 @@ multi-row GEMV). W4A8 is not planned.
      on the sim and the board for SmolLM2, Gemma, Qwen3 and Llama, E / R / L pass.
      Decode at the largest T on the board: 1.42× (SmolLM2), 1.09× (Gemma, T = 512),
      1.79× (Qwen3: 239.4 → 133.8 ms; 126.9 with MR = 2), 1.17× (Llama).
-3. **The MoE small items**: router + Top-k in one program, then the k-expert
-   kernel. About a quarter faster for Granite, with no hardware change.
+3. **The MoE small items**: designed 2026-12-31 in
+   [`moe_small_items_design.md`](moe_small_items_design.md): the Top-k code in the core's
+   local memory (T1), then one kernel over a layer's k experts with a pipelined command
+   order (K0–K3). Expected 77.6 → about 60–64 ms per Granite step, no hardware change.
+   Merging the router into the Top-k program is not pursued (§4.4 there).
 4. ~~**Two sequences in serving**~~: **done 2026-12-30** (stages P1–P5 of
    [`two_sequence_serving_design.md`](two_sequence_serving_design.md): per-row
    attention lengths, packed K per slot, remote protocol 2, llama.cpp `-np 2` and
