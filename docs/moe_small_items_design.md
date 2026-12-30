@@ -295,3 +295,31 @@ python3 compiler/tests/moe_kexpert_whatif.py --trace build/perfmodel/granite_l2.
 
 The board numbers of §2.1 are from
 `build/deploy_moe_granite24q_v31/results/d967bac/moe_granite24q_v31/d16_100mhz_w128_p6_gemv_np4_pcpi/profile_batch/perf.csv`.
+
+## 8. Results
+
+### 8.1 T1: the Top-k code in the local memory (2026-12-31)
+
+`sa_loader.c` now places the embedded code of an `rv_only` export in the core's
+local memory whatever `SA_RV` says, with the same rules as under `SA_RV=embedded`:
+- `SA_RV_LMEM=0` turns it off;
+- `SA_RV_LMEM_SKIP` still applies;
+- the code falls back to DDR when it does not fit.
+
+On the board, with the v3.1 bundle `deploy_moe_granite24q_v31` and only `sa-llm-run`
+replaced (logs in `build/deploy_moe_granite24q_v31/results/t1/`):
+
+| | v3.1 | T1 |
+|---|---:|---:|
+| `llm --decode-only` | 28 / 28 bit-exact | 28 / 28 bit-exact, tokens identical |
+| local memory | 0 exports | 1 export, 576 bytes |
+| Top-8 call, cycles (instructions) | 33,834 (1,364) | 8,536 (1,364) |
+| Top-8 calls per step | 812k cycles, 8.7 ms wall | 205k cycles, 2.6 ms wall |
+| decode step (`profile 40 --prompt 32 --batch`) | 77.6 ms (12.9 tok/s) | **71.6 ms (14.0 tok/s)** |
+
+- **The step is 6.0 ms shorter**, within the 5.7–6.7 ms of §4.2. The call now runs at
+  6.3 cycles per instruction:
+  - about 4.3 for the code itself;
+  - the rest is its 32 score loads and 16 stores to DDR.
+- **SmolLM2** (`deploy_hfgen_smollm2c_v31`, no `rv_only` export): `llm` 17 / 17
+  bit-exact, 28.1 ms per step, unchanged.
