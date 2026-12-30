@@ -22,6 +22,9 @@
 # SA_FUSE_FFN=0: decode's gated FFN in separate dispatches as before (default 1:
 # the two projections, gating, amax and int8 output in one dispatch,
 # --iree-sa-fuse-ffn, docs/fusion_design.md §4.9).
+# SA_FUSE_MOE=0: a decode MoE layer's experts in a dispatch each as before (default 1, with
+# SA_FUSE_FFN and --iree-sa-form-moe, a Top-k with k > 2: the layer's k experts in one
+# dispatch, --iree-sa-moe-fuse-experts, docs/moe_small_items_design.md K1 to K3).
 # SA_FUSE_ATTN=0: decode's attention in separate dispatches as before (default 1: the q
 # path, scores, probabilities, p . V and int8 output in one dispatch per layer, prefill
 # rows unfused; --iree-sa-fuse-attn, docs/fusion_design.md §6.4, board results §6.4.8).
@@ -46,6 +49,7 @@ rm -f "$dir"/sa_sources/*.mlir      # (a source left from an earlier compile has
   --iree-opt-strip-assertions \
   $( [ "${SA_GENERALIZE:-1}" = 1 ] && echo --iree-flow-enable-executable-generalization ) \
   $( [ "${SA_FUSE_FFN:-1}" = 1 ] && echo --iree-sa-fuse-ffn ) \
+  $( [ "${SA_FUSE_FFN:-1}" = 1 ] && [ "${SA_FUSE_MOE:-1}" = 1 ] && echo --iree-sa-moe-fuse-experts ) \
   $( [ "${SA_FUSE_ATTN:-1}" = 1 ] && echo --iree-sa-fuse-attn ) \
   $( [ "${SA_FUSE_ATTN:-1}" = 1 ] && [ "${SA_FUSE_ATTN_CHUNK:-1}" = 1 ] && echo --iree-sa-fuse-attn-chunk ) \
   $( [ "${SA_HOST_FALLBACK:-1}" = 1 ] && echo --iree-sa-host-fallback --iree-hal-link-executables=false ) \

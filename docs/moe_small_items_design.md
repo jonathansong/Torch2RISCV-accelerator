@@ -19,6 +19,10 @@ target it, and neither changes the hardware.
 Together they would take the step from 77.6 ms to about 60–64 ms, a speed-up of
 1.2–1.3×.
 
+**Outcome (§8):** T1 and K1–K3 are on the board: 61.3 ms per step (16.3 tok/s),
+1.27× v3.1's, bit-exact with the sim. The fused MoE layer is on by default in
+`compile_sa.sh`. T2 is still open.
+
 The name "router + Top-k in one program" in `future_work.md` assumed the router's
 dispatch boundary was what cost the time. The measurements below show otherwise:
 - the code fetch from DDR costs most;
@@ -531,3 +535,57 @@ What did not help (measured, then dropped):
     unchanged); they are worth trying on the dense FFNs.
 
 Reproduction: `compiler/scripts/moe_granite_l2_fused.sh`.
+
+### 8.5 K3: the board (2026-12-31)
+
+`granite24q` (the 24-layer W8A8 export of v3.0 / v3.1) recompiled with one
+dispatch per decode MoE layer and v3.1's options (`--iree-sa-form-moe
+--iree-sa-riscv`), no new export (`compiler/scripts/moe_granite24q_k3.sh`):
+- 43 executables in `main` instead of 60;
+- sim logits byte for byte equal with v3.1's reference (`s6/A_decode.f32`,
+  5,505,024 bytes), so the board's reference is unchanged;
+- `sa_packed.irpa` is identical with v3.1's.
+
+On the board (v3.1's overlay `..._pn_lm128_pcpi_rp`, the bundle
+`build/deploy_moe_granite24q_k3`):
+- `llm --decode-only`: 28 / 28 steps bit-exact with the sim, the generated tokens
+  identical with the host reference; 60.5 ms per step (T1: 70.9 ms).
+- `profile 40 --prompt 32 --batch`, against T1's:
+
+| Per decode step | T1 | K3 | Change |
+|---|---:|---:|---:|
+| Step | 71.6 ms | **61.3 ms** | −14.4% |
+| Tokens per second | 13.96 | **16.32** | +17% |
+| Device | 63.85 ms | 56.97 ms | −6.88 ms |
+| Lists' cycles | 6,179,691 | 5,493,558 | −686,133 |
+| Top-k cycles (24 calls) | 204,854 | 203,811 | |
+| FENCEs | 605 | 293 | −312 |
+| Rest of the runtime | 6.64 ms | 3.14 ms | −3.50 ms |
+
+- **The device.** The lists save 28.6k cycles per layer; the model predicted
+  24.8k (§8.4). The layer has 13 FENCEs fewer, and each one drains the engines;
+  the model likely undercounts that drain (not checked).
+- **The host.** The runtime's own time halves with the FENCEs and dispatches
+  (3.5 ms). That is as much again as the model's saving, and a gain the model
+  does not count.
+- The step is now 61.3 ms against v3.1's 77.6 ms (T1 and K together, −21%).
+
+**On by default.** `compile_sa.sh` passes `--iree-sa-moe-fuse-experts` unless
+`SA_FUSE_MOE=0`, like the other fusions; it acts only with `--iree-sa-form-moe`,
+`SA_FUSE_FFN` and a Top-k with k > 2 (Mixtral's Top-2 is unchanged). The compiler's
+own default stays off, so golden and lit are unchanged.
+`moe_granite_l2_fused.sh` without the flag gives the same 196 sa-desc files byte
+for byte. `moe_granite_l2_trace.sh`, the split reference, sets `SA_FUSE_MOE=0`.
+
+**A board note.** The first run of the bundle went out with `deploy_moe.sh`'s
+default overlay (v3.0's `..._gemv_np4_pcpi`): 28 / 28 bit-exact, 101.8 ms per step
+(no `--iree-sa-riscv` in that compile: the Top-k ran from DDR). Afterwards every
+v3.1 bundle, T1's and SmolLM2's included, failed on its first list with "batch
+ended with 0 (expected 0x5a)" until the board was rebooted. Loading the v3.1
+overlay over the v3.0 one did not bring it back. Those runs' result directories
+are kept (`results/b91bcf5/.../llm_decode`, `llm_decode.2`, `profile_batch`; the
+good ones are `llm_decode.3` and `profile_batch.2`).
+
+Reproduction: `compiler/scripts/moe_granite24q_k3.sh`, then on the board
+`board_run.py llm --decode-only` and `board_run.py profile 40 --prompt 32 --batch`
+in `deploy_moe_granite24q_k3`.

@@ -61,9 +61,10 @@ PicoRV32 control core). Start with `README.md`, then
   `build/iree` is the earlier pin
   (3.11, `e4a3b0405d`): the release bundles up to v2.4 were built there.
 - Compile a model: `compiler/scripts/compile_sa.sh <dir>` (defaults: executable
-  generalization, SwiGLU, decode-attention and prefill-chunk fusion on;
-  `SA_FUSE_FFN=0`, `SA_FUSE_ATTN=0`, `SA_FUSE_ATTN_CHUNK=0`, `SA_GENERALIZE=0` turn
-  them off). The chunk kernel needs an export from `hf_generic` of 2026-10-19 on
+  generalization, SwiGLU, decode-attention and prefill-chunk fusion on, and with
+  `--iree-sa-form-moe` one dispatch per decode MoE layer (Top-k, k > 2);
+  `SA_FUSE_FFN=0`, `SA_FUSE_ATTN=0`, `SA_FUSE_ATTN_CHUNK=0`, `SA_FUSE_MOE=0`,
+  `SA_GENERALIZE=0` turn them off). The chunk kernel needs an export from `hf_generic` of 2026-10-19 on
   (an earlier export's prefill rows stay unfused). The export packs the K cache by
   default at `SA_D=16` with GEMV ports, for one sequence and for `--slots` up to 4
   (`SA_K_PACKED` auto; `0` off, `1` forces it; `docs/long_context_attention.md` §6.1).
@@ -111,7 +112,7 @@ PicoRV32 control core). Start with `README.md`, then
   the sampler (`pytest integrations/vllm_sa/test_sampling.py`); the board scripts
   `board_llm_engine.sh`, `board_remote.sh`, `board_llama_sa.sh`, `board_vllm_sa.sh`.
 - Design records: `docs/fusion_design.md` (fusion, closed), `docs/moe_native_lowering_design.md`
-  (MoE), `docs/moe_small_items_design.md` (MoE decode: Top-k calls, k-expert kernel, next), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
+  (MoE), `docs/moe_small_items_design.md` (MoE decode: T1, K0–K3 done, Granite 61.3 ms per step; T2 optional), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
 - MoE on the sim needs `SA_RV=<dir with rvcode_host.so> SA_RV_ONLY=rv_only` (the Top-k is
   embedded RISC-V code, run whatever `SA_RV` says on the board).
 - Two sequences in serving: done (P1–P5, `docs/two_sequence_serving_design.md` §8; board

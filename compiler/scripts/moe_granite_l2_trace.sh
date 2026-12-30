@@ -1,6 +1,6 @@
 #!/bin/bash
 # compiler/scripts/moe_granite_l2_trace.sh: Granite-3.1-1B-A400M, 2 layers (Top-8 of 32), the export build/moe/granite/l2
-# recompiled with the current compiler, its RISC-V image and a sim trace for compiler/tests/moe_kexpert_whatif.py
+# recompiled with the current compiler (split: a dispatch per expert, SA_FUSE_MOE=0), its RISC-V image and a sim trace for compiler/tests/moe_kexpert_whatif.py
 # (docs/moe_small_items_design.md §2.2). Writes build/moe/granite/l2_v314 and build/perfmodel/granite_l2.trace.
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd); cd $R
@@ -8,7 +8,7 @@ P=${IREE_ROOT:-build/iree-v3.14.0}/venv/bin/python
 G=build/moe/granite; T=$G/l2_v314
 mkdir -p $T; cp --update=none $G/l2/qllama.mlir $G/l2/qllama.irpa $T/
 mkdir -p $T/sa_binaries $T/rv_ll
-SA_D=16 SA_GEMV_PORTS=4 SA_COMPILE_FLAGS="--iree-sa-form-moe --iree-sa-max-dynamic=64 --iree-sa-emit-riscv=$T/rv_ll --iree-hal-dump-executable-binaries-to=$T/sa_binaries" \
+SA_D=16 SA_GEMV_PORTS=4 SA_FUSE_MOE=0 SA_COMPILE_FLAGS="--iree-sa-form-moe --iree-sa-max-dynamic=64 --iree-sa-emit-riscv=$T/rv_ll --iree-hal-dump-executable-binaries-to=$T/sa_binaries" \
   compiler/scripts/compile_sa.sh $T > $T/compile.log 2>&1
 echo "executables: $(ls $T/sa_binaries | grep -c 'sadesc$')"
 $P compiler/tests/rv_image.py $T/rv_ll --out $T/rv | tail -1

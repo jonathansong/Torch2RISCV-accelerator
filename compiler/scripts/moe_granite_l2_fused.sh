@@ -1,6 +1,6 @@
 #!/bin/bash
 # compiler/scripts/moe_granite_l2_fused.sh: Granite-3.1-1B-A400M, 2 layers, with one dispatch per decode MoE
-# layer (--iree-sa-moe-fuse-experts, docs/moe_small_items_design.md K1, scheduled by K2) against the split build of
+# layer (--iree-sa-moe-fuse-experts, compile_sa.sh's default since K3, docs/moe_small_items_design.md K1, scheduled by K2) against the split build of
 # compiler/scripts/moe_granite_l2_trace.sh (run that first: build/moe/granite/l2_v314):
 #   1. compile the export build/moe/granite/l2 into build/moe/granite/l2_fused, its RISC-V image;
 #   2. the sim: 32 prompt tokens and 4 decode steps, the logits byte for byte against l2_v314's;
@@ -15,7 +15,7 @@ G=build/moe/granite; T=$G/l2_fused; B=$G/l2_v314
 mkdir -p $T; cp --update=none $G/l2/qllama.mlir $G/l2/qllama.irpa $B/prompt.npy $B/sa_args.txt $T/
 cp --update=none $G/l2/compile_flags.txt $T/ 2>/dev/null || printf -- '--iree-sa-max-dynamic=64\n--iree-flow-inline-constants-max-byte-length=1\n' > $T/compile_flags.txt
 rm -rf $T/sa_binaries $T/rv_ll $T/rv; mkdir -p $T/sa_binaries $T/rv_ll
-SA_D=16 SA_GEMV_PORTS=4 SA_COMPILE_FLAGS="--iree-sa-form-moe --iree-sa-moe-fuse-experts --iree-sa-codegen-report --iree-sa-emit-riscv=$T/rv_ll --iree-hal-dump-executable-binaries-to=$T/sa_binaries" \
+SA_D=16 SA_GEMV_PORTS=4 SA_COMPILE_FLAGS="--iree-sa-form-moe --iree-sa-codegen-report --iree-sa-emit-riscv=$T/rv_ll --iree-hal-dump-executable-binaries-to=$T/sa_binaries" \
   compiler/scripts/compile_sa.sh $T > $T/compile.log 2>&1
 echo "codegen ok: $(grep -c 'sa codegen.*: ok' $T/compile.log), host: $(grep 'sa codegen' $T/compile.log | grep -c 'on the host')"
 $P compiler/tests/rv_image.py $T/rv_ll --out $T/rv | tail -1
