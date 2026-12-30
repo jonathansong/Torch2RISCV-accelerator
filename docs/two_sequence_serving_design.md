@@ -195,9 +195,11 @@ connection is enough; a second client still gets `BUSY`.
 
 - `n_seq_max` ≤ the bundle's slots (was: 1); `llama-server -np 2`.
 - `llama_sa_memory`: one session per `seq_id`. `seq_rm`, `seq_pos_min/max`,
-  `state_read/write` act on that sequence's session. `seq_cp` between different
-  sequences stays unsupported (a warning, as now): there is no KV copy between
-  slots.
+  `state_read/write` act on that sequence's session. There is no KV copy between
+  slots: `seq_cp` of a prefix (llama-server's `n > 1` completions and child
+  slots) computes the source's tokens again in the destination's session, the
+  same KV bit for bit at the cost of a prefill; a range not at the start is
+  refused (an error in the log).
 - `decode_sa`: the batch's tokens grouped by `seq_id`. Sequences with one token
   go through `eval_batch`; the others through `eval`. Logits go to the rows the
   batch's output flags ask for.
@@ -349,6 +351,45 @@ As §5.2; the frames are in `sa_llm_proto.h`.
     version 1: PASS. R8: an `EVAL` naming no session is refused; against a
     stand-in for the version 1 server the client falls back (HELLOs 2, then 1).
 - Not on the board yet: P5 runs it there with the frameworks.
+
+### 8.4 P4: vLLM and llama.cpp (2026-12-30)
+
+As §6.1 and §6.2.
+- **vLLM** (`vllm_sa`). `max_num_seqs` = the slots: the bundle's (`main_1` .. in
+  its exports) or, remote, the server's (`HELLO_OK`; one from a version 1 server
+  or with `SA_LLM_REMOTE_PROTO=1`). The worker holds a request per session; a
+  step runs each prompt piece with `sa_llm_eval`, then the decode tokens of all
+  the requests that have one in one `sa_llm_eval_batch`. After a failed call it
+  resets the sessions of that call and computes their histories again (a batch:
+  one eval each); a request on another session finds out at its own next step.
+- **llama.cpp** (`llama.cpp-sa.patch`). `n_seq_max` up to the slots (`-np 2`),
+  `n_ctx_seq` within the compiled context; `llama_sa_memory` holds a session per
+  sequence; `decode_sa` checks each sequence's positions, joins the sequences
+  with one output token into one `sa_llm_eval_batch` and runs the others one
+  sequence at a time, the logits in the rows of the batch's output flags.
+  `seq_cp` of a prefix: §6.2. The joint steps are logged at 1, 2, 4, .. (the
+  context's destructor runs after the server's log has closed).
+- **sa-llm-server.** A new connection while a client is connected: the client's
+  frames already sent and its end are read first (up to 100 ms), so a client
+  that closes and connects again at once is not refused as a second one (seen
+  with the L tests' remote references; the listener was served first before).
+- **Checks** (sim, 2-layer SmolLM2, two slots, packed K: `build/p4/smol_s2`; the
+  2-layer model's tokens repeat, so the checks compare log-probabilities with the
+  engine's logits as well, which a swapped row would change):
+  - V (remote, `sa-llm-server` with the client at version 2): V1–V9 and the new
+    V10 (two requests at once, the second arriving while the first decodes: each
+    one's tokens and log-probabilities as alone, 7 joint steps) and V11 (one of
+    the two dropped while both decode: the other, and the next request, right):
+    PASS; with `SA_LLM_REMOTE_PROTO=1`: one slot, V1–V9 PASS;
+  - L (local engine): L1–L9 and the new L10 (`-np 2`: two at once as alone, 8
+    joint steps, log-probabilities within 1.1e-6 of sa-llm-run's; then on each
+    slot while the other decodes: the KV reused for a next turn, 5 of 21 prompt
+    tokens evaluated, and truncated at an edit, 10 of 20): PASS;
+  - L remote (`llama.cpp-sa-remote` against `sa-llm-server`): L1–L10 PASS;
+    R2–R8 (`test_remote.py`, after the server change) PASS;
+  - one slot (`deploy_hfgen_smollm2c_v314`): L1–L9 and V1–V9 PASS (no L10,
+    V10, V11);
+  - the sampler's unit tests (`test_sampling.py`): PASS.
 
 ## 9. Open questions
 

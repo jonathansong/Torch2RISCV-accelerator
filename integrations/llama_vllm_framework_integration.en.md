@@ -431,7 +431,7 @@ integrations/vllm_sa/
 | Setting | Value | Reason |
 |---|---|---|
 | `worker_cls` | `vllm_sa.worker.SaWorker` | The connection point |
-| `max_num_seqs` | 1 | There is only one KV |
+| `max_num_seqs` | the bundle's KV cache slots (1 unless exported with `--slots`) | One KV a slot (two sequences: `docs/two_sequence_serving_design.md` §6.1) |
 | `max_model_len` | ≤ `n_ctx` | Fixed at compile time |
 | Prefix caching | Off | vLLM does not hold the actual KV |
 | `max_num_batched_tokens` | ≥ `max_model_len` | So that the whole prompt arrives in one step |
@@ -457,7 +457,7 @@ The alternative is to report "no KV layers". According to the sources (`EngineCo
 | `get_supported_tasks` | Returns `generate` only |
 | `get_kv_cache_layer_configs` | Returns the virtual attention layer |
 | `get_supported_kv_cache_layouts` | Returns a fixed layout; the base class asks the real attention backends and must be overridden |
-| `determine_available_memory` | Returns the virtual size that holds exactly one sequence |
+| `determine_available_memory` | Returns the virtual size that holds exactly one sequence a slot |
 | `initialize_from_config` | Only records the configuration, allocates no KV |
 | `compile_or_warm_up_model` | Runs one short eval, then resets |
 | `execute_model` / `sample_tokens` | See §6.5 |
@@ -597,7 +597,7 @@ Besides the table below, the pure virtual functions of `llama_memory_i` (`src/ll
 | `seq_rm(0, -1, -1)`, `clear` | `reset` |
 | `seq_rm` of a range in the middle | Returns false, not supported |
 | `seq_pos_min` / `seq_pos_max` | Both -1 for an empty session; otherwise 0 and `n_past - 1` |
-| `seq_cp` / `seq_keep` | With one sequence, only calls without effect are accepted |
+| `seq_cp` / `seq_keep` | With one sequence, only calls without effect are accepted. On a bundle of several slots (one session a sequence, `docs/two_sequence_serving_design.md` §6.2): `seq_cp` of a prefix computes it again in the destination's session; `seq_keep` resets the others |
 | `seq_add` / `seq_div` | Not supported; `get_can_shift()` returns false |
 | `state_write` / `state_read` | Saves the token history; restoring evaluates it again |
 
@@ -643,7 +643,7 @@ The patch is `integrations/llama.cpp-sa/llama.cpp-sa.patch` (against `BASE_COMMI
 | `include/llama.h` | `llama_model_params` gains `const char * sa_bundle` (before the booleans; `nullptr` by default). The field always exists; setting it without `LLAMA_SA_ENGINE` makes loading fail |
 | `src/llama.cpp` | With `sa_bundle` set, forces `vocab_only`; after loading opens the engine (`llama_sa_open`), checks that the vocabulary size equals the width of the logits, and sets `n_ctx_train` to the compiled context |
 | `src/llama-model.h` | `llama_model` gains `std::shared_ptr<llama_sa_engine> sa`: the engine belongs to the model, the session to the context's memory |
-| `src/llama-context.cpp` | Constructor: checks that `n_ctx` does not exceed the compiled context, `n_seq_max == 1`, no embeddings; under `vocab_only` adds the abort callback, `output_reserve` and `llama_sa_memory`. `decode` is diverted to `decode_sa` |
+| `src/llama-context.cpp` | Constructor: checks that `n_ctx` does not exceed the compiled context, `n_seq_max == 1` (later: at most the bundle's slots, `n_ctx_seq` within the compiled context), no embeddings; under `vocab_only` adds the abort callback, `output_reserve` and `llama_sa_memory`. `decode` is diverted to `decode_sa` |
 | `common/` | `--sa-bundle DIR` (environment variable `LLAMA_ARG_SA_BUNDLE`), stored in `llama_model_params` |
 | CMake | `LLAMA_SA_ENGINE`, `LLAMA_SA_INCLUDE_DIR`, `LLAMA_SA_LIBRARY`; `llama` links `libsa_llm.so` |
 

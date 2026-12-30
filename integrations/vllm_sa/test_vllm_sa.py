@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """The vLLM tests V1-V8 (integrations/llama_vllm_framework_integration.md §10.2) and
-V9 (a device error, and a sa-llm-server started again, between and during requests):
+V9 (a device error, and a sa-llm-server started again, between and during requests),
+V10 (a bundle of two KV cache slots: two requests at once, each as alone, their decode
+tokens in one batch; docs/two_sequence_serving_design.md §6.1), V11 (two slots: one
+cancelled while both decode):
 `vllm serve` with the vllm-sa plugin against the engine's own greedy generation and
 logits. Prompts are pseudo-random token ids. Run it with the IREE venv's python
 ($SA_PY: the simulator needs it); vLLM runs in its own venv.
@@ -30,7 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path[:0] = [os.path.join(ROOT, "compiler", "tests"), HERE]
 import test_llm_engine as T  # noqa: E402
-from vllm_sa.engine import Engine, log_softmax  # noqa: E402
+from vllm_sa.engine import Engine, log_softmax, n_slots  # noqa: E402
 
 LIBS = os.path.dirname(T.HOST_LIB)
 fails = []
@@ -161,7 +164,7 @@ def main():
     t_start = time.time()
     served = None
     if not args.endpoint and not args.local:
-        served = T.Served(args)
+        served = T.Served(args, env_extra={"SA_LLM_SERVER_VERBOSE": "1"})   # (V10 counts the batches)
         args.endpoint = served.endpoint
     try:
         run(args, served)
@@ -170,6 +173,11 @@ def main():
             args.served_now.stop()
     print(f"test_vllm_sa: {'FAIL ' + ', '.join(fails) if fails else 'PASS'} ({time.time() - t_start:.0f} s)", flush=True)
     return 1 if fails else 0
+
+
+def batches(served):
+    """The batches of two sessions the server ran (its log, SA_LLM_SERVER_VERBOSE)."""
+    return sum("batch of 2: OK" in ln for ln in open(served.log)) if served else 0
 
 
 def bench(args, prompt):
@@ -212,9 +220,12 @@ def run(args, served):
     t0 = time.time()
     ref = Refs(args)
     r1, l1 = ref(P1, 4)
-    r2 = r3 = None
+    r2 = r3 = r2l = r3l = None
+    slots = 1 if os.environ.get("SA_LLM_REMOTE_PROTO") == "1" and not args.local else n_slots(man)   # (version 1: one)
     if not args.local:
         r2, r3 = ref(P2, 3)[0], ref(P3, 3)[0]
+        if slots > 1:
+            r2l, r3l = ref(P2, 12), ref(P3, 8)
     ref.e.close()
     print(f"references: {time.time() - t0:.0f} s", flush=True)
 
@@ -240,7 +251,39 @@ def run(args, served):
               for n, p in (("P2", P2), ("P3", P3))]
         [t.start() for t in th]
         [t.join() for t in th]
-        check("V3 two requests at once, queued", out == {"P2": r2, "P3": r3}, f"{out} vs {r2}, {r3}")
+        check("V3 two requests at once" + (", queued" if slots == 1 else ""), out == {"P2": r2, "P3": r3},
+              f"{out} vs {r2}, {r3}")
+        if slots > 1:
+            # two at once on two slots: the second arrives while the first decodes (its prefill
+            # between the first's steps), then both decode together (sa_llm_eval_batch)
+            nb = batches(served)
+            out = {}
+            th = [threading.Thread(target=lambda: out.update(A=srv.complete(P2, 12, ignore_eos=True, logprobs=1))),
+                  threading.Thread(target=lambda: (time.sleep(0.5),
+                                                   out.update(B=srv.complete(P3, 8, ignore_eos=True, logprobs=1))))]
+            [t.start() for t in th]
+            [t.join() for t in th]
+            nb = batches(served) - nb if served else None
+
+            def err(c, ref):     # (the log-probabilities: each row its own sequence's, which the tokens
+                #                  of the 2-layer test model alone may not show)
+                return max(abs(g - log_softmax(x)[t]) for g, x, t in zip(c["logprobs"]["token_logprobs"], ref[1], ref[0]))
+            e = max(err(out["A"], r2l), err(out["B"], r3l))
+            got = {k: c["token_ids"] for k, c in out.items()}
+            check("V10 two requests on two slots: each as alone, decoded together",
+                  got == {"A": r2l[0], "B": r3l[0]} and e < 1e-5 and (nb is None or nb > 0),
+                  f"{got} vs {r2l[0]}, {r3l[0]}; log-prob error {e:.1e}; {nb} batches of 2")
+
+            # one of the two dropped while both decode; the other goes on, the next request right
+            out = {}
+            th = threading.Thread(target=lambda: out.update(A=srv.complete(P2, 12, ignore_eos=True)["token_ids"]))
+            th.start()
+            time.sleep(0.5)
+            n = srv.stream_some(P3, 200, events=3)
+            c1 = srv.complete(P1, 4, ignore_eos=True)["token_ids"]
+            th.join()
+            check("V11 two slots: one cancelled while both decode, the other and the next request right",
+                  n == 3 and out["A"] == r2l[0] and c1 == r1, f"{out['A']} vs {r2l[0]}, {c1} vs {r1}")
 
         n = srv.stream_some(P1, 200, events=2)
         a = srv.complete(P3, 3, ignore_eos=True)["token_ids"]
@@ -310,7 +353,7 @@ def run(args, served):
                   f"{s} vs {r1}, reported {seen}, {time.time() - t0:.0f} s")
         if served:
             served.stop()
-            args.served_now = T.Served(args, port=served.port)
+            args.served_now = T.Served(args, port=served.port, env_extra={"SA_LLM_SERVER_VERBOSE": "1"})
             s = srv.complete(P1, 4, ignore_eos=True)["token_ids"]
             seen = "DISCONNECTED" in open(args.logs + "/vllm_a.log").read()
             check("V9 sa-llm-server started again: reconnected, right", s == r1 and seen, f"{s} vs {r1}, reported {seen}")

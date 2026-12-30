@@ -431,6 +431,18 @@ static char* read_file(const char* path, size_t* len) {
   return b;
 }
 
+// one frame of the client (readable): handled, or the client dropped at its end
+static void serve_frame(server_t* sv) {
+  uint32_t type, len;
+  char* p;
+  if (!read_frame(sv->client, &type, &p, &len, 30000)) {
+    drop_client(sv, "closed");
+    return;
+  }
+  handle(sv, type, p, len);
+  free(p);
+}
+
 int main(int argc, char** argv) {
   const char* bundle = NULL;
   const char* listen_at = "127.0.0.1:7070";
@@ -501,10 +513,19 @@ int main(int argc, char** argv) {
       if (errno == EINTR) continue;
       break;
     }
+    if (sv.client >= 0 && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) serve_frame(&sv);
     if (pf[0].revents & POLLIN) {
       int fd = accept(sv.listener, NULL, NULL);
       if (fd >= 0) {
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        // a client that closed just before (a client process that reconnects at
+        // once): its last frames and its end are read first, not taken for a
+        // second client
+        for (int k = 0; sv.client >= 0 && k < 16; ++k) {
+          struct pollfd pc = {sv.client, POLLIN, 0};
+          if (poll(&pc, 1, 100) <= 0) break;
+          serve_frame(&sv);
+        }
         if (sv.client >= 0) {
           reject_busy(&sv, fd);
         } else {
@@ -512,16 +533,6 @@ int main(int argc, char** argv) {
           sv.hello = false;
         }
       }
-    }
-    if (sv.client >= 0 && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-      uint32_t type, len;
-      char* p;
-      if (!read_frame(sv.client, &type, &p, &len, 30000)) {
-        drop_client(&sv, "closed");
-        continue;
-      }
-      handle(&sv, type, p, len);
-      free(p);
     }
   }
   return 0;

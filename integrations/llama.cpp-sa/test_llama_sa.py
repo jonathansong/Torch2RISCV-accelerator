@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""The llama.cpp tests L1-L8 and L9 (a device error in a request: SA_FAULT_FILE) (integrations/llama_vllm_framework_integration.md
-§10.2): llama-server built with LLAMA_SA_ENGINE=ON on a bundle, against the
+"""The llama.cpp tests L1-L8, L9 (a device error in a request: SA_FAULT_FILE) and, on a
+bundle of two KV cache slots, L10 (-np 2: two requests at once, each as alone, their decode
+tokens in one engine call; docs/two_sequence_serving_design.md §6.2)
+(integrations/llama_vllm_framework_integration.md §10.2): llama-server built with LLAMA_SA_ENGINE=ON on a bundle, against the
 greedy generation of sa-llm-run (prefill + decode, which the E group shows equal
 to the engine's). Prompts are pseudo-random token ids (no tokenizer needed);
 the server gets them as token arrays, so no BOS is added.
@@ -64,7 +66,8 @@ class Server:
             self.sim = T.Sim(args.d, args.mb)
             env["SA_SIM_SOCKET"] = self.sim.sock
         where = ["--sa-endpoint", args.ep] if args.ep else ["--sa-bundle", args.bundle]
-        cmd = [args.server, "-m", args.gguf, *where, "-np", "1", "--no-context-shift",
+        np_ = [] if "-np" in extra else ["-np", "1"]
+        cmd = [args.server, "-m", args.gguf, *where, *np_, "--no-context-shift",
                "--fit", "off", "--port", str(args.port), "--host", "127.0.0.1", *extra]
         self.log = open(log, "w")
         t0 = time.time()
@@ -149,6 +152,30 @@ def ref_tokens(args, prompt, n):
     return toks[len(prompt):len(prompt) + n]
 
 
+def ref_logprobs(args, prompt, n):
+    """The greedy generation and each token's log-probability (sa-llm-run's logits,
+    a row a step; remote: the remote engine's)."""
+    if args.ep:
+        eng = T.Engine(args.remote_lib, args.bundle, None, args.ep)
+        rows, out = [eng.eval(prompt)], []
+        for _ in range(n):
+            out.append(int(np.argmax(rows[-1])))
+            if len(out) < n:
+                rows.append(eng.eval([out[-1]]))
+        eng.close()
+    else:
+        # (every step's logits: the last n + 1 rows give the generated tokens 0 .. n)
+        got, toks = T.reference(args, prompt, generate=n, prefill=True)
+        rows, out = got.reshape(-1, args.n_vocab)[-n - 1:-1], toks[len(prompt):len(prompt) + n]
+        if [int(np.argmax(x)) for x in rows] != out:
+            raise RuntimeError("sa-llm-run's logits rows are not its tokens'")
+    lp = []
+    for x, t in zip(rows, out):
+        x = np.asarray(x, np.float64)
+        lp.append(float(x[t] - x.max() - np.log(np.exp(x - x.max()).sum())))
+    return out, lp
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bundle", required=True)
@@ -179,6 +206,7 @@ def main():
 
     man = json.load(open(os.path.join(args.bundle, "manifest.json")))
     V, n_ctx, M = man["n_vocab"], man["n_ctx"], man["prefill_chunk"]
+    args.n_vocab = V
     EOS.update(man.get("eos_token_ids") or [])
     G = args.gen
     rng = np.random.default_rng(args.seed)
@@ -284,6 +312,56 @@ def main():
               f"{r['tokens']} vs {refs['P6']}")
     finally:
         srv.stop()
+
+    slots = 1
+    while f"main_{slots}" in man.get("exports", []):
+        slots += 1
+    if slots > 1:
+        # server C: two slots. B arrives while A decodes (its prefill between A's steps),
+        # then both decode in one engine call; the log-probabilities show each row its
+        # own sequence's (the 2-layer test model's tokens alone may not)
+        A, B = X[:40], X[46:55]
+        ra, rb = ref_logprobs(args, A, 12), ref_logprobs(args, B, 8)
+        Q = B + rb[0] + X[56:60]                 # B's next turn (its slot's KV: B and 7 of its tokens)
+        rq = ref_tokens(args, Q, G)
+        srv = Server(args, ["-c", str(2 * n_ctx), "-np", "2", "-b", "2048", "-lv", "4"], os.path.join(logs, "server_c.log"))
+        out = {}
+
+        def two(name, prompt, n, wait, cache=False):
+            time.sleep(wait)
+            out[name] = srv.complete(prompt, n, cache_prompt=cache, n_probs=1)
+        try:
+            th = [threading.Thread(target=two, args=("A", A, 12, 0)), threading.Thread(target=two, args=("B", B, 8, 0.5))]
+            for t in th:
+                t.start()
+            for t in th:
+                t.join()
+            later = srv.complete(P1, G)          # (A's slot, by its prefix: truncated to P1)
+            # at once: Q on B's slot (its KV reused), P3 on the other (P1's, truncated at the edit)
+            th = [threading.Thread(target=two, args=("Q", Q, G, 0, True)),
+                  threading.Thread(target=two, args=("P3", P3, G, 0.3, True))]
+            for t in th:
+                t.start()
+            for t in th:
+                t.join()
+        finally:
+            log_c = srv.stop()
+
+        def err(name, ref):
+            got = [p["logprob"] for p in out[name]["completion_probabilities"]]
+            return max(abs(g - w) for g, w in zip(got, ref[1])) if len(got) == len(ref[1]) else float("inf")
+        m = re.findall(r"(\d+) decode steps of several sequences", log_c)     # (logged at 1, 2, 4, ..)
+        nb = int(m[-1]) if m else 0
+        e = max(err("A", ra), err("B", rb))
+        check("L10 two requests on two slots: each as alone, decoded together",
+              same(out["A"]["tokens"], ra[0]) and same(out["B"]["tokens"], rb[0]) and e < 1e-4 and nb > 0
+              , f"{out['A']['tokens']} vs {ra[0]}, {out['B']['tokens']} vs {rb[0]}; log-prob error {e:.1e}; {nb} joint steps")
+        q, p3 = out["Q"], out["P3"]
+        check("L10 per slot: the KV reused, truncated at an edit, while the other decodes",
+              same(later["tokens"], refs["P1"]) and same(q["tokens"], rq) and q["timings"]["prompt_n"] <= len(Q) - 16
+              and same(p3["tokens"], refs["P3"]) and p3["timings"]["prompt_n"] == len(P3) - 10,
+              f"P1 {later['tokens']}; Q {q['tokens']} vs {rq}, prompt evaluated {q['timings']['prompt_n']} of {len(Q)}; "
+              f"P3 {p3['tokens']} vs {refs['P3']}, {p3['timings']['prompt_n']} of {len(P3)}")
 
     if args.served:
         args.served.stop()

@@ -65,9 +65,12 @@ class SaPlatform(CpuPlatform):
                                  f"{man['model_id']} {man['n_vocab']}: not the same model")
             model.enforce_eager = True
 
-        if sched.max_num_seqs != 1:
-            logger.info("sa: one sequence at a time (max_num_seqs %d -> 1); other requests wait", sched.max_num_seqs)
-            sched.max_num_seqs = 1
+        # (as many sequences at once as the bundle has KV cache slots; more wait)
+        slots = engine.n_slots(engine.manifest())
+        if sched.max_num_seqs > slots:
+            logger.info("sa: %d sequence(s) at a time, the bundle's KV cache slots (max_num_seqs %d -> %d); "
+                        "other requests wait", slots, sched.max_num_seqs, slots)
+            sched.max_num_seqs = slots
         sched.async_scheduling = False
         cache.enable_prefix_caching = False
         cache.block_size = KV_BLOCK

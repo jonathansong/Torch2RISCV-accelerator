@@ -107,7 +107,7 @@ index 426c48741..9b3cfd6fc 100644
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index fbbf6f591..ada5dcd7f 100644
+index fbbf6f591..b1ab881c7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -12,6 +12,9 @@
@@ -120,17 +120,19 @@ index fbbf6f591..ada5dcd7f 100644
  #include "llama.h"
  
  #include <algorithm>
-@@ -460,6 +463,20 @@ llama_context::llama_context(
+@@ -460,6 +463,22 @@ llama_context::llama_context(
          }
      }
  
 +#ifdef LLAMA_SA_ENGINE
 +    if (model.sa) {
-+        if (cparams.n_ctx > model.sa->n_ctx) {
-+            throw std::runtime_error(format("n_ctx %u is beyond the sa bundle's compiled context %u", cparams.n_ctx, model.sa->n_ctx));
++        // (each sequence has its own engine session, of the compiled context)
++        if (cparams.n_ctx_seq > model.sa->n_ctx) {
++            throw std::runtime_error(format("n_ctx %u a sequence is beyond the sa bundle's compiled context %u",
++                        cparams.n_ctx_seq, model.sa->n_ctx));
 +        }
-+        if (cparams.n_seq_max != 1) {
-+            throw std::runtime_error(format("the sa engine has one sequence, n_seq_max %u", cparams.n_seq_max));
++        if (cparams.n_seq_max > model.sa->n_slots) {
++            throw std::runtime_error(format("the sa bundle has %u KV cache slot(s), n_seq_max %u", model.sa->n_slots, cparams.n_seq_max));
 +        }
 +        if (cparams.embeddings) {
 +            throw std::runtime_error("the sa engine gives logits, not embeddings");
@@ -141,7 +143,7 @@ index fbbf6f591..ada5dcd7f 100644
      LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
      LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
      LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
-@@ -565,6 +582,19 @@ llama_context::llama_context(
+@@ -565,6 +584,19 @@ llama_context::llama_context(
          }
      }
  
@@ -154,14 +156,14 @@ index fbbf6f591..ada5dcd7f 100644
 +            throw std::runtime_error("failed to reserve initial output buffer");
 +        }
 +
-+        memory = std::make_unique<llama_sa_memory>(model.sa);
++        memory = std::make_unique<llama_sa_memory>(model.sa, cparams.n_seq_max);
 +    }
 +#endif
 +
      // init the memory module
      if (!hparams.vocab_only) {
          llama_memory_params params_mem = {
-@@ -2431,6 +2461,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2431,6 +2463,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  }
  
  int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -225,10 +227,10 @@ index 118e2a96f..2b1ab0028 100644
  
 diff --git a/src/llama-sa.cpp b/src/llama-sa.cpp
 new file mode 100644
-index 000000000..2d94908fc
+index 000000000..a3687f332
 --- /dev/null
 +++ b/src/llama-sa.cpp
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,572 @@
 +#include "llama-sa.h"
 +
 +#include "llama-batch.h"
@@ -293,9 +295,10 @@ index 000000000..2d94908fc
 +    sa->n_vocab       = info.n_vocab;
 +    sa->n_ctx         = info.n_ctx;
 +    sa->prefill_chunk = info.prefill_chunk;
++    sa->n_slots       = sa_llm_n_slots(sa->engine);
 +
-+    LLAMA_LOG_INFO("%s: sa bundle %s: n_vocab %u, n_ctx %u, prefill chunk %u, attention pad %u (opened in %.1f s)\n",
-+            __func__, bundle.c_str(), info.n_vocab, info.n_ctx, info.prefill_chunk, info.attention_pad,
++    LLAMA_LOG_INFO("%s: sa bundle %s: n_vocab %u, n_ctx %u, prefill chunk %u, attention pad %u, %u slot(s) (opened in %.1f s)\n",
++            __func__, bundle.c_str(), info.n_vocab, info.n_ctx, info.prefill_chunk, info.attention_pad, sa->n_slots,
 +            (ggml_time_us() - t0) / 1e6);
 +
 +    return sa;
@@ -327,16 +330,20 @@ index 000000000..2d94908fc
 +
 +} // namespace
 +
-+llama_sa_memory::llama_sa_memory(std::shared_ptr<llama_sa_engine> sa) : sa(std::move(sa)) {
-+    const sa_llm_status_t r = sa_llm_session_create(this->sa->engine, &session);
-+    if (r != SA_LLM_OK) {
-+        throw std::runtime_error(format("sa_llm_session_create: %s: %s", sa_llm_status_name(r), sa_llm_last_error(this->sa->engine)));
++llama_sa_memory::llama_sa_memory(std::shared_ptr<llama_sa_engine> sa, uint32_t n_seq) : sa(std::move(sa)), seqs(n_seq) {
++    for (auto & q : seqs) {
++        const sa_llm_status_t r = sa_llm_session_create(this->sa->engine, &q.session);
++        if (r != SA_LLM_OK) {
++            throw std::runtime_error(format("sa_llm_session_create: %s: %s", sa_llm_status_name(r), sa_llm_last_error(this->sa->engine)));
++        }
 +    }
 +}
 +
 +llama_sa_memory::~llama_sa_memory() {
-+    if (session) {
-+        sa_llm_session_destroy(session);
++    for (auto & q : seqs) {
++        if (q.session) {
++            sa_llm_session_destroy(q.session);
++        }
 +    }
 +}
 +
@@ -352,67 +359,109 @@ index 000000000..2d94908fc
 +    return std::make_unique<llama_sa_memory_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
 +}
 +
-+bool llama_sa_memory::truncate(uint32_t n) {
-+    if (n >= tokens.size()) {
++bool llama_sa_memory::truncate(seq & q, uint32_t n) {
++    if (n >= q.tokens.size()) {
 +        return true;
 +    }
-+    if (needs_reset) {
-+        tokens.resize(n); // (the next eval resets first and fails: the framework starts again)
++    if (q.needs_reset) {
++        q.tokens.resize(n); // (the next eval resets first and fails: the framework starts again)
 +        return true;
 +    }
-+    const sa_llm_status_t r = sa_llm_truncate(session, n);
++    const sa_llm_status_t r = sa_llm_truncate(q.session, n);
 +    if (r != SA_LLM_OK) {
 +        // after a failed eval the session is invalid: it starts again from
 +        // nothing (the framework's next eval at position n fails its check)
 +        LLAMA_LOG_ERROR("%s: sa_llm_truncate(%u): %s: %s; the session is reset\n", __func__, n,
 +                sa_llm_status_name(r), sa_llm_last_error(sa->engine));
-+        sa_llm_reset(session);
-+        tokens.clear();
++        sa_llm_reset(q.session);
++        q.tokens.clear();
 +        return true;
 +    }
-+    tokens.resize(n);
++    q.tokens.resize(n);
 +    return true;
 +}
 +
-+void llama_sa_memory::clear(bool) {
-+    const sa_llm_status_t r = sa_llm_reset(session);
++void llama_sa_memory::clear_seq(seq & q) {
++    const sa_llm_status_t r = sa_llm_reset(q.session);
 +    if (r != SA_LLM_OK) {
 +        LLAMA_LOG_ERROR("%s: sa_llm_reset: %s: %s\n", __func__, sa_llm_status_name(r), sa_llm_last_error(sa->engine));
 +    }
-+    needs_reset = r != SA_LLM_OK;
-+    tokens.clear();
++    q.needs_reset = r != SA_LLM_OK;
++    q.tokens.clear();
++}
++
++void llama_sa_memory::clear(bool) {
++    for (auto & q : seqs) {
++        clear_seq(q);
++    }
 +}
 +
 +bool llama_sa_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-+    if (seq_id > 0) {
-+        return true; // (only sequence 0 exists: nothing to remove)
++    if (seq_id >= (llama_seq_id) seqs.size()) {
++        return true; // (a sequence the context does not have holds nothing)
 +    }
-+    const llama_pos n = (llama_pos) tokens.size();
 +    if (p0 < 0) {
 +        p0 = 0;
 +    }
 +    if (p1 < 0) {
 +        p1 = std::numeric_limits<llama_pos>::max();
 +    }
-+    if (p0 >= n || p0 >= p1) {
-+        return true;
++    bool ok = true;
++    for (llama_seq_id s = seq_id < 0 ? 0 : seq_id; s < (seq_id < 0 ? (llama_seq_id) seqs.size() : seq_id + 1); ++s) {
++        auto & q = seqs[s];
++        const llama_pos n = (llama_pos) q.tokens.size();
++        if (p0 >= n || p0 >= p1) {
++            continue;
++        }
++        if (p1 >= n) {
++            ok = truncate(q, (uint32_t) p0) && ok;
++        } else {
++            ok = false; // a range in the middle: the engine keeps a prefix only
++        }
 +    }
-+    if (p1 >= n) {
-+        return truncate((uint32_t) p0);
-+    }
-+    // a range in the middle: the engine keeps a prefix only
-+    return false;
++    return ok;
 +}
 +
-+void llama_sa_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos, llama_pos) {
-+    if (seq_id_src != seq_id_dst) {
-+        LLAMA_LOG_WARN("%s: one sequence only: seq_cp(%d, %d) ignored\n", __func__, seq_id_src, seq_id_dst);
++void llama_sa_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
++    if (seq_id_src == seq_id_dst) {
++        return;
++    }
++    if (seq_id_src < 0 || seq_id_dst < 0 || seq_id_src >= (llama_seq_id) seqs.size() || seq_id_dst >= (llama_seq_id) seqs.size()) {
++        LLAMA_LOG_ERROR("%s: seq_cp(%d, %d): no such sequence (%zu)\n", __func__, seq_id_src, seq_id_dst, seqs.size());
++        return;
++    }
++    // the destination's KV of the source's tokens [0, p1): computed again in its
++    // session (a prefill; the same KV, bit for bit). Only a prefix can be copied.
++    const auto & src = seqs[seq_id_src].tokens;
++    auto & dst = seqs[seq_id_dst];
++    const uint32_t n = (uint32_t) std::min<int64_t>(src.size(), p1 < 0 ? (int64_t) src.size() : (int64_t) p1);
++    if (p0 > 0 && (uint32_t) p0 < n) {
++        LLAMA_LOG_ERROR("%s: seq_cp(%d, %d, %d, %d): the sa engine copies prefixes only: ignored\n", __func__,
++                seq_id_src, seq_id_dst, p0, p1);
++        return;
++    }
++    uint32_t keep = 0;
++    while (keep < n && keep < dst.tokens.size() && dst.tokens[keep] == src[keep]) {
++        keep++;
++    }
++    if (keep < dst.tokens.size() && keep < n) {
++        LLAMA_LOG_ERROR("%s: seq_cp(%d, %d): the destination holds other tokens: ignored\n", __func__, seq_id_src, seq_id_dst);
++        return;
++    }
++    if (n > keep) {
++        const std::vector<llama_token> toks(src.begin() + keep, src.begin() + n);
++        const int r = eval(seq_id_dst, toks.data(), (uint32_t) toks.size(), nullptr);
++        if (r != 0) {
++            LLAMA_LOG_ERROR("%s: seq_cp(%d, %d): computing %u tokens returned %d\n", __func__, seq_id_src, seq_id_dst, n - keep, r);
++        }
 +    }
 +}
 +
 +void llama_sa_memory::seq_keep(llama_seq_id seq_id) {
-+    if (seq_id != 0) {
-+        clear(true);
++    for (llama_seq_id s = 0; s < (llama_seq_id) seqs.size(); ++s) {
++        if (s != seq_id) {
++            clear_seq(seqs[s]);
++        }
 +    }
 +}
 +
@@ -429,71 +478,90 @@ index 000000000..2d94908fc
 +}
 +
 +llama_pos llama_sa_memory::seq_pos_min(llama_seq_id seq_id) const {
-+    return seq_id <= 0 && !tokens.empty() ? 0 : -1;
++    return seq_id >= 0 && seq_id < (llama_seq_id) seqs.size() && !seqs[seq_id].tokens.empty() ? 0 : -1;
 +}
 +
 +llama_pos llama_sa_memory::seq_pos_max(llama_seq_id seq_id) const {
-+    return seq_id <= 0 ? (llama_pos) tokens.size() - 1 : -1;
++    return seq_id >= 0 && seq_id < (llama_seq_id) seqs.size() ? (llama_pos) seqs[seq_id].tokens.size() - 1 : -1;
 +}
 +
++// the token histories: of all the sequences (seq_id -1: a count, then each one's)
++// or of one
 +void llama_sa_memory::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags) const {
-+    const uint32_t n = seq_id <= 0 ? (uint32_t) tokens.size() : 0;
-+    io.write(&n, sizeof(n));
-+    if (n > 0) {
-+        io.write(tokens.data(), n * sizeof(llama_token));
++    const uint32_t n_s = seq_id < 0 ? (uint32_t) seqs.size() : 1;
++    if (seq_id < 0) {
++        io.write(&n_s, sizeof(n_s));
++    }
++    for (uint32_t i = 0; i < n_s; ++i) {
++        const llama_seq_id s = seq_id < 0 ? (llama_seq_id) i : seq_id;
++        const uint32_t n = s < (llama_seq_id) seqs.size() ? (uint32_t) seqs[s].tokens.size() : 0;
++        io.write(&n, sizeof(n));
++        if (n > 0) {
++            io.write(seqs[s].tokens.data(), n * sizeof(llama_token));
++        }
 +    }
 +}
 +
 +void llama_sa_memory::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags) {
-+    uint32_t n = 0;
-+    io.read(&n, sizeof(n));
-+    std::vector<llama_token> toks(n);
-+    if (n > 0) {
-+        io.read(toks.data(), n * sizeof(llama_token));
++    uint32_t n_s = 1;
++    if (seq_id < 0) {
++        io.read(&n_s, sizeof(n_s));
 +    }
-+    if (seq_id > 0) {
++    for (uint32_t i = 0; i < n_s; ++i) {
++        const llama_seq_id s = seq_id < 0 ? (llama_seq_id) i : seq_id;
++        uint32_t n = 0;
++        io.read(&n, sizeof(n));
++        std::vector<llama_token> toks(n);
 +        if (n > 0) {
-+            throw std::runtime_error("one sequence only: cannot restore a sequence other than 0");
++            io.read(toks.data(), n * sizeof(llama_token));
 +        }
-+        return;
-+    }
-+    // the common prefix stays; the rest is evaluated again
-+    uint32_t keep = 0;
-+    while (keep < n && keep < tokens.size() && tokens[keep] == toks[keep]) {
-+        keep++;
-+    }
-+    truncate(keep);
-+    if (keep < tokens.size()) {
-+        throw std::runtime_error("cannot restore the sa session");
-+    }
-+    if (n > keep) {
-+        const int r = eval(toks.data() + keep, n - keep, nullptr);
-+        if (r != 0) {
-+            throw std::runtime_error(format("restoring the sa session: eval returned %d", r));
++        if (s >= (llama_seq_id) seqs.size()) {
++            if (n > 0) {
++                throw std::runtime_error(format("cannot restore sequence %d: the context has %zu", s, seqs.size()));
++            }
++            continue;
++        }
++        // the common prefix stays; the rest is evaluated again
++        auto & q = seqs[s];
++        uint32_t keep = 0;
++        while (keep < n && keep < q.tokens.size() && q.tokens[keep] == toks[keep]) {
++            keep++;
++        }
++        truncate(q, keep);
++        if (keep < q.tokens.size()) {
++            throw std::runtime_error("cannot restore the sa session");
++        }
++        if (n > keep) {
++            const int r = eval(s, toks.data() + keep, n - keep, nullptr);
++            if (r != 0) {
++                throw std::runtime_error(format("restoring the sa session: eval returned %d", r));
++            }
 +        }
 +    }
 +}
 +
-+int llama_sa_memory::eval(const llama_token * toks, uint32_t n, float * logits) {
-+    if (needs_reset) {
-+        // after DEVICE_LOST / DISCONNECTED: a remote engine connects again (an empty
-+        // session: the framework's position must be 0), a local one fails at once
-+        const sa_llm_status_t r = sa_llm_reset(session);
-+        if (r != SA_LLM_OK) {
-+            LLAMA_LOG_ERROR("%s: %s: %s\n", __func__, sa_llm_status_name(r), sa_llm_last_error(sa->engine));
-+            return -4;
-+        }
-+        LLAMA_LOG_INFO("%s: the sa engine is back (an empty session)\n", __func__);
-+        needs_reset = false;
-+        tokens.clear();
++// after DEVICE_LOST / DISCONNECTED: a remote engine connects again (an empty
++// session: the framework's position must be 0), a local one fails at once
++bool llama_sa_memory::come_back(seq & q) {
++    if (!q.needs_reset) {
++        return true;
 +    }
-+    const sa_llm_status_t r = sa_llm_eval(session, toks, n, logits);
-+    switch (r) {
-+        case SA_LLM_OK:
-+            tokens.insert(tokens.end(), toks, toks + n);
-+            return 0;
++    const sa_llm_status_t r = sa_llm_reset(q.session);
++    if (r != SA_LLM_OK) {
++        LLAMA_LOG_ERROR("%s: %s: %s\n", __func__, sa_llm_status_name(r), sa_llm_last_error(sa->engine));
++        return false;
++    }
++    LLAMA_LOG_INFO("%s: the sa engine is back (an empty session)\n", __func__);
++    q.needs_reset = false;
++    q.tokens.clear();
++    return true;
++}
++
++// the llama_decode code of a failed engine call on the sessions qs (n tokens)
++int llama_sa_memory::failed(const std::vector<seq *> & qs, int r, uint32_t n) {
++    switch ((sa_llm_status_t) r) {
 +        case SA_LLM_CONTEXT_FULL:
-+            LLAMA_LOG_WARN("%s: %u tokens at %zu do not fit the compiled context (%u)\n", __func__, n, tokens.size(), sa->n_ctx);
++            LLAMA_LOG_WARN("%s: %u tokens at %zu do not fit the compiled context (%u)\n", __func__, n, qs[0]->tokens.size(), sa->n_ctx);
 +            return 1;
 +        case SA_LLM_CANCELLED:
 +            return 2;
@@ -503,17 +571,61 @@ index 000000000..2d94908fc
 +        case SA_LLM_DEVICE_LOST:
 +        case SA_LLM_DISCONNECTED:
 +            LLAMA_LOG_ERROR("%s: %s: %s; the next eval resets (a remote engine: connects again)\n", __func__,
-+                    sa_llm_status_name(r), sa_llm_last_error(sa->engine));
-+            needs_reset = true;
-+            tokens.clear();
++                    sa_llm_status_name((sa_llm_status_t) r), sa_llm_last_error(sa->engine));
++            for (auto * q : qs) {
++                q->needs_reset = true;
++                q->tokens.clear();
++            }
 +            return -4;
 +        default:
-+            // DEVICE_ERROR (and anything else): the session starts again from nothing
-+            LLAMA_LOG_ERROR("%s: %s: %s; the session is reset\n", __func__, sa_llm_status_name(r), sa_llm_last_error(sa->engine));
-+            sa_llm_reset(session);
-+            tokens.clear();
++            // DEVICE_ERROR (and anything else): the sessions start again from nothing
++            LLAMA_LOG_ERROR("%s: %s: %s; the session(s) reset\n", __func__, sa_llm_status_name((sa_llm_status_t) r),
++                    sa_llm_last_error(sa->engine));
++            for (auto * q : qs) {
++                sa_llm_reset(q->session);
++                q->tokens.clear();
++            }
 +            return -3;
 +    }
++}
++
++int llama_sa_memory::eval(llama_seq_id seq_id, const llama_token * toks, uint32_t n, float * logits) {
++    auto & q = seqs[seq_id];
++    if (!come_back(q)) {
++        return -4;
++    }
++    const sa_llm_status_t r = sa_llm_eval(q.session, toks, n, logits);
++    if (r != SA_LLM_OK) {
++        return failed({ &q }, r, n);
++    }
++    q.tokens.insert(q.tokens.end(), toks, toks + n);
++    return 0;
++}
++
++int llama_sa_memory::eval_batch(const std::vector<llama_seq_id> & seq_ids, const llama_token * toks, float * logits) {
++    std::vector<seq *> qs;
++    std::vector<sa_llm_session *> ss;
++    for (const auto s : seq_ids) {
++        if (!come_back(seqs[s])) {
++            return -4;
++        }
++        qs.push_back(&seqs[s]);
++        ss.push_back(seqs[s].session);
++    }
++    const sa_llm_status_t r = sa_llm_eval_batch(ss.data(), (uint32_t) ss.size(), toks, logits);
++    if (r != SA_LLM_OK) {
++        return failed(qs, r, 1);
++    }
++    for (size_t i = 0; i < qs.size(); ++i) {
++        qs[i]->tokens.push_back(toks[i]);
++    }
++    n_batches++;
++    n_batched += qs.size();
++    if ((n_batches & (n_batches - 1)) == 0) { // (at 1, 2, 4, ..: the log is not flooded)
++        LLAMA_LOG_INFO("%s: %llu decode steps of several sequences in one engine call so far (%llu tokens)\n", __func__,
++                (unsigned long long) n_batches, (unsigned long long) n_batched);
++    }
++    return 0;
 +}
 +
 +//
@@ -544,29 +656,46 @@ index 000000000..2d94908fc
 +        return -1;
 +    }
 +
-+    // token input, sequence 0, positions on from the history
++    // token input; each sequence's positions on from its history, in order
 +    if (batch.token == nullptr) {
 +        LLAMA_LOG_ERROR("%s: the sa engine takes tokens only, not embeddings\n", __func__);
 +        return -1;
 +    }
-+    std::vector<llama_token> toks(n_tokens_all);
-+    const llama_pos p0 = (llama_pos) mem->n_past();
++    const uint32_t n_seq = mem->n_seq();
++    std::vector<std::vector<uint32_t>> of_seq(n_seq); // the batch's tokens of each sequence
++    std::vector<llama_seq_id> order;                   // the sequences, by their first token
 +    for (uint32_t i = 0; i < n_tokens_all; ++i) {
-+        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != 0) {
-+            LLAMA_LOG_ERROR("%s: the sa engine has one sequence (seq_id 0); token %u has another\n", __func__, i);
++        const llama_seq_id s = batch.seq_id[i][0];
++        if (batch.n_seq_id[i] != 1 || s < 0 || (uint32_t) s >= n_seq) {
++            LLAMA_LOG_ERROR("%s: token %u: the sa engine takes one sequence a token, 0 .. %u\n", __func__, i, n_seq - 1);
 +            return -1;
 +        }
-+        if (batch.pos[i] != p0 + (llama_pos) i) {
-+            LLAMA_LOG_ERROR("%s: token %u at position %d, the sa engine expects %d (one sequence, in order)\n",
-+                    __func__, i, batch.pos[i], p0 + (llama_pos) i);
++        const llama_pos want = (llama_pos) (mem->n_past(s) + of_seq[s].size());
++        if (batch.pos[i] != want) {
++            LLAMA_LOG_ERROR("%s: token %u of sequence %d at position %d, the sa engine expects %d (in order)\n",
++                    __func__, i, s, batch.pos[i], want);
 +            return -1;
 +        }
-+        toks[i] = batch.token[i];
++        if (of_seq[s].empty()) {
++            order.push_back(s);
++        }
++        of_seq[s].push_back(i);
 +    }
 +
 +    if (output_reserve(n_outputs_all) < n_outputs_all) {
 +        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_outputs_all);
 +        return -2;
++    }
++
++    // the outputs in batch order (the logits rows)
++    std::vector<int32_t> row(n_tokens_all, -1);
++    {
++        int32_t k = 0;
++        for (uint32_t i = 0; i < n_tokens_all; ++i) {
++            if (batch.logits[i]) {
++                row[i] = k++;
++            }
++        }
 +    }
 +
 +    if (t_compute_start_us == 0) {
@@ -580,39 +709,72 @@ index 000000000..2d94908fc
 +    mem->sa->abort_callback      = abort_callback;
 +    mem->sa->abort_callback_data = abort_callback_data;
 +
-+    // one engine eval per output: the tokens up to it, then its logits; the
-+    // tokens after the last output without logits
++    std::vector<bool> done(n_tokens_all, false); // outputs computed
 +    int ret = 0;
-+    int32_t n_out = 0;
-+    uint32_t start = 0;
-+    for (uint32_t i = 0; i < n_tokens_all && ret == 0; ++i) {
-+        const bool out = batch.logits[i] != 0;
-+        if (!out && i + 1 < n_tokens_all) {
-+            continue;
++
++    // the sequences with one token, an output: one engine call (decodeS when they
++    // are all the slots); the logits then go to their rows
++    std::vector<llama_seq_id> one;
++    for (const auto s : order) {
++        if (of_seq[s].size() == 1 && batch.logits[of_seq[s][0]]) {
++            one.push_back(s);
 +        }
-+        float * dst = out ? logits.data + (int64_t) n_out * n_vocab : nullptr;
-+        ret = mem->eval(toks.data() + start, i + 1 - start, dst);
++    }
++    if (one.size() >= 2) {
++        std::vector<llama_token> toks;
++        for (const auto s : one) {
++            toks.push_back(batch.token[of_seq[s][0]]);
++        }
++        std::vector<float> out(one.size() * n_vocab);
++        ret = mem->eval_batch(one, toks.data(), out.data());
 +        if (ret == 0) {
-+            n_queued_tokens += i + 1 - start;
-+            if (out) {
-+                n_out++;
++            for (size_t j = 0; j < one.size(); ++j) {
++                const uint32_t i = of_seq[one[j]][0];
++                std::copy(out.begin() + j * n_vocab, out.begin() + (j + 1) * n_vocab, logits.data + (int64_t) row[i] * n_vocab);
++                done[i] = true;
 +            }
++            n_queued_tokens += one.size();
 +        }
-+        start = i + 1;
++        for (const auto s : one) {
++            of_seq[s].clear();
++        }
++    }
++
++    // the others one sequence at a time: one engine eval per output, the tokens up
++    // to it, then its logits; the tokens after the last output without logits
++    for (size_t o = 0; o < order.size() && ret == 0; ++o) {
++        const auto & idx = of_seq[order[o]];
++        size_t start = 0;
++        for (size_t j = 0; j < idx.size() && ret == 0; ++j) {
++            const uint32_t i = idx[j];
++            const bool out = batch.logits[i] != 0;
++            if (!out && j + 1 < idx.size()) {
++                continue;
++            }
++            std::vector<llama_token> toks;
++            for (size_t t = start; t <= j; ++t) {
++                toks.push_back(batch.token[idx[t]]);
++            }
++            float * dst = out ? logits.data + (int64_t) row[i] * n_vocab : nullptr;
++            ret = mem->eval(order[o], toks.data(), (uint32_t) toks.size(), dst);
++            if (ret == 0) {
++                n_queued_tokens += toks.size();
++                done[i] = out;
++            }
++            start = j + 1;
++        }
 +    }
 +
 +    mem->sa->abort_callback      = nullptr;
 +    mem->sa->abort_callback_data = nullptr;
 +
-+    // the outputs evaluated so far (all of them when ret == 0)
-+    n_outputs = n_out;
++    // the outputs computed (all of them when ret == 0)
++    n_outputs = 0;
 +    std::fill(output_ids.begin(), output_ids.end(), -1);
-+    {
-+        int32_t k = 0;
-+        for (uint32_t i = 0; i < n_tokens_all && k < n_out; ++i) {
-+            if (batch.logits[i]) {
-+                output_ids[i] = k++;
-+            }
++    for (uint32_t i = 0; i < n_tokens_all; ++i) {
++        if (done[i]) {
++            output_ids[i] = row[i];
++            n_outputs = std::max(n_outputs, (uint32_t) row[i] + 1);
 +        }
 +    }
 +
@@ -643,10 +805,10 @@ index 000000000..2d94908fc
 +}
 diff --git a/src/llama-sa.h b/src/llama-sa.h
 new file mode 100644
-index 000000000..50cbcb452
+index 000000000..7c2a17178
 --- /dev/null
 +++ b/src/llama-sa.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,98 @@
 +#pragma once
 +
 +// A compiled model bundle on a systolic-array accelerator (libsa_llm) in place
@@ -654,7 +816,8 @@ index 000000000..50cbcb452
 +// template, hyperparameters); weights and KV live on the device. A context's
 +// decode() goes to llama_context::decode_sa, which hands the tokens to the
 +// engine and copies the logits back; llama_sa_memory maps the memory
-+// operations (seq_rm, clear, positions) onto the engine's session.
++// operations (seq_rm, clear, positions) onto the engine's sessions, one per
++// sequence (n_seq_max up to the bundle's KV cache slots).
 +// Built with LLAMA_SA_ENGINE=ON only.
 +
 +#include "llama.h"
@@ -675,6 +838,7 @@ index 000000000..50cbcb452
 +    uint32_t        n_vocab       = 0;
 +    uint32_t        n_ctx         = 0;
 +    uint32_t        prefill_chunk = 0;
++    uint32_t        n_slots       = 1; // sessions at once (sequences of a context)
 +
 +    // the abort callback of the context that is evaluating (the engine asks it
 +    // between prefill chunks)
@@ -687,10 +851,11 @@ index 000000000..50cbcb452
 +// throws std::runtime_error with the engine's message
 +std::shared_ptr<llama_sa_engine> llama_sa_open(const std::string & bundle);
 +
-+// the memory module of a context on the engine: one sequence (seq_id 0)
++// the memory module of a context on the engine: sequences 0 .. n_seq - 1, one
++// engine session each
 +class llama_sa_memory : public llama_memory_i {
 +public:
-+    explicit llama_sa_memory(std::shared_ptr<llama_sa_engine> sa);
++    llama_sa_memory(std::shared_ptr<llama_sa_engine> sa, uint32_t n_seq);
 +    ~llama_sa_memory() override;
 +
 +    llama_memory_context_ptr init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) override;
@@ -716,20 +881,31 @@ index 000000000..50cbcb452
 +    void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
 +    void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 +
-+    // decode_sa: appends tokens; logits (n_vocab floats) may be null.
++    // decode_sa: appends tokens to sequence seq_id; logits (n_vocab floats) may be null.
 +    // Returns the llama_decode code: 0, 1 (context full), 2 (aborted), -1 (bad input), < -1 (device)
-+    int eval(const llama_token * tokens, uint32_t n, float * logits);
++    int eval(llama_seq_id seq_id, const llama_token * tokens, uint32_t n, float * logits);
++    // one token each of the (distinct) sequences, in one engine call: logits [n][n_vocab]
++    int eval_batch(const std::vector<llama_seq_id> & seq_ids, const llama_token * tokens, float * logits);
 +
-+    uint32_t n_past() const { return (uint32_t) tokens.size(); }
++    uint32_t n_seq() const { return (uint32_t) seqs.size(); }
++    uint32_t n_past(llama_seq_id seq_id) const { return (uint32_t) seqs[seq_id].tokens.size(); }
 +
 +    const std::shared_ptr<llama_sa_engine> sa;
 +
 +private:
-+    sa_llm_session * session = nullptr;
-+    std::vector<llama_token> tokens; // the history, as the engine's
-+    bool needs_reset = false;        // DEVICE_LOST / DISCONNECTED: the next eval resets first
++    struct seq {
++        sa_llm_session * session = nullptr;
++        std::vector<llama_token> tokens; // the history, as the engine's
++        bool needs_reset = false;        // DEVICE_LOST / DISCONNECTED: the next eval resets first
++    };
++    std::vector<seq> seqs;
++    uint64_t n_batches = 0; // eval_batch calls that succeeded (logged at powers of 2)
++    uint64_t n_batched = 0; // and their tokens
 +
-+    bool truncate(uint32_t n);
++    bool truncate(seq & q, uint32_t n);
++    void clear_seq(seq & q);
++    bool come_back(seq & q);
++    int  failed(const std::vector<seq *> & qs, int r, uint32_t n);
 +};
 diff --git a/src/llama.cpp b/src/llama.cpp
 index cee6a7dc4..8fe945725 100644
