@@ -68,7 +68,10 @@ PicoRV32 control core). Start with `README.md`, then
   default at `SA_D=16` with GEMV ports, for one sequence and for `--slots` up to 4
   (`SA_K_PACKED` auto; `0` off, `1` forces it; `docs/long_context_attention.md` §6.1).
   With `--slots`, `decodeS` takes a `valid` per row (`SA_ROW_VALID=0`: one, unpacked K;
-  `docs/two_sequence_serving_design.md`).
+  `docs/two_sequence_serving_design.md`). The calibrated KV scales are cached in
+  `build/kv_scales` (keyed by checkpoint, layers, rope, max_len, tokens, channel;
+  `SA_KV_CACHE=0` recalibrates); each export also writes its `kv_scales.npy`.
+  A compiler-only change needs no new export: recompile the same directory.
 
 ## Verification (before every commit that touches the compiler)
 

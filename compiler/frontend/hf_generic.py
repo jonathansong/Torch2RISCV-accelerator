@@ -636,6 +636,31 @@ def calibrate_kv(model, tokens, max_len, channel=""):
     return (np.maximum(out, 1e-8) / 127.0).astype(np.float32)
 
 
+# Calibrated KV scales cached on disk, keyed by everything they depend on: the
+# checkpoint (its files' sizes and times), the layers kept, the RoPE / norm
+# rewrites, max_len (the calibration's windows), the tokens, the per-channel
+# parts, and KV_CACHE_VERSION (raise it when calibrate_kv or ObservedCache change).
+# SA_KV_CACHE=0: always calibrate; SA_KV_CACHE_DIR: where (default build/kv_scales).
+KV_CACHE_VERSION = 1
+
+
+def _kv_cache_path(model_dir, layers, rope, max_len, tokens, channel):
+    import hashlib
+    import json
+    if os.environ.get("SA_KV_CACHE", "1") == "0":
+        return None
+    d = os.path.abspath(model_dir)
+    files = sorted((f, os.path.getsize(os.path.join(d, f)), int(os.path.getmtime(os.path.join(d, f))))
+                   for f in os.listdir(d) if f.endswith((".safetensors", ".json")))
+    key = json.dumps({"v": KV_CACHE_VERSION, "model": d, "files": files, "layers": layers, "rope": bool(rope),
+                      "max_len": max_len, "tokens": hashlib.sha256(np.asarray(tokens, np.int64).tobytes()).hexdigest(),
+                      "channel": channel}, sort_keys=True)
+    root = os.environ.get("SA_KV_CACHE_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                             "..", "..", "build", "kv_scales")
+    name = f"{os.path.basename(d)}_{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+    return os.path.join(os.path.normpath(root), name)
+
+
 def hf_model(model_dir, layers=None):
     """The HF model in fp32 (layers: only the first ones, a truncated model for tests).
     A compressed-tensors W8A8 checkpoint (ct_import.py): its quantized layers
@@ -676,9 +701,23 @@ def load(model_dir, max_len=256, quant=False, rope=False, attn=False, kv_scales=
         if kv_calib:
             with open(kv_calib[0]) as f:
                 toks = BpeTokenizer(model_dir).encode(f.read(16 * kv_calib[1]))[:kv_calib[1]]
-        kv = calibrate_kv(m, toks, max_len, kv_channel)
-        print(f"  calibrate_kv: {len(kv)} layers on {len(toks)} tokens" +
-              (f", per channel: {kv_channel}" if kv_channel else ""))
+        cp = _kv_cache_path(model_dir, layers, rope, max_len, toks, kv_channel)
+        if cp is not None and os.path.exists(cp + ".npy"):
+            kv = np.load(cp + ".npy").astype(np.float32)
+            print(f"  calibrate_kv: cached {cp}.npy ({len(kv)} layers, {len(toks)} tokens" +
+                  (f", per channel: {kv_channel})" if kv_channel else ")"))
+        else:
+            kv = calibrate_kv(m, toks, max_len, kv_channel)
+            print(f"  calibrate_kv: {len(kv)} layers on {len(toks)} tokens" +
+                  (f", per channel: {kv_channel}" if kv_channel else ""))
+            if cp is not None:
+                os.makedirs(os.path.dirname(cp), exist_ok=True)
+                np.save(cp + ".tmp.npy", kv)
+                os.replace(cp + ".tmp.npy", cp + ".npy")
+                with open(cp + ".txt", "w") as f:    # (what it is: the key's inputs, readable)
+                    f.write(f"model {os.path.abspath(model_dir)}\nlayers {layers}\nrope {bool(rope)}\n"
+                            f"max_len {max_len}\ntokens {len(toks)} ({kv_calib[0] if kv_calib else 'export_hf.CALIB'})\n"
+                            f"channel {kv_channel!r}\nversion {KV_CACHE_VERSION}\n")
     if quant:
         print("  quantize:", quantize(m))
     if slots > 1 and not attn:
@@ -1202,6 +1241,8 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
             fx.programs[name] = ep
         exp = aot.export(fx)
     mlir, irpa = os.path.join(out, "qllama.mlir"), os.path.join(out, "qllama.irpa")
+    if getattr(w, "kv_scales", None) is not None:          # (the scales used: --kv-scales of a later export)
+        np.save(os.path.join(out, "kv_scales.npy"), w.kv_scales)
     exp.save_mlir(mlir)
     aot.save_module_parameters(irpa, w)
     with open(os.path.join(out, "abi.txt"), "w") as f:      # (sa-llm-run --abi: test_hf_generic --skip-export)
