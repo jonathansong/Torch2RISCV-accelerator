@@ -391,6 +391,59 @@ As §6.1 and §6.2.
     V10, V11);
   - the sampler's unit tests (`test_sampling.py`): PASS.
 
+### 8.5 P5: the board (2026-12-30)
+
+Bundles `deploy_hfgen_{qwen3,llama}c_s2` (two slots, packed K per slot, per-row
+lengths, prefill 16, max-len 2048, MR = 2, row pitch; built in P2), the aarch64
+engine, `sa-llm-server` and llama.cpp of P4, on the board in `/home/ubuntu/p5`
+(`BUNDLE_TAG=s2`; `board_sa_llm_server.sh` and `board_vllm_sa.sh` take it now, and
+`REMOTE_DIR`). Results in `build/deploy_hfgen_*c_s2/results/p5`.
+
+- **E** (`board_llm_engine.sh`: the CLI, E1–E10, E11 a hung list): PASS, both.
+- **R** (`board_remote.sh`: R1–R8, R7 DEVICE_LOST and a new launch): PASS, both.
+  (R8 first failed: it expected one slot; it now reads the bundle's.)
+- **L** (`board_llama_sa.sh`: L1–L10): PASS, both. L10 at first: the tokens
+  equal, the log-probabilities 1.1e-3 off. llama-server's
+  `get_token_probabilities` sums the softmax in float32 in array order, which with
+  a vocabulary of 1.3–1.5·10^5 loses the tail; the check now computes the
+  reference the same way (the order of `std::partial_sort` of one, then a float32
+  sum): an error of 0 on both models (1.1e-3 against float64).
+- **V** (vLLM on the host, `sa-llm-server` on the board through an SSH tunnel:
+  V1–V11, V9 with a hung device and a new launch): PASS, both; V10's
+  log-probabilities within 1.9e-7 of the engine's logits.
+
+**Throughput** (`integrations/llama.cpp-sa/bench_two_llama_sa.py`: llama-server
+`-np 2` on the board, 48 tokens a request, greedy, the median time between a
+request's tokens):
+
+| | context | one request | two at once, each | together | gain | §2 / P2 `decode2` |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3-0.6B | ~56 | 82.7 ms | 111.9 ms | 17.75 tok/s | 1.47× | 1.51× |
+| | ~1924 | 133.5 ms | 213.5 ms | 9.30 tok/s | 1.24× | 1.27× (2048) |
+| Llama-3.2-1B | ~56 | 124.9 ms | 147.1 ms | 13.50 tok/s | 1.69× | 1.72× |
+| | ~1924 | 176.8 ms | 248.6 ms | 7.98 tok/s | 1.41× | 1.42× (2048) |
+
+The framework keeps the gain of `decode2`: within 3% of the module's own
+(§8.2; the difference is not broken down).
+
+**Prefill next to decode** (§6.3): A decodes at short context; B arrives with a
+prompt of 256 tokens. llama-server puts A's token and a piece of B's prompt
+(n_batch − 1 tokens) in one step, so A waits for the piece:
+
+| n_batch | Qwen3: B's first token | A's gaps (median, max) | Llama: B's first token | A's gaps (median, max) |
+|---:|---:|---:|---:|---:|
+| 16 | 13.8 s | 0.78 s, 1.26 s | 20.4 s | 1.15 s, 1.95 s |
+| 64 | 12.2 s | 2.69 s, 3.02 s | 18.0 s | 4.04 s, 4.36 s |
+| 256 | 11.2 s | one gap of 11.0 s | 16.5 s | one gap of 16.3 s |
+
+(A alone: 82 ms and 124 ms.) With n_batch 16 the other sequence waits about one
+chunk at a time (a gap under 2 s) and the prompt takes 23–24% longer; with the
+whole prompt in one step it stops for the prompt's whole time. 16 is the setting
+for two users; the time per chunk grows with the context, so at long context the
+gaps grow too (not measured). A piece of 15 (n_batch 16 less A's token) is one
+chunk of 16 with a row of padding; a step that ran B's chunk and A's row in one
+module call is §6.3's next design.
+
 ## 9. Open questions
 
 - Does IREE keep two dynamic dimensions apart through the generalization over

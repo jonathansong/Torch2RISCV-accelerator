@@ -351,8 +351,10 @@ def main():
     t, p = read_frame(s)
     st = struct.unpack_from("<I", p)[0]
     s.close()
+    ex = set(json.load(open(os.path.join(args.bundle, "manifest.json"))).get("exports") or ())
+    want = 1 + sum(f"main_{k}" in ex for k in range(1, 8))      # (the bundle's KV cache slots)
     check("R8 protocol 2: HELLO_OK with the slots; an EVAL of no session: refused (INVALID_ARG)",
-          T.STATUS[st_h] == "OK" and ver == 2 and slots == 1 and T.STATUS[st] == "INVALID_ARG",
+          T.STATUS[st_h] == "OK" and ver == 2 and slots == want and T.STATUS[st] == "INVALID_ARG",
           f"{T.STATUS[st_h]} v{ver} slots {slots}, {T.STATUS[st]}")
     time.sleep(0.5)
     v1 = socket.socket()

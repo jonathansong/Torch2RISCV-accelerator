@@ -169,11 +169,26 @@ def ref_logprobs(args, prompt, n):
         rows, out = got.reshape(-1, args.n_vocab)[-n - 1:-1], toks[len(prompt):len(prompt) + n]
         if [int(np.argmax(x)) for x in rows] != out:
             raise RuntimeError("sa-llm-run's logits rows are not its tokens'")
-    lp = []
-    for x, t in zip(rows, out):
-        x = np.asarray(x, np.float64)
-        lp.append(float(x[t] - x.max() - np.log(np.exp(x - x.max()).sum())))
-    return out, lp
+    return out, [server_logprob(x, t) for x, t in zip(rows, out)], [exact_logprob(x, t) for x, t in zip(rows, out)]
+
+
+def exact_logprob(x, t):
+    x = np.asarray(x, np.float64)
+    return float(x[t] - x.max() - np.log(np.exp(x - x.max()).sum()))
+
+
+def server_logprob(x, t):
+    """llama-server's log-probability of token t (get_token_probabilities with
+    n_probs 1): std::partial_sort of one moves each new running maximum to the
+    front, then a float32 sum in that order. With a vocabulary of 10^5 the sum
+    loses the tail (up to ~1e-3 in the log), so the check emulates it."""
+    a = np.asarray(x, np.float32).copy()
+    for i in np.flatnonzero(a[1:] > np.maximum.accumulate(a)[:-1]) + 1:
+        if a[i] > a[0]:
+            a[0], a[i] = a[i], a[0]
+    p = np.exp(a - a[0], dtype=np.float32)
+    total = np.cumsum(p, dtype=np.float32)[-1]
+    return float(np.log(np.float32(np.exp(np.float32(x[t]) - a[0], dtype=np.float32) / total)))
 
 
 def main():
@@ -347,15 +362,16 @@ def main():
         finally:
             log_c = srv.stop()
 
-        def err(name, ref):
+        def err(name, ref, k=1):
             got = [p["logprob"] for p in out[name]["completion_probabilities"]]
-            return max(abs(g - w) for g, w in zip(got, ref[1])) if len(got) == len(ref[1]) else float("inf")
+            return max(abs(g - w) for g, w in zip(got, ref[k])) if len(got) == len(ref[k]) else float("inf")
         m = re.findall(r"(\d+) decode steps of several sequences", log_c)     # (logged at 1, 2, 4, ..)
         nb = int(m[-1]) if m else 0
         e = max(err("A", ra), err("B", rb))
+        e_exact = max(err("A", ra, 2), err("B", rb, 2))     # (against float64: llama-server's float32 sum)
         check("L10 two requests on two slots: each as alone, decoded together",
-              same(out["A"]["tokens"], ra[0]) and same(out["B"]["tokens"], rb[0]) and e < 1e-4 and nb > 0
-              , f"{out['A']['tokens']} vs {ra[0]}, {out['B']['tokens']} vs {rb[0]}; log-prob error {e:.1e}; {nb} joint steps")
+              same(out["A"]["tokens"], ra[0]) and same(out["B"]["tokens"], rb[0]) and e < 1e-5 and nb > 0
+              , f"{out['A']['tokens']} vs {ra[0]}, {out['B']['tokens']} vs {rb[0]}; log-prob error {e:.1e} (as llama-server sums; {e_exact:.1e} against float64); {nb} joint steps")
         q, p3 = out["Q"], out["P3"]
         check("L10 per slot: the KV reused, truncated at an edit, while the other decodes",
               same(later["tokens"], refs["P1"]) and same(q["tokens"], rq) and q["timings"]["prompt_n"] <= len(Q) - 16

@@ -399,7 +399,7 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
 | **FP16 GEMV** ([`fp16_gemv_design.md`](fp16_gemv_design.md)) | unquantized FP16 checkpoints in decode (Qwen2.5-0.5B prototype, 50 MHz, two ports) | 3–4 weeks (stages F1–F6) |
 | Shared experts and sigmoid routers (Qwen2-MoE, DeepSeek-style) | today `moe_rewrite` raises `NotImplementedError` | 1–2 weeks |
 | New model families (Phi, Mistral, …) | the most direct measure of generality: count the frontend and compiler changes each needs | days each |
-| Contexts beyond 2048, batch > 1 | long-document use; serving several requests. Two sequences per step exist in the export, the engine (`sa_llm_eval_batch`) and on the core (plan B rows, [`multirow_gemv_design.md`](multirow_gemv_design.md)); llama.cpp and vLLM still serve one sequence (llama.cpp queues, a second remote client gets `BUSY`) | medium to large |
+| Contexts beyond 2048, batch > 1 | long-document use; serving several requests. Two sequences per step exist in the export, the engine (`sa_llm_eval_batch`) and on the core (plan B rows, [`multirow_gemv_design.md`](multirow_gemv_design.md)); llama.cpp and vLLM serve two (2026-12-30, [`two_sequence_serving_design.md`](two_sequence_serving_design.md)); more needs MR > 2 (does not fit the LUTs) or several module calls a step | medium to large |
 | Sampling without the full logits row | sampled decoding costs 6.5–26.5 ms per token over greedy when the host samples ([`results_v3.0.md`](results_v3.0.md) §3); a Top-k on the device or the board's ARM would send k values instead of 49k–262k | days to 1 week |
 
 **MoE prefill.** Today a prefill chunk's rows each run their own k experts, one
@@ -578,11 +578,13 @@ multi-row GEMV). W4A8 is not planned.
      1.79× (Qwen3: 239.4 → 133.8 ms; 126.9 with MR = 2), 1.17× (Llama).
 3. **The MoE small items**: router + Top-k in one program, then the k-expert
    kernel. About a quarter faster for Granite, with no hardware change.
-4. **Two sequences in serving**: llama.cpp and vLLM through `sa_llm_eval_batch` and
-   plan B rows, so the multi-row GEMV's throughput reaches a user. Per-row attention
-   lengths (`multirow_gemv_design.md` §6) go with it. Design (2026-12-30):
-   [`two_sequence_serving_design.md`](two_sequence_serving_design.md), per-row
-   lengths, packed K per slot, the remote protocol and both frameworks, stages P1–P6.
+4. ~~**Two sequences in serving**~~: **done 2026-12-30** (stages P1–P5 of
+   [`two_sequence_serving_design.md`](two_sequence_serving_design.md): per-row
+   attention lengths, packed K per slot, remote protocol 2, llama.cpp `-np 2` and
+   vLLM `max_num_seqs` 2). On the board through llama-server, two requests at once
+   give 1.47× (Qwen3) and 1.69× (Llama) one request's tokens per second at short
+   context, 1.24× and 1.41× near 2048. Left: P6 (plan B with per-row lengths) and a
+   step that runs a prefill chunk next to a decode row (§6.3 there).
 5. **Device-side argmax and Top-k**: an index-carrying max reduction for plan B, and
    sampling without moving the logits row (§2).
 6. **MoE prefill (M6).**

@@ -113,7 +113,9 @@ Building `iree-compile` from source takes 1–2 hours with 4 jobs.
 - One sequence at a time, also through llama.cpp and vLLM, where further requests queue; contexts up to 2048 tokens (Gemma: 512).
 - Granite has no chunked prefill yet, so its prompt is processed token by token.
 - Only models compiled ahead of time; llama.cpp cannot run arbitrary GGUF files on the accelerator.
-- Planned: CI, serving two sequences through llama.cpp and vLLM. See [future work](docs/future_work.md).
+- Two sequences served through llama.cpp (`-np 2`) and vLLM on bundles exported with `--slots 2`
+  (2026-12-30, [design and results](docs/two_sequence_serving_design.md)).
+- Planned: CI. See [future work](docs/future_work.md).
 
 ## Documentation
 

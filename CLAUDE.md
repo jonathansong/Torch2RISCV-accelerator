@@ -114,5 +114,6 @@ PicoRV32 control core). Start with `README.md`, then
   (MoE), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
 - MoE on the sim needs `SA_RV=<dir with rvcode_host.so> SA_RV_ONLY=rv_only` (the Top-k is
   embedded RISC-V code, run whatever `SA_RV` says on the board).
-- Next: `docs/future_work.md` §5 (CI, codegen report and what-if, MoE items, two sequences
-  in serving, device argmax / Top-k, MoE prefill, FP16 GEMV; W4A8 is not planned).
+- Two sequences in serving: done (P1–P5, `docs/two_sequence_serving_design.md` §8; board
+  bundles `build/deploy_hfgen_{qwen3,llama}c_s2`, on the board with `/home/ubuntu/p5`).
+- Next: `docs/future_work.md` §5 (CI, codegen report and what-if, MoE items, device argmax / Top-k, MoE prefill, FP16 GEMV; W4A8 is not planned).
