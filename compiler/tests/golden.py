@@ -77,6 +77,9 @@ CASES = [
     # the full Llama-3.2-1B's attention kernels (decode, prefill chunk) as on the board: MR = 1, rv32 code,
     # G = 4: at T = 2048 the softmax's sum lands within LEN words of ACC's end (a REDUCE through bank 0)
     ("kp_llama_full", "build/kp/llamac_attn/sa_sources", ["--iree-sa-max-dynamic=2048", "--iree-sa-riscv"]),
+    # two slots (docs/two_sequence_serving_design.md P2): SmolLM2, 2 layers, decode2 with a valid per row and
+    # the packed K cache per slot (kp<l>_s), prefill chunks of 16 on either slot; MR = 2, row pitch
+    ("kp_smollm2_s2", "build/kp/smollm2_l2_s2/sa_sources", []),
 ]
 
 

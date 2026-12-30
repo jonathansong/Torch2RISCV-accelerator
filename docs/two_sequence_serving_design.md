@@ -1,6 +1,6 @@
 # Two sequences in serving: per-row attention lengths, packed K per slot, the frameworks
 
-Status (2026-12-30): P1 done (§8.1); P2–P6 open. `future_work.md` §5 item 4.
+Status (2026-12-30): P1 and P2 done (§8.1, §8.2); P3–P6 open. `future_work.md` §5 item 4.
 
 The multi-row GEMV (`multirow_gemv_design.md`) gives `decode2`: one token of
 each of two sequences per step, every weight read once for both. On the board it
@@ -277,6 +277,55 @@ through IREE); it starts with the 2-layer SmolLM2 export.
   traces through `perf_model` (128 B / cycle GEMV): 808k cycles with one `valid`,
   756k per row (−6.4%), the same commands: the short row's attention loops run
   over 16 positions instead of 208.
+
+### 8.2 P2: packed K per slot (2026-12-30)
+
+- **Export.** `k_packed_auto` packs K for up to 4 slots when `decodeS` has a
+  `valid` per row. `kp<l>_s` per layer and slot; `decodeS`'s row s rebuilds the
+  group at its own `T_s / 16` of `kp<l>_s`. No compiler change.
+- **Limit found.** Packed K with a prefill chunk of 2 to 15 rows puts the
+  chunk's attention on the host (`--prefill 2`: one dispatch, "a -inf mask not
+  merged into its max reduction"; one slot not tried). The two-slot exports
+  use chunks of 16, as the release exports do.
+- **Sim** (2-layer SmolLM2, `--slots 2 --prefill 16`, MR = 2, row pitch;
+  `build/p1/smol_s2kp16`): 210 executables, all on the accelerator.
+  `test_llm_slots.py` S1–S4 bit-exact at prompts (37, 13), (150, 3), (5, 140),
+  (200, 120); the logits byte-identical with the same export unpacked
+  (`SA_K_PACKED=0`). `dispatch_check` at T = 256 / 48 / 144 `--dirty` and
+  16 `--pos 0`: OK 210. Golden case `kp_smollm2_s2` (212 new dispatches, none
+  of the others changed).
+- **Board** (overlay of record `..._pn_lm128_pcpi_rp`; bundles
+  `build/deploy_hfgen_{qwen3,llama}c_s2`: whole models, `--slots 2 --prefill 16
+  --max-len 2048`, `SA_GEMV_MR=2 SA_GEMV_RPITCH=1`; windows 1260 / 1388 MB; logs in
+  their `results/`). S1–S4 bit-exact for both. S8, `test_llm_slots.py --sweep`,
+  16 steps a phase, ms per step; the ratio is tokens per second of `decode2`
+  against the same bundle's `main` (one sequence):
+
+  | T | Qwen3 `main` | Qwen3 `decode2` | ratio | Llama `main` | Llama `decode2` | ratio |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 64 | 80.5 | 107.1 | 1.51× | 123.1 | 143.1 | 1.72× |
+  | 256 | 85.3 | 116.6 | 1.46× | 130.8 | 153.5 | 1.70× |
+  | 512 | 91.8 | 129.5 | 1.42× | 135.0 | 166.3 | 1.62× |
+  | 1024 | 107.5 | 158.4 | 1.36× | 149.4 | 194.4 | 1.54× |
+  | 2048 | 136.0 | 213.6 | 1.27× | 177.6 | 249.7 | 1.42× |
+
+  Row a at T, row b at 48 tokens (T = 64), against the mean of the two `main`
+  steps:
+
+  | T of row a | Qwen3 `decode2` | ratio | Llama `decode2` | ratio |
+  |---:|---:|---:|---:|---:|
+  | 256 | 112.0 | 1.48× | 148.1 | 1.70× |
+  | 1024 | 132.8 | 1.41× | 168.8 | 1.61× |
+  | 2048 | 160.4 | 1.34× | 196.3 | 1.53× |
+
+- **Against §2.** The model gave Qwen3's `decode2` at 2048 as 223.1 ms
+  (measured 213.6), Llama's as 256.7 (249.7), and Qwen3 with rows at 2048 and 64
+  as 163.7 (160.4): within 5%, a little pessimistic. At T = 2048 Qwen3's two
+  sequences give 1.27× one sequence's tokens per second, where the unpacked
+  `decode2` was modelled at 0.63×. Per-row lengths take Qwen3's mixed step from
+  213.6 to 160.4 ms (−25%).
+- The `main` of these bundles is the two-slot export's (MR = 2), 1–2 ms off the
+  single-slot packed-K bundles at MR = 1 (Qwen3 136.0 against 133.8 at 2048).
 
 ## 9. Open questions
 

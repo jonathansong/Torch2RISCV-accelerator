@@ -1,8 +1,9 @@
 # Decode attention at long context: analysis and a proposal
 
 Status: analysis (2026-12-29), [`future_work.md`](future_work.md) §5 item 2. The
-proposal (§6, no RTL change) is implemented and on by default for one sequence
-since 2026-12-30 (§6.1).
+proposal (§6, no RTL change) is implemented and on by default since 2026-12-30
+(§6.1): for one sequence, and for two slots with `decodeS`'s length per row
+([`two_sequence_serving_design.md`](two_sequence_serving_design.md) P2).
 
 ## 1. The question
 
@@ -170,7 +171,8 @@ against decode-only rows.
 ### 6.1 Implementation (2026-12-29)
 
 At the export, `SA_K_PACKED`: `auto` (the default since 2026-12-30) packs the K
-cache where it can and pays: one sequence, `max_len` a multiple of 16, the V cache
+cache where it can and pays: one sequence (or up to 4 slots with a `valid` per
+`decodeS` row, below), `max_len` a multiple of 16, the V cache
 packed, and a target with the GEMV unit at D = 16 (`SA_D=16`, `SA_GEMV_PORTS` > 0,
 read from the environment as `compile_sa.sh` does; at D = 8 the packed attention
 would run on the host). `0` turns it off, `1` forces it. Bit-exact: on the sim,
@@ -215,12 +217,16 @@ on the device. It is exact because the runtime pads T to a multiple of 16
 Group 0 is a dummy: a chunk at position 0 rebuilds it from 16 dummy rows in front of
 `kc`. The spare groups at the end cover the GEMV's last pass of 8 strips.
 
-Limits: one sequence (slots = 1), `max_len` a multiple of 16, prefill chunks of
-at most 16 rows (the export fails otherwise: `SA_K_PACKED=0`). With two sequences
-(`--slots 2`) the export keeps the unpacked K: decodeS's rows would each need their
-own group, at position / 16, and the device has no division (LDPARAM is
-`mem32 × mul + add`); that waits for per-row attention lengths (`future_work.md` §5
-item 4). The runtime pads T to a multiple of 16: the export writes `attn_pad.txt`,
+Limits: `max_len` a multiple of 16, prefill chunks of at most 16 rows (the export
+fails otherwise: `SA_K_PACKED=0`). A chunk of 2 to 15 rows puts its attention on
+the host (seen with `--prefill 2`; the release exports use 16). Several slots
+(`--slots 2`): each row of `decodeS` needs its own group, at its own T / 16, and
+the device has no division (LDPARAM is `mem32 × mul + add`). Since 2026-12-30
+`decodeS` takes a `valid` per row, so each row's T is a dimension of its own and
+the group offset is formed as for one sequence; `kp<l>_s` per slot
+([`two_sequence_serving_design.md`](two_sequence_serving_design.md) §3, §8.2).
+With `SA_ROW_VALID=0` (one `valid` for all rows) the export keeps the unpacked K.
+The runtime pads T to a multiple of 16: the export writes `attn_pad.txt`,
 and `test_hf_generic.py` sets `--pad` to the least common multiple of D and 16.
 
 One KV head (Gemma-3-270M): IREE drops the unit head dimension, so the

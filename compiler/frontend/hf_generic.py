@@ -70,7 +70,8 @@ VP_LANES = 16
 # device): T = the last position + 1 rounded up to 16 (sa_llm_attention_len
 # with pad 16; valid's dimension 16 * Tg). Group g at kp index g + 1, kc's rows
 # 16 further: a prefill at position 0 rebuilds a dummy group -1 from 16 dummy
-# rows. The same int8 values, so the same logits. One sequence (slots = 1).
+# rows. The same int8 values, so the same logits. Several slots: a kp<l>_s per
+# slot, decodeS's row s at its own valid_s's T (ROW_VALID).
 # SA_K_PACKED: 0 off, 1 on (an error where it cannot be), auto (the default) on
 # where it can and pays (k_packed_auto).
 K_PACKED_ENV = os.environ.get("SA_K_PACKED", "auto")
@@ -82,16 +83,19 @@ ROW_VALID = os.environ.get("SA_ROW_VALID", "1") != "0"
 
 def k_packed_auto(slots, max_len):
     """Whether the export packs the K cache: SA_K_PACKED=0 / 1, or auto: one
-    sequence (decodeS's rows would need each row's group, pos / 16, on the
-    device: future_work §5 item 4), max_len a multiple of 16, the V cache packed,
+    sequence, or up to 4 with decodeS's valid per row (each row's group at its
+    own T / 16; with one valid for all rows it would be pos / 16, a division the
+    device lacks), max_len a multiple of 16, the V cache packed,
     and a target with the GEMV unit at D = 16 (SA_D, SA_GEMV_PORTS as for
     compile_sa.sh: elsewhere the packed attention and the group write would run
     on the host)."""
     if K_PACKED_ENV == "0":
         return False
-    ok = slots == 1 and max_len % VP_LANES == 0 and V_PACKED
+    # (several slots: decodeS with a valid per row, each row's group at its own T / 16;
+    # docs/two_sequence_serving_design.md §3.2)
+    ok = (slots == 1 or ROW_VALID and slots <= 4) and max_len % VP_LANES == 0 and V_PACKED
     if K_PACKED_ENV == "1":
-        assert ok, "packed K cache: one slot, max_len a multiple of 16, the V cache packed"
+        assert ok, "packed K cache: one slot (or up to 4 with SA_ROW_VALID), max_len a multiple of 16, the V cache packed"
         return True
     return ok and os.environ.get("SA_D", "8") == "16" and int(os.environ.get("SA_GEMV_PORTS", "0") or 0) > 0
 
@@ -570,9 +574,12 @@ class SaDecoder(HFDecoder):
             # (the dummy group first, then max_len / 16 groups rounded up to 8 (the GEMV's
             # passes of 8 groups read the last pass whole), and one more, as V: a slice
             # [:, 1:1 + T / 16] is never the whole dimension)
-            for l in range(L):
-                self.register_buffer(f"kp{l}", torch.zeros(cfg.num_key_value_heads, -(-max_len // (8 * VP_LANES)) * 8 + 2,
-                                                           hd, VP_LANES, dtype=torch.int8))
+            # (a buffer per layer and slot, as V's: kp{l}, kp{l}_s)
+            for x in sfx:
+                for l in range(L):
+                    self.register_buffer(f"kp{l}{x}", torch.zeros(cfg.num_key_value_heads,
+                                                                  -(-max_len // (8 * VP_LANES)) * 8 + 2,
+                                                                  hd, VP_LANES, dtype=torch.int8))
         if V_PACKED:
             # (16 positions more than attended: a slice [:, :T] is never the whole
             # block, so the export does not guard T != max_len on its layout)

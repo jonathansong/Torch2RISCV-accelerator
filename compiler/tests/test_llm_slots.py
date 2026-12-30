@@ -18,6 +18,8 @@ must give the same bytes:
   S5  a third session: BUSY; a session given twice: INVALID_ARG;
   S6  (timing, --time N) N decode steps of each session alone (main, main_1)
       against N decode2 steps of both: the wall time per step and per token.
+  S8  (--sweep L1,L2,..) decode time per step at each attention length: main,
+      main_1 and decode2 (--sweep-short Q: session b at Q tokens throughout).
   S7  (profile, --profile N, run with SA_PROFILE=1 or batch in the environment)
       after fresh prefills of 5 and 3 tokens, N main steps on slot 0, then
       (slot 0 prefilled again) N decode2 steps: libsa_llm's per-export device
@@ -73,6 +75,7 @@ class Slots:
         L.sa_llm_eval_batch.argtypes = [ctypes.POINTER(vp), ctypes.c_uint32, ctypes.POINTER(ctypes.c_int32),
                                         ctypes.POINTER(ctypes.c_float)]
         L.sa_llm_reset.argtypes = [vp]
+        L.sa_llm_truncate.argtypes = [vp, ctypes.c_uint32]
         L.sa_llm_n_slots.argtypes = [vp]
         L.sa_llm_n_slots.restype = ctypes.c_uint32
         L.sa_llm_last_error.argtypes = [vp]
@@ -113,6 +116,43 @@ class Slots:
 
     def reset(self, s):
         self.check("reset", self.L.sa_llm_reset(s))
+
+    def truncate(self, s, n):
+        self.check("truncate", self.L.sa_llm_truncate(s, n))
+
+
+def sweep(E, a, b, lengths, n, short, rng, n_vocab):
+    """S8: decode time against the attention length. Both sessions are extended
+    to each length L in turn (prefill of the new tokens), then n steps of each
+    alone (main, main_1) and n decode2 steps, each phase truncated back to L
+    after. With short > 0 session b stays at `short` tokens (rows at different
+    lengths: decodeS's valid per row)."""
+    print(f"S8 sweep, {n} steps a phase{'' if not short else f', b at {short} tokens'}:")
+    print("  L | main ms | main_1 ms | decode2 ms per step | ms per token | tokens/s vs one sequence")
+    E.reset(a)
+    E.reset(b)
+    have = {0: 0, 1: 0}
+    for L in lengths:
+        for i, (s, want) in enumerate(((a, L), (b, short or L))):
+            if want > have[i]:
+                E.eval(s, [int(t) for t in rng.integers(1, n_vocab, want - have[i])])
+                have[i] = want
+        Z = [int(t) for t in rng.integers(1, n_vocab, n)]
+
+        def timed(step, sessions):
+            t1 = time.perf_counter()
+            for i in range(n):
+                step(i)
+            dt = (time.perf_counter() - t1) / n
+            for s, h in sessions:
+                E.truncate(s, h)
+            return dt
+        t0 = timed(lambda i: E.eval(a, [Z[i]]), [(a, have[0])])
+        t1 = timed(lambda i: E.eval(b, [Z[i]]), [(b, have[1])])
+        t2 = timed(lambda i: E.batch([a, b], [Z[i], Z[i]]), [(a, have[0]), (b, have[1])])
+        one = (t0 + t1) / 2
+        print(f"  {L} | {1e3 * t0:.2f} | {1e3 * t1:.2f} | {1e3 * t2:.2f} | {1e3 * t2 / 2:.2f} | {2 * one / t2:.2f}x",
+              flush=True)
 
 
 def profile(E, a, b, xp, yq, n, rng, n_vocab):
@@ -162,10 +202,14 @@ def main():
     ap.add_argument("--mb", type=int, default=1100)
     ap.add_argument("--steps", type=int, default=4, help="decode2 steps (S3)")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--save", help="write the references and the decode2 rows (npz) here: another build's to compare")
     ap.add_argument("--p", type=int, default=37, help="X's prompt (slot 0)")
     ap.add_argument("--q", type=int, default=13, help="Y's prompt (slot 1)")
     ap.add_argument("--profile", type=int, default=0, help="S7: profiled steps of main and of decode2 (0: none)")
     ap.add_argument("--only-profile", action="store_true", help="skip S1-S4 (and S6)")
+    ap.add_argument("--sweep", help="S8: comma-separated attention lengths (prompt tokens) to time decode at")
+    ap.add_argument("--sweep-short", type=int, default=0, help="S8: session b stays at this many tokens")
+    ap.add_argument("--sweep-steps", type=int, default=16)
     ap.add_argument("--trace", help="the simulator's command trace (sa_sim_server.py --trace)")
     args = ap.parse_args()
     if args.bundle:
@@ -220,6 +264,8 @@ def main():
             o = E.batch([b, a], [Y[q + k - 1], X[p + k - 1]])
             same(f"step {k - 1} (sessions reversed), row Y", o[0], RY[q + k - 1])
             same(f"step {k - 1} (sessions reversed), row X", o[1], RX[p + k - 1])
+            if args.save:
+                np.savez(args.save, RX=np.stack(RX), RY=np.stack(RY), last=o)
             print("S4 a batch of one session:")
             E.reset(a)
             E.eval(a, X[:p])
@@ -254,6 +300,9 @@ def main():
                       f"{2 * one / two:.2f}x the tokens per second)")
         if args.profile:
             profile(E, a, b, X[:p], Y[:q], args.profile, rng, args.n_vocab)
+        if args.sweep:
+            sweep(E, a, b, [int(x) for x in args.sweep.split(",")], args.sweep_steps, args.sweep_short, rng,
+                  args.n_vocab)
         E.L.sa_llm_session_destroy(a)
         E.L.sa_llm_session_destroy(b)
         E.L.sa_llm_close(E.e)
