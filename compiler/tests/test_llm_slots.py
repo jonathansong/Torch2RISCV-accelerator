@@ -65,7 +65,7 @@ def stage(src, bundle, prefill, n_ctx, pad, n_vocab):
 class Slots:
     """libsa_llm through ctypes: one engine, its sessions."""
 
-    def __init__(self, lib, bundle):
+    def __init__(self, lib, bundle, endpoint=b"local"):
         self.L = L = ctypes.CDLL(lib)
         vp = ctypes.c_void_p
         L.sa_llm_open.argtypes = [ctypes.POINTER(TE.Config), ctypes.POINTER(vp)]
@@ -83,7 +83,7 @@ class Slots:
         L.sa_llm_session_destroy.argtypes = [vp]
         L.sa_llm_close.argtypes = [vp]
         self.cb = TE.CANCEL_FN()
-        cfg = TE.Config(ctypes.sizeof(TE.Config), b"local", bundle.encode(), self.cb, None)
+        cfg = TE.Config(ctypes.sizeof(TE.Config), endpoint, bundle.encode(), self.cb, None)
         self.e = vp()
         self.check("open", L.sa_llm_open(ctypes.byref(cfg), ctypes.byref(self.e)))
         self.info = TE.Info(ctypes.sizeof(TE.Info))
@@ -194,6 +194,8 @@ def main():
     ap.add_argument("--board", action="store_true", help="on the board (the overlay loaded by the launcher)")
     ap.add_argument("--time", type=int, default=0, help="S6: timed decode steps (0: none)")
     ap.add_argument("--lib", default=TE.HOST_LIB)
+    ap.add_argument("--serve", help="sa-llm-server: S1-S5 through it and libsa_llm_remote.so (--lib's default then "
+                    "the remote library; protocol 2, several sessions over one connection)")
     ap.add_argument("--prefill", type=int, default=2, help="the export's prefill chunk")
     ap.add_argument("--n-ctx", type=int, default=256)
     ap.add_argument("--pad", type=int, default=16)
@@ -223,14 +225,22 @@ def main():
     p, q, k = args.p, args.q, args.steps
     X = [int(t) for t in rng.integers(1, args.n_vocab, p + k)]
     Y = [int(t) for t in rng.integers(1, args.n_vocab, q + k)]
-    sim = None
-    if not args.board:
+    sim = served = None
+    endpoint = b"local"
+    if args.serve:
+        if args.lib == TE.HOST_LIB:
+            args.lib = os.path.join(os.path.dirname(TE.HOST_LIB), "libsa_llm_remote.so")
+        served = TE.Served(argparse.Namespace(board=args.board, d=args.d, mb=args.mb, serve=args.serve,
+                                              bundle=os.path.abspath(bundle)))
+        endpoint = served.endpoint.encode()
+        print(f"remote: {served.endpoint} (server log {served.log})")
+    elif not args.board:
         sim = TE.Sim(args.d, args.mb, ("--trace", args.trace) if args.trace else ())
         os.environ["SA_SIM_SOCKET"] = sim.sock
     t0 = time.time()
     ok = True
     try:
-        E = Slots(args.lib, bundle)
+        E = Slots(args.lib, bundle, endpoint)
         print(f"slots: {E.L.sa_llm_n_slots(E.e)}")
         a, b = E.session(), E.session()
         E.session(want=8)                           # S5: BUSY
@@ -309,6 +319,8 @@ def main():
     finally:
         if sim:
             sim.done(False)  # (the engine keeps its simulator connection after sa_llm_close: stopped here)
+        if served:
+            served.stop()
     print(f"slots {'PASS' if ok else 'FAIL'} ({time.time() - t0:.0f} s)")
     return 0 if ok else 1
 

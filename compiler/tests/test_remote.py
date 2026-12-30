@@ -15,6 +15,12 @@ them byte for byte.
     R6  a second client: BUSY, the first goes on
     R7  (--lost, the board) DEVICE_LOST: the server exits, a new launch, the client
         connects again and is right
+    R8  protocol 2 (docs/two_sequence_serving_design.md §5.2): an EVAL naming no
+        session is refused; a client of this library against a server that speaks
+        only protocol 1 (a stand-in answering HELLO as the version 1 server did)
+        falls back to it: one slot
+    (the client's protocol: 2, or SA_LLM_REMOTE_PROTO=1; two sessions over one
+    connection: test_llm_slots.py --serve)
     test_remote.py --bundle build/deploy_hfgen_smollm2c_v314                 (the simulator)
     board (as root, not under the launcher): --board --lib .../libsa_llm_remote.so --serve .../sa-llm-server
         --launch "python3 board_launcher.py --mb MB --" --lost
@@ -334,6 +340,60 @@ def main():
           T.STATUS[st] == "INVALID_ARG" and n_past == 0 and T.STATUS[st2] == "OK" and n_past2 == 1,
           f"{T.STATUS[st]} (n_past {n_past}), {T.STATUS[st2]} (n_past {n_past2})")
     time.sleep(0.5)
+
+    # R8: protocol 2 refusals; the fallback to a version 1 server
+    s = socket.create_connection(("127.0.0.1", port))
+    s.sendall(frame(1, struct.pack("<II", 2, 1)))
+    t, p = read_frame(s)
+    st_h, ver = struct.unpack_from("<II", p)
+    slots = struct.unpack_from("<I", p, 24)[0] if len(p) >= 32 else None
+    s.sendall(frame(3, struct.pack("<IIII", 0, 0, 0, 1) + struct.pack("<i", X[0])))
+    t, p = read_frame(s)
+    st = struct.unpack_from("<I", p)[0]
+    s.close()
+    check("R8 protocol 2: HELLO_OK with the slots; an EVAL of no session: refused (INVALID_ARG)",
+          T.STATUS[st_h] == "OK" and ver == 2 and slots == 1 and T.STATUS[st] == "INVALID_ARG",
+          f"{T.STATUS[st_h]} v{ver} slots {slots}, {T.STATUS[st]}")
+    time.sleep(0.5)
+    v1 = socket.socket()
+    v1.bind(("127.0.0.1", 0))
+    v1.listen(4)
+    hellos = []
+
+    def v1_server():
+        # (as the version 1 server: protocol 2 refused with version 1, then version 1 accepted)
+        for _ in range(2):
+            c, _ = v1.accept()
+            _t, hp = read_frame(c)
+            want = struct.unpack_from("<I", hp)[0]
+            hellos.append(want)
+            ok = want == 1
+            msg = b"" if ok else b"protocol 2 / ABI 1, the server's 1 / 1"
+            head = struct.pack("<7I", 0 if ok else 3, 1, V, 256, M, 16, 2) + b"{}"
+            c.sendall(frame(2, head + struct.pack("<I", len(msg)) + msg))
+            if ok:
+                time.sleep(0.5)
+            c.close()
+    th = threading.Thread(target=v1_server, daemon=True)
+    th.start()
+    L = ctypes.CDLL(args.lib)
+    L.sa_llm_open.argtypes = [ctypes.POINTER(T.Config), ctypes.POINTER(ctypes.c_void_p)]
+    L.sa_llm_n_slots.argtypes = [ctypes.c_void_p]
+    L.sa_llm_n_slots.restype = ctypes.c_uint32
+    L.sa_llm_close.argtypes = [ctypes.c_void_p]
+    e1 = ctypes.c_void_p()
+    cfg = T.Config(ctypes.sizeof(T.Config), f"tcp://127.0.0.1:{v1.getsockname()[1]}".encode(), args.bundle.encode(),
+                   T.CANCEL_FN(), None)
+    r = L.sa_llm_open(ctypes.byref(cfg), ctypes.byref(e1))
+    n_sl = L.sa_llm_n_slots(e1) if T.STATUS[r] == "OK" else None
+    if T.STATUS[r] == "OK":
+        L.sa_llm_close(e1)
+    th.join(timeout=10)
+    v1.close()
+    want_hellos = [1] if os.environ.get("SA_LLM_REMOTE_PROTO") == "1" else [2, 1]
+    check("R8 a server of protocol 1: the client falls back to it, one slot",
+          T.STATUS[r] == "OK" and n_sl == 1 and hellos[:len(want_hellos)] == want_hellos,
+          f"{T.STATUS[r]}, HELLOs {hellos}, slots {n_sl}")
 
     # R7: DEVICE_LOST (the board): the server exits; a new launch; connected again, right
     if args.lost:

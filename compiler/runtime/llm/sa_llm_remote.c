@@ -5,11 +5,15 @@
 //
 // One step is one round trip. A broken connection (or no frame for
 // SA_LLM_REMOTE_TIMEOUT_MS, default 120000: PROGRESS frames during a long
-// prefill keep it alive) gives SA_LLM_DISCONNECTED; every call then fails
-// the same way, except sa_llm_reset, which connects again (an empty session).
-// An EVAL is never resent: whether it ran is not known. After the server's
-// DEVICE_LOST the server exits; sa_llm_reset connects again too (once a new
-// server listens).
+// prefill keep it alive) gives SA_LLM_DISCONNECTED; every call on any session
+// then fails the same way, except sa_llm_reset, which connects again if needed
+// and gives its session an empty one on the server (the other sessions each
+// need their own sa_llm_reset). An EVAL is never resent: whether it ran is not
+// known. After the server's DEVICE_LOST the server exits; sa_llm_reset connects
+// again too (once a new server listens).
+//
+// Protocol version 2 (several sessions, EVAL_BATCH) when the server speaks it,
+// else 1 (one session); SA_LLM_REMOTE_PROTO=1 asks for version 1.
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -27,21 +31,26 @@
 #include "sa_llm.h"
 #include "sa_llm_proto.h"
 
+#define MAX_SESSIONS 8
+
 struct sa_llm_engine {
   char host[256];
   char port[16];
   int fd;                    // -1: not connected
+  uint32_t version;          // the protocol spoken (1 or 2)
+  uint32_t n_slots;          // the server's sessions at most (1 with version 1)
   sa_llm_info_t info;
   int (*should_cancel)(void* user);
   void* user;
-  sa_llm_session_t* session;
+  sa_llm_session_t* sessions[MAX_SESSIONS];
   char* manifest;
-  uint32_t n_past;
   char last_error[2048];
 };
 
 struct sa_llm_session {
   sa_llm_engine_t* e;
+  int64_t id;                // the server's session (-1: none: connect or reset first)
+  uint32_t n_past;
 };
 
 static void set_error(sa_llm_engine_t* e, const char* fmt, ...) {
@@ -63,10 +72,12 @@ static int timeout_ms(void) {
   return t > 0 ? t : 120000;
 }
 
+// (every session loses its server session: each needs sa_llm_reset)
 static void disconnect(sa_llm_engine_t* e) {
   if (e->fd >= 0) close(e->fd);
   e->fd = -1;
-  e->n_past = 0;
+  for (int i = 0; i < MAX_SESSIONS; ++i)
+    if (e->sessions[i]) e->sessions[i]->id = -1, e->sessions[i]->n_past = 0;
 }
 
 static bool write_all(int fd, const void* p, size_t n) {
@@ -166,9 +177,11 @@ static uint32_t u32_at(const char* p, uint32_t i) {
   return v;
 }
 
-// connects and says HELLO; the session starts empty
-static sa_llm_status_t connect_hello(sa_llm_engine_t* e) {
+// connects and says HELLO in `version`; no session on the server yet (version
+// 1: the server's one session, empty)
+static sa_llm_status_t connect_hello_v(sa_llm_engine_t* e, uint32_t version, uint32_t* server_version) {
   disconnect(e);
+  *server_version = 0;
   struct addrinfo hints = {0}, *res = NULL;
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
@@ -193,7 +206,7 @@ static sa_llm_status_t connect_hello(sa_llm_engine_t* e) {
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   e->fd = fd;
-  uint32_t hello[2] = {SA_LLM_PROTO_VERSION, SA_LLM_ABI_VERSION};
+  uint32_t hello[2] = {version, SA_LLM_ABI_VERSION};
   char* p;
   uint32_t len;
   if (!send_frame(e, SA_LLM_MSG_HELLO, hello, sizeof(hello), NULL, 0) ||
@@ -204,12 +217,19 @@ static sa_llm_status_t connect_hello(sa_llm_engine_t* e) {
   sa_llm_status_t st = SA_LLM_DISCONNECTED;
   if (len >= 28) {
     st = (sa_llm_status_t)u32_at(p, 0);
-    uint32_t nm = u32_at(p, 6);
-    if (28 + (uint64_t)nm + 4 <= len) {
-      uint32_t m = u32_at(p + 28 + nm, 0);
+    *server_version = u32_at(p, 1);
+    // (n_slots only in a version 2 answer that says OK)
+    uint32_t h = st == SA_LLM_OK && *server_version >= 2 ? 32 : 28;
+    uint32_t nm = len >= h ? u32_at(p, h / 4 - 1) : 0;
+    if (len >= h && h + (uint64_t)nm + 4 <= len) {
+      uint32_t m = u32_at(p + h + nm, 0);
       if (st != SA_LLM_OK)
-        set_error(e, "sa_llm_remote: %s: %.*s", sa_llm_status_name(st), (int)(m < len ? m : 0), p + 32 + nm);
+        set_error(e, "sa_llm_remote: %s: %.*s", sa_llm_status_name(st), (int)(m < len ? m : 0), p + h + 4 + nm);
       if (st == SA_LLM_OK) {
+        e->version = *server_version;
+        e->n_slots = h == 32 ? u32_at(p, 6) : 1;
+        if (e->n_slots < 1) e->n_slots = 1;
+        if (e->n_slots > MAX_SESSIONS) e->n_slots = MAX_SESSIONS;
         e->info.n_vocab = u32_at(p, 2);
         e->info.n_ctx = u32_at(p, 3);
         e->info.prefill_chunk = u32_at(p, 4);
@@ -217,7 +237,7 @@ static sa_llm_status_t connect_hello(sa_llm_engine_t* e) {
         free(e->manifest);
         e->manifest = malloc(nm + 1);
         if (e->manifest) {
-          memcpy(e->manifest, p + 28, nm);
+          memcpy(e->manifest, p + h, nm);
           e->manifest[nm] = 0;
         }
       }
@@ -228,12 +248,21 @@ static sa_llm_status_t connect_hello(sa_llm_engine_t* e) {
   }
   free(p);
   if (st != SA_LLM_OK) disconnect(e);
-  e->n_past = 0;
+  return st;
+}
+
+// version 2, or 1 with a server that speaks only 1 (or SA_LLM_REMOTE_PROTO=1)
+static sa_llm_status_t connect_hello(sa_llm_engine_t* e) {
+  const char* pv = getenv("SA_LLM_REMOTE_PROTO");
+  uint32_t want = pv && atoi(pv) == 1 ? 1u : SA_LLM_PROTO_VERSION, sv = 0;
+  sa_llm_status_t st = connect_hello_v(e, want, &sv);
+  if (st == SA_LLM_INCOMPATIBLE && want > 1 && sv == 1) st = connect_hello_v(e, 1, &sv);
   return st;
 }
 
 // RESULT: status, n_past, message (and logits)
-static sa_llm_status_t take_result(sa_llm_engine_t* e, const char* p, uint32_t len, float* logits) {
+static sa_llm_status_t take_result(sa_llm_engine_t* e, sa_llm_session_t* s, const char* p, uint32_t len,
+                                   float* logits) {
   if (len < 12 || 12 + (uint64_t)u32_at(p, 2) > len) {
     set_error(e, "sa_llm_remote: a malformed RESULT");
     disconnect(e);
@@ -241,7 +270,7 @@ static sa_llm_status_t take_result(sa_llm_engine_t* e, const char* p, uint32_t l
   }
   sa_llm_status_t st = (sa_llm_status_t)u32_at(p, 0);
   uint32_t m = u32_at(p, 2);
-  e->n_past = u32_at(p, 1);
+  if (s) s->n_past = u32_at(p, 1);
   if (st != SA_LLM_OK) set_error(e, "%.*s", (int)m, p + 12);
   if (st == SA_LLM_OK && logits) {
     if (len != 12 + m + 4ull * e->info.n_vocab) {
@@ -321,90 +350,216 @@ SA_LLM_API sa_llm_status_t sa_llm_get_info(const sa_llm_engine_t* e, sa_llm_info
 
 SA_LLM_API void sa_llm_close(sa_llm_engine_t* e) {
   if (!e) return;
-  if (e->session) e->session->e = NULL;
+  for (int i = 0; i < MAX_SESSIONS; ++i)
+    if (e->sessions[i]) e->sessions[i]->e = NULL;
   disconnect(e);
   free(e->manifest);
   free(e);
 }
 
+// (the server's answer to a request just sent: RESULT, for session s)
+static sa_llm_status_t simple(sa_llm_engine_t* e, sa_llm_session_t* s, uint32_t type, const void* a, size_t na,
+                              const void* b, size_t nb, float* logits, bool cancellable, char** keep,
+                              uint32_t* keep_len) {
+  char* p;
+  uint32_t len;
+  if (!send_frame(e, type, a, na, b, nb) || !wait_answer(e, SA_LLM_MSG_RESULT, &p, &len, cancellable)) {
+    if (!strstr(e->last_error, "sa_llm_remote")) set_error(e, "sa_llm_remote: the connection broke (%u)", type);
+    disconnect(e);
+    return SA_LLM_DISCONNECTED;
+  }
+  sa_llm_status_t st = take_result(e, s, p, len, logits);
+  if (keep && st == SA_LLM_OK) {
+    *keep = p;
+    *keep_len = len;
+  } else {
+    free(p);
+  }
+  return st;
+}
+
+// a session on the server for s (connected): version 2 SESSION_CREATE, version 1 the one session
+static sa_llm_status_t open_server_session(sa_llm_engine_t* e, sa_llm_session_t* s) {
+  if (e->version < 2) {
+    for (int i = 0; i < MAX_SESSIONS; ++i)
+      if (e->sessions[i] && e->sessions[i] != s && e->sessions[i]->id >= 0) {
+        set_error(e, "sa_llm_remote: the server speaks protocol 1: one session");
+        return SA_LLM_BUSY;
+      }
+    s->id = 0;
+    s->n_past = 0;
+    return SA_LLM_OK;
+  }
+  char* p = NULL;
+  uint32_t len = 0;
+  sa_llm_status_t st = simple(e, NULL, SA_LLM_MSG_SESSION_CREATE, NULL, 0, NULL, 0, NULL, false, &p, &len);
+  if (st != SA_LLM_OK) return st;
+  uint32_t m = u32_at(p, 2);
+  if (len != 12 + m + 4) {
+    free(p);
+    set_error(e, "sa_llm_remote: a malformed SESSION_CREATE answer");
+    disconnect(e);
+    return SA_LLM_DISCONNECTED;
+  }
+  s->id = u32_at(p + 12 + m, 0);
+  s->n_past = 0;
+  free(p);
+  return SA_LLM_OK;
+}
+
 SA_LLM_API sa_llm_status_t sa_llm_session_create(sa_llm_engine_t* e, sa_llm_session_t** out) {
   if (!e || !out) return SA_LLM_INVALID_ARG;
   *out = NULL;
-  if (e->session) {
-    set_error(e, "sa_llm_remote: one session per engine");
-    return SA_LLM_BUSY;
+  int slot = -1;
+  for (int i = 0; i < MAX_SESSIONS && slot < 0; ++i)
+    if (!e->sessions[i]) slot = i;
+  if (slot < 0) return SA_LLM_BUSY;
+  if (e->fd < 0) {
+    if (!e->last_error[0]) set_error(e, "sa_llm_remote: not connected");
+    return SA_LLM_DISCONNECTED;
   }
   sa_llm_session_t* s = calloc(1, sizeof(*s));
   if (!s) return SA_LLM_INVALID_ARG;
   s->e = e;
-  e->session = s;
+  s->id = -1;
+  sa_llm_status_t st = open_server_session(e, s);
+  if (st != SA_LLM_OK) {
+    free(s);
+    return st;
+  }
+  e->sessions[slot] = s;
   *out = s;
   return SA_LLM_OK;
 }
 
 SA_LLM_API void sa_llm_session_destroy(sa_llm_session_t* s) {
   if (!s) return;
-  if (s->e) s->e->session = NULL;
+  sa_llm_engine_t* e = s->e;
+  if (e) {
+    if (e->fd >= 0 && s->id >= 0 && e->version >= 2) {  // (best effort: the server frees the slot)
+      uint32_t id = (uint32_t)s->id;
+      simple(e, NULL, SA_LLM_MSG_SESSION_DESTROY, &id, 4, NULL, 0, NULL, false, NULL, NULL);
+    }
+    for (int i = 0; i < MAX_SESSIONS; ++i)
+      if (e->sessions[i] == s) e->sessions[i] = NULL;
+  }
   free(s);
+}
+
+// a request's session word (version 2) and the rest of its header
+static size_t with_id(const sa_llm_session_t* s, uint32_t* buf, const uint32_t* rest, size_t nrest) {
+  size_t k = 0;
+  if (s->e->version >= 2) buf[k++] = (uint32_t)s->id;
+  for (size_t i = 0; i < nrest; ++i) buf[k++] = rest[i];
+  return 4 * k;
+}
+
+static bool usable(sa_llm_session_t* s) {
+  sa_llm_engine_t* e = s->e;
+  if (e->fd >= 0 && s->id >= 0) return true;
+  if (e->fd >= 0 || !e->last_error[0])
+    set_error(e, "sa_llm_remote: %s (sa_llm_reset connects again)", e->fd < 0 ? "not connected" : "no session on the server");
+  return false;
 }
 
 SA_LLM_API sa_llm_status_t sa_llm_eval(sa_llm_session_t* s, const int32_t* tokens, uint32_t n, float* logits) {
   if (!s || !s->e || (n && !tokens)) return SA_LLM_INVALID_ARG;
   sa_llm_engine_t* e = s->e;
-  if (e->fd < 0) {
-    if (!e->last_error[0]) set_error(e, "sa_llm_remote: not connected (sa_llm_reset connects again)");
-    return SA_LLM_DISCONNECTED;
-  }
-  uint32_t head[3] = {e->n_past, logits ? 1u : 0u, n};
-  char* p;
-  uint32_t len;
-  if (!send_frame(e, SA_LLM_MSG_EVAL, head, sizeof(head), tokens, 4ull * n) ||
-      !wait_answer(e, SA_LLM_MSG_RESULT, &p, &len, true)) {
-    if (!strstr(e->last_error, "sa_llm_remote")) set_error(e, "sa_llm_remote: the connection broke (EVAL)");
-    disconnect(e);
-    return SA_LLM_DISCONNECTED;
-  }
-  sa_llm_status_t st = take_result(e, p, len, logits);
-  free(p);
-  return st;
+  if (!usable(s)) return SA_LLM_DISCONNECTED;
+  uint32_t rest[3] = {s->n_past, logits ? 1u : 0u, n}, head[4];
+  size_t nh = with_id(s, head, rest, 3);
+  return simple(e, s, SA_LLM_MSG_EVAL, head, nh, tokens, 4ull * n, logits, true, NULL, NULL);
 }
 
-// (the remote engine: one session, one slot; a batch is its session's step)
+// One decode token of each of n sessions in one request (version 2); with
+// version 1, a batch of one session is its step.
 SA_LLM_API sa_llm_status_t sa_llm_eval_batch(sa_llm_session_t* const* sessions, uint32_t n, const int32_t* tokens,
                                              float* logits) {
-  if (!sessions || !tokens || n != 1) return SA_LLM_INVALID_ARG;
-  return sa_llm_eval(sessions[0], tokens, 1, logits);
-}
-
-SA_LLM_API uint32_t sa_llm_n_slots(const sa_llm_engine_t* e) { return e ? 1 : 0; }
-
-static sa_llm_status_t simple(sa_llm_engine_t* e, uint32_t type, const void* body, size_t nbody) {
+  if (!sessions || !tokens || n == 0 || n > MAX_SESSIONS || !sessions[0] || !sessions[0]->e)
+    return SA_LLM_INVALID_ARG;
+  sa_llm_engine_t* e = sessions[0]->e;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!sessions[i] || sessions[i]->e != e) return SA_LLM_INVALID_ARG;
+    for (uint32_t j = 0; j < i; ++j)
+      if (sessions[j] == sessions[i]) {
+        set_error(e, "batch: session %u given twice", i);
+        return SA_LLM_INVALID_ARG;
+      }
+  }
+  if (e->version < 2) {
+    if (n != 1) {
+      set_error(e, "sa_llm_remote: the server speaks protocol 1: a batch of one session");
+      return SA_LLM_INVALID_ARG;
+    }
+    return sa_llm_eval(sessions[0], tokens, 1, logits);
+  }
+  for (uint32_t i = 0; i < n; ++i)
+    if (!usable(sessions[i])) return SA_LLM_DISCONNECTED;
+  uint32_t body[2 + 3 * MAX_SESSIONS];
+  body[0] = n;
+  body[1] = logits ? 1u : 0u;
+  for (uint32_t i = 0; i < n; ++i) {
+    body[2 + 3 * i] = (uint32_t)sessions[i]->id;
+    body[3 + 3 * i] = sessions[i]->n_past;
+    memcpy(&body[4 + 3 * i], &tokens[i], 4);
+  }
   char* p;
   uint32_t len;
-  if (!send_frame(e, type, body, nbody, NULL, 0) || !wait_answer(e, SA_LLM_MSG_RESULT, &p, &len, false)) {
+  if (!send_frame(e, SA_LLM_MSG_EVAL_BATCH, body, 4 * (2 + 3 * n), NULL, 0) ||
+      !wait_answer(e, SA_LLM_MSG_BATCH_RESULT, &p, &len, true)) {
+    if (!strstr(e->last_error, "sa_llm_remote")) set_error(e, "sa_llm_remote: the connection broke (EVAL_BATCH)");
     disconnect(e);
     return SA_LLM_DISCONNECTED;
   }
-  sa_llm_status_t st = take_result(e, p, len, NULL);
+  sa_llm_status_t st = SA_LLM_DISCONNECTED;
+  if (len >= 4 * (3 + n) && u32_at(p, 1) == n) {
+    st = (sa_llm_status_t)u32_at(p, 0);
+    uint32_t m = u32_at(p, 2 + n), at = 4 * (3 + n);
+    if (at + (uint64_t)m > len) {
+      st = SA_LLM_DISCONNECTED;
+    } else {
+      for (uint32_t i = 0; i < n; ++i) sessions[i]->n_past = u32_at(p, 2 + i);
+      if (st != SA_LLM_OK) set_error(e, "%.*s", (int)m, p + at);
+      if (st == SA_LLM_OK && logits) {
+        if (len != at + m + 4ull * n * e->info.n_vocab) st = SA_LLM_DISCONNECTED;
+        else memcpy(logits, p + at + m, 4ull * n * e->info.n_vocab);
+      }
+    }
+  }
   free(p);
+  if (st == SA_LLM_DISCONNECTED) {
+    set_error(e, "sa_llm_remote: a malformed BATCH_RESULT");
+    disconnect(e);
+  }
+  if (st == SA_LLM_DEVICE_LOST) disconnect(e);  // (the server exits)
   return st;
 }
+
+SA_LLM_API uint32_t sa_llm_n_slots(const sa_llm_engine_t* e) { return e ? e->n_slots : 0; }
 
 SA_LLM_API sa_llm_status_t sa_llm_truncate(sa_llm_session_t* s, uint32_t n_past) {
   if (!s || !s->e) return SA_LLM_INVALID_ARG;
-  sa_llm_engine_t* e = s->e;
-  if (e->fd < 0) return SA_LLM_DISCONNECTED;
-  uint32_t body[2] = {e->n_past, n_past};
-  return simple(e, SA_LLM_MSG_TRUNCATE, body, sizeof(body));
+  if (!usable(s)) return SA_LLM_DISCONNECTED;
+  uint32_t rest[2] = {s->n_past, n_past}, head[3];
+  size_t nh = with_id(s, head, rest, 2);
+  return simple(s->e, s, SA_LLM_MSG_TRUNCATE, head, nh, NULL, 0, NULL, false, NULL, NULL);
 }
 
+// Empties the session; connects again when the connection is gone, and opens
+// the session on the server when it has none (after a reconnection).
 SA_LLM_API sa_llm_status_t sa_llm_reset(sa_llm_session_t* s) {
   if (!s || !s->e) return SA_LLM_INVALID_ARG;
   sa_llm_engine_t* e = s->e;
-  if (e->fd < 0) return connect_hello(e);  // (again: an empty session)
-  return simple(e, SA_LLM_MSG_RESET, NULL, 0);
+  if (e->fd < 0) {
+    sa_llm_status_t st = connect_hello(e);
+    if (st != SA_LLM_OK) return st;
+  }
+  if (s->id < 0) return open_server_session(e, s);
+  uint32_t head[1];
+  size_t nh = with_id(s, head, NULL, 0);
+  return simple(e, s, SA_LLM_MSG_RESET, head, nh, NULL, 0, NULL, false, NULL, NULL);
 }
 
-SA_LLM_API uint32_t sa_llm_n_past(const sa_llm_session_t* s) { return s && s->e ? s->e->n_past : 0; }
+SA_LLM_API uint32_t sa_llm_n_past(const sa_llm_session_t* s) { return s && s->e ? s->n_past : 0; }
 
 SA_LLM_API const char* sa_llm_last_error(const sa_llm_engine_t* e) { return e ? e->last_error : ""; }

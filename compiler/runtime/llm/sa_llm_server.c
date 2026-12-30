@@ -1,7 +1,8 @@
 // sa-llm-server: the engine (libsa_llm) behind a TCP socket for a framework on
 // another machine (integrations/llama_vllm_framework_integration.md §8.2; the
-// protocol: sa_llm_proto.h). One client at a time, one session; a second client
-// is told BUSY. Listens on the loopback address by default: reach it through an
+// protocol: sa_llm_proto.h). One client at a time; a second client is told BUSY.
+// A version 1 client has one session (opened at its HELLO), a version 2 client
+// opens up to the bundle's KV cache slots (docs/two_sequence_serving_design.md §5.2). Listens on the loopback address by default: reach it through an
 // SSH tunnel (the protocol has no authentication).
 //
 //   sa-llm-server --bundle DIR [--listen 127.0.0.1:7070]
@@ -29,7 +30,10 @@
 
 typedef struct {
   sa_llm_engine_t* e;
-  sa_llm_session_t* s;
+  sa_llm_session_t* sess[SA_LLM_MAX_SLOTS];  // the client's sessions by id (NULL: free)
+  sa_llm_session_t* s;                       // the request's session (NULL: none)
+  uint32_t version;                          // the client's protocol version
+  uint32_t n_slots;
   sa_llm_info_t info;
   char* manifest;
   size_t manifest_len;
@@ -38,7 +42,7 @@ typedef struct {
   bool hello;          // the client said HELLO
   bool cancel;         // a CANCEL arrived during the eval
   bool broken;         // the connection failed during the eval
-  float* logits;
+  float* logits;        // [n_slots x n_vocab]
   uint32_t evals, requests;
 } server_t;
 
@@ -109,17 +113,35 @@ static uint32_t u32_at(const char* p, uint32_t i) {
   return v;
 }
 
-static bool send_result(server_t* sv, sa_llm_status_t st, const float* logits) {
+// (n_past of the request's session; tail: bytes after the message, as logits are)
+static bool send_result_tail(server_t* sv, sa_llm_status_t st, const void* tail, size_t ntail) {
   const char* msg = st == SA_LLM_OK ? "" : sa_llm_last_error(sv->e);
   if (!msg) msg = "";
-  uint32_t head[3] = {(uint32_t)st, sa_llm_n_past(sv->s), (uint32_t)strlen(msg)};
-  return send_frame(sv->client, SA_LLM_MSG_RESULT, head, sizeof(head), msg, head[2], logits,
-                    logits ? sv->info.n_vocab * sizeof(float) : 0);
+  uint32_t head[3] = {(uint32_t)st, sv->s ? sa_llm_n_past(sv->s) : 0, (uint32_t)strlen(msg)};
+  return send_frame(sv->client, SA_LLM_MSG_RESULT, head, sizeof(head), msg, head[2], tail, ntail);
+}
+
+static bool send_result(server_t* sv, sa_llm_status_t st, const float* logits) {
+  return send_result_tail(sv, st, logits, logits ? sv->info.n_vocab * sizeof(float) : 0);
 }
 
 static bool send_refusal(server_t* sv, sa_llm_status_t st, const char* msg) {
-  uint32_t head[3] = {(uint32_t)st, sa_llm_n_past(sv->s), (uint32_t)strlen(msg)};
+  uint32_t head[3] = {(uint32_t)st, sv->s ? sa_llm_n_past(sv->s) : 0, (uint32_t)strlen(msg)};
   return send_frame(sv->client, SA_LLM_MSG_RESULT, head, sizeof(head), msg, head[2], NULL, 0);
+}
+
+// the client's sessions closed (a new client, or the connection gone)
+static sa_llm_status_t close_sessions(server_t* sv) {
+  sa_llm_status_t r = SA_LLM_OK;
+  for (uint32_t i = 0; i < SA_LLM_MAX_SLOTS; ++i) {
+    if (!sv->sess[i]) continue;
+    sa_llm_status_t q = sa_llm_reset(sv->sess[i]);  // (DEVICE_LOST shows here)
+    if (q == SA_LLM_DEVICE_LOST) r = q;
+    sa_llm_session_destroy(sv->sess[i]);
+    sv->sess[i] = NULL;
+  }
+  sv->s = NULL;
+  return r;
 }
 
 static void drop_client(server_t* sv, const char* why) {
@@ -127,8 +149,8 @@ static void drop_client(server_t* sv, const char* why) {
   close(sv->client);
   sv->client = -1;
   sv->hello = false;
-  sa_llm_status_t r = sa_llm_reset(sv->s);  // the session is discarded with the connection
-  fprintf(stderr, "sa-llm-server: client dropped (%s); session reset: %s\n", why, sa_llm_status_name(r));
+  sa_llm_status_t r = close_sessions(sv);  // the sessions are discarded with the connection
+  fprintf(stderr, "sa-llm-server: client dropped (%s); sessions closed: %s\n", why, sa_llm_status_name(r));
   if (r == SA_LLM_DEVICE_LOST) {
     fprintf(stderr, "sa-llm-server: the device is lost; exiting\n");
     _exit(3);
@@ -180,7 +202,7 @@ static void lost_exit(server_t* sv) {
 
 static void reject_busy(server_t* sv, int fd) {
   // (the HELLO is not waited for: the answer says BUSY whatever it was)
-  uint32_t head[2 + 4 + 1] = {(uint32_t)SA_LLM_BUSY, SA_LLM_PROTO_VERSION, 0, 0, 0, 0, 0};
+  uint32_t head[2 + 4 + 1] = {(uint32_t)SA_LLM_BUSY, SA_LLM_PROTO_VERSION, 0, 0, 0, 0, 0};  // (a refusal: no n_slots)
   const char* msg = "sa-llm-server: another client is connected";
   uint32_t m = (uint32_t)strlen(msg);
   sa_llm_frame_header_t h = {(uint32_t)(sizeof(head) + 4 + m), SA_LLM_MSG_HELLO_OK};
@@ -193,8 +215,23 @@ static void reject_busy(server_t* sv, int fd) {
   fprintf(stderr, "sa-llm-server: a second client refused (BUSY)\n");
 }
 
+// the session a version 2 request names (its first word), or the version 1 client's
+static bool take_session(server_t* sv, const char** p, uint32_t* len) {
+  if (sv->version < 2) {
+    sv->s = sv->sess[0];
+    return sv->s != NULL;
+  }
+  if (*len < 4) return false;
+  uint32_t id = u32_at(*p, 0);
+  *p += 4;
+  *len -= 4;
+  sv->s = id < SA_LLM_MAX_SLOTS ? sv->sess[id] : NULL;
+  return sv->s != NULL;
+}
+
 static void handle(server_t* sv, uint32_t type, const char* p, uint32_t len) {
   sv->requests++;
+  sv->s = NULL;
   if (!sv->hello && type != SA_LLM_MSG_HELLO) {
     drop_client(sv, "no HELLO");
     return;
@@ -203,19 +240,27 @@ static void handle(server_t* sv, uint32_t type, const char* p, uint32_t len) {
     case SA_LLM_MSG_HELLO: {
       sa_llm_status_t st = SA_LLM_OK;
       char msg[160] = "";
-      if (len < 8 || u32_at(p, 0) != SA_LLM_PROTO_VERSION || u32_at(p, 1) != SA_LLM_ABI_VERSION) {
+      uint32_t v = len >= 4 ? u32_at(p, 0) : 0;
+      if (len < 8 || v < 1 || v > SA_LLM_PROTO_VERSION || u32_at(p, 1) != SA_LLM_ABI_VERSION) {
         st = SA_LLM_INCOMPATIBLE;
-        snprintf(msg, sizeof(msg), "protocol %u / ABI %u, the server's %u / %u", len >= 4 ? u32_at(p, 0) : 0,
-                 len >= 8 ? u32_at(p, 1) : 0, SA_LLM_PROTO_VERSION, SA_LLM_ABI_VERSION);
-      } else if (sa_llm_n_past(sv->s)) {
-        sa_llm_reset(sv->s);  // a new client starts from an empty session
+        snprintf(msg, sizeof(msg), "protocol %u / ABI %u, the server's 1..%u / %u", v, len >= 8 ? u32_at(p, 1) : 0,
+                 SA_LLM_PROTO_VERSION, SA_LLM_ABI_VERSION);
+      } else {
+        close_sessions(sv);  // a new client starts from empty sessions
+        sv->version = v;
+        if (v < 2 && (st = sa_llm_session_create(sv->e, &sv->sess[0])) != SA_LLM_OK)
+          snprintf(msg, sizeof(msg), "session: %s", sa_llm_last_error(sv->e));
       }
-      uint32_t head[7] = {(uint32_t)st,      SA_LLM_PROTO_VERSION,     sv->info.n_vocab,
-                          sv->info.n_ctx,    sv->info.prefill_chunk,   sv->info.attention_pad,
-                          (uint32_t)sv->manifest_len};
+      bool ok_v2 = st == SA_LLM_OK && v >= 2;
+      uint32_t head[8] = {(uint32_t)st,           st == SA_LLM_OK ? v : SA_LLM_PROTO_VERSION,
+                          sv->info.n_vocab,       sv->info.n_ctx,
+                          sv->info.prefill_chunk, sv->info.attention_pad,
+                          sv->n_slots,            (uint32_t)sv->manifest_len};
+      if (!ok_v2) head[6] = (uint32_t)sv->manifest_len;  // (version 1 / a refusal: no n_slots)
+      size_t nhead = ok_v2 ? sizeof(head) : sizeof(head) - 4;
       uint32_t m = (uint32_t)strlen(msg);
-      sa_llm_frame_header_t h = {(uint32_t)(sizeof(head) + sv->manifest_len + 4 + m), SA_LLM_MSG_HELLO_OK};
-      bool ok = write_all(sv->client, &h, sizeof(h)) && write_all(sv->client, head, sizeof(head)) &&
+      sa_llm_frame_header_t h = {(uint32_t)(nhead + sv->manifest_len + 4 + m), SA_LLM_MSG_HELLO_OK};
+      bool ok = write_all(sv->client, &h, sizeof(h)) && write_all(sv->client, head, nhead) &&
                 write_all(sv->client, sv->manifest, sv->manifest_len) && write_all(sv->client, &m, 4) &&
                 write_all(sv->client, msg, m);
       if (!ok || st != SA_LLM_OK) {
@@ -224,12 +269,46 @@ static void handle(server_t* sv, uint32_t type, const char* p, uint32_t len) {
         return;
       }
       sv->hello = true;
-      fprintf(stderr, "sa-llm-server: client connected\n");
+      fprintf(stderr, "sa-llm-server: client connected (protocol %u)\n", v);
+      return;
+    }
+    case SA_LLM_MSG_SESSION_CREATE: {
+      if (sv->version < 2 || len) {
+        drop_client(sv, "malformed SESSION_CREATE");
+        return;
+      }
+      uint32_t id = 0;
+      while (id < SA_LLM_MAX_SLOTS && sv->sess[id]) ++id;
+      sa_llm_status_t st = id < SA_LLM_MAX_SLOTS ? sa_llm_session_create(sv->e, &sv->sess[id]) : SA_LLM_BUSY;
+      if (st == SA_LLM_OK) sv->s = sv->sess[id];
+      if (!send_result_tail(sv, st, &id, 4)) drop_client(sv, "send failed");
+      return;
+    }
+    case SA_LLM_MSG_SESSION_DESTROY: {
+      if (sv->version < 2 || len != 4) {
+        drop_client(sv, "malformed SESSION_DESTROY");
+        return;
+      }
+      uint32_t id = u32_at(p, 0);
+      sa_llm_status_t st = SA_LLM_INVALID_ARG;
+      if (id < SA_LLM_MAX_SLOTS && sv->sess[id]) {
+        st = sa_llm_reset(sv->sess[id]);
+        sa_llm_session_destroy(sv->sess[id]);
+        sv->sess[id] = NULL;
+        if (st == SA_LLM_DEVICE_ERROR) st = SA_LLM_OK;  // (gone either way)
+      }
+      if (!send_result(sv, st, NULL)) drop_client(sv, "send failed");
+      if (st == SA_LLM_DEVICE_LOST) lost_exit(sv);
       return;
     }
     case SA_LLM_MSG_EVAL: {
+      bool have = take_session(sv, &p, &len);
       if (len < 12 || len != 12 + 4 * u32_at(p, 2)) {
         drop_client(sv, "malformed EVAL");
+        return;
+      }
+      if (!have) {
+        if (!send_refusal(sv, SA_LLM_INVALID_ARG, "no such session")) drop_client(sv, "send failed");
         return;
       }
       uint32_t n_past = u32_at(p, 0), want = u32_at(p, 1), n = u32_at(p, 2);
@@ -255,15 +334,62 @@ static void handle(server_t* sv, uint32_t type, const char* p, uint32_t len) {
       if (st == SA_LLM_DEVICE_LOST) lost_exit(sv);
       return;
     }
+    case SA_LLM_MSG_EVAL_BATCH: {
+      uint32_t n = len >= 8 ? u32_at(p, 0) : 0, want = len >= 8 ? u32_at(p, 1) : 0;
+      if (sv->version < 2 || len < 8 || n == 0 || n > SA_LLM_MAX_SLOTS || len != 8 + 12 * n) {
+        drop_client(sv, "malformed EVAL_BATCH");
+        return;
+      }
+      sa_llm_session_t* ss[SA_LLM_MAX_SLOTS];
+      int32_t tok[SA_LLM_MAX_SLOTS];
+      char msg[128] = "";
+      for (uint32_t i = 0; i < n && !msg[0]; ++i) {
+        uint32_t id = u32_at(p, 2 + 3 * i);
+        ss[i] = id < SA_LLM_MAX_SLOTS ? sv->sess[id] : NULL;
+        memcpy(&tok[i], p + 4 * (4 + 3 * i), 4);
+        if (!ss[i]) snprintf(msg, sizeof(msg), "batch: no session %u", id);
+        else if (u32_at(p, 3 + 3 * i) != sa_llm_n_past(ss[i]))
+          snprintf(msg, sizeof(msg), "batch: session %u's n_past %u, the server's %u: refused", id,
+                   u32_at(p, 3 + 3 * i), sa_llm_n_past(ss[i]));
+      }
+      sa_llm_status_t st = SA_LLM_INVALID_ARG;
+      double t0 = now_s();
+      if (!msg[0]) {
+        sv->cancel = sv->broken = false;
+        st = sa_llm_eval_batch(ss, n, tok, want ? sv->logits : NULL);
+        sv->evals++;
+        if (sv->broken) {
+          drop_client(sv, "the connection broke during a batch");
+          if (st == SA_LLM_DEVICE_LOST) lost_exit(sv);
+          return;
+        }
+      }
+      if (getenv("SA_LLM_SERVER_VERBOSE"))
+        fprintf(stderr, "sa-llm-server: batch of %u: %s, %.1f ms\n", n, sa_llm_status_name(st), (now_s() - t0) * 1e3);
+      const char* m = msg[0] ? msg : st == SA_LLM_OK ? "" : sa_llm_last_error(sv->e);
+      if (!m) m = "";
+      uint32_t head[2 + SA_LLM_MAX_SLOTS + 1];
+      head[0] = (uint32_t)st;
+      head[1] = n;
+      for (uint32_t i = 0; i < n; ++i) head[2 + i] = ss[i] ? sa_llm_n_past(ss[i]) : 0;
+      head[2 + n] = (uint32_t)strlen(m);
+      bool lg = st == SA_LLM_OK && want;
+      if (!send_frame(sv->client, SA_LLM_MSG_BATCH_RESULT, head, 4 * (3 + n), m, head[2 + n], lg ? sv->logits : NULL,
+                      lg ? (size_t)n * sv->info.n_vocab * sizeof(float) : 0))
+        drop_client(sv, "send failed");
+      if (st == SA_LLM_DEVICE_LOST) lost_exit(sv);
+      return;
+    }
     case SA_LLM_MSG_TRUNCATE: {
+      bool have = take_session(sv, &p, &len);
       if (len != 8) {
         drop_client(sv, "malformed TRUNCATE");
         return;
       }
-      if (u32_at(p, 0) != sa_llm_n_past(sv->s)) {
+      if (!have || u32_at(p, 0) != sa_llm_n_past(sv->s)) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "n_past %u, the server's %u: refused", u32_at(p, 0), sa_llm_n_past(sv->s));
-        if (!send_refusal(sv, SA_LLM_INVALID_ARG, msg)) drop_client(sv, "send failed");
+        if (have) snprintf(msg, sizeof(msg), "n_past %u, the server's %u: refused", u32_at(p, 0), sa_llm_n_past(sv->s));
+        if (!send_refusal(sv, SA_LLM_INVALID_ARG, have ? msg : "no such session")) drop_client(sv, "send failed");
         return;
       }
       sa_llm_status_t st = sa_llm_truncate(sv->s, u32_at(p, 1));
@@ -272,6 +398,15 @@ static void handle(server_t* sv, uint32_t type, const char* p, uint32_t len) {
       return;
     }
     case SA_LLM_MSG_RESET: {
+      bool have = take_session(sv, &p, &len);
+      if (len) {
+        drop_client(sv, "malformed RESET");
+        return;
+      }
+      if (!have) {
+        if (!send_refusal(sv, SA_LLM_INVALID_ARG, "no such session")) drop_client(sv, "send failed");
+        return;
+      }
       sa_llm_status_t st = sa_llm_reset(sv->s);
       if (!send_result(sv, st, NULL)) drop_client(sv, "send failed");
       if (st == SA_LLM_DEVICE_LOST) lost_exit(sv);
@@ -335,13 +470,10 @@ int main(int argc, char** argv) {
   }
   sv.info.struct_size = sizeof(sv.info);
   sa_llm_get_info(sv.e, &sv.info);
-  if ((r = sa_llm_session_create(sv.e, &sv.s)) != SA_LLM_OK) {
-    fprintf(stderr, "sa-llm-server: session: %s\n", sa_llm_status_name(r));
-    return 1;
-  }
+  sv.n_slots = sa_llm_n_slots(sv.e);
   sv.e->on_chunk = server_on_chunk;
   sv.e->on_chunk_user = &sv;
-  sv.logits = malloc(sizeof(float) * sv.info.n_vocab);
+  sv.logits = malloc(sizeof(float) * sv.info.n_vocab * sv.n_slots);
   char path[4096];
   snprintf(path, sizeof(path), "%s/manifest.json", bundle);
   sv.manifest = read_file(path, &sv.manifest_len);
@@ -358,8 +490,8 @@ int main(int argc, char** argv) {
     fprintf(stderr, "sa-llm-server: cannot listen on %s: %s\n", listen_at, strerror(errno));
     return 1;
   }
-  printf("sa-llm-server: %s (n_vocab %u, n_ctx %u, prefill chunk %u) opened in %.1f s; listening on %s\n", bundle,
-         sv.info.n_vocab, sv.info.n_ctx, sv.info.prefill_chunk, now_s() - t0, listen_at);
+  printf("sa-llm-server: %s (n_vocab %u, n_ctx %u, prefill chunk %u, %u slots) opened in %.1f s; listening on %s\n",
+         bundle, sv.info.n_vocab, sv.info.n_ctx, sv.info.prefill_chunk, sv.n_slots, now_s() - t0, listen_at);
   fflush(stdout);
 
   for (;;) {

@@ -1,6 +1,6 @@
 # Two sequences in serving: per-row attention lengths, packed K per slot, the frameworks
 
-Status (2026-12-30): P1 and P2 done (§8.1, §8.2); P3–P6 open. `future_work.md` §5 item 4.
+Status (2026-12-30): P1–P3 done (§8.1–8.3); P4–P6 open. `future_work.md` §5 item 4.
 
 The multi-row GEMV (`multirow_gemv_design.md`) gives `decode2`: one token of
 each of two sequences per step, every weight read once for both. On the board it
@@ -326,6 +326,29 @@ through IREE); it starts with the 2-layer SmolLM2 export.
   213.6 to 160.4 ms (−25%).
 - The `main` of these bundles is the two-slot export's (MR = 2), 1–2 ms off the
   single-slot packed-K bundles at MR = 1 (Qwen3 136.0 against 133.8 at 2048).
+
+### 8.3 P3: the remote protocol, version 2 (2026-12-30)
+
+As §5.2; the frames are in `sa_llm_proto.h`.
+- **Server.** The client's sessions by id (at most the slots, `SA_LLM_MAX_SLOTS`);
+  a version 1 client gets session 0 at its HELLO, as before. A refusal's
+  `HELLO_OK` keeps the version 1 layout and carries the server's highest version.
+  `EVAL_BATCH` checks each session's n_past, then calls `sa_llm_eval_batch`.
+- **Client** (`libsa_llm_remote`). Version 2 unless the server answers a version 2
+  HELLO with INCOMPATIBLE and version 1 (an older server): then version 1, one
+  slot. `SA_LLM_REMOTE_PROTO=1` asks for version 1. A broken connection leaves
+  every session without its server session: each one's `sa_llm_reset` connects
+  again if needed and opens a new, empty one; until then its calls give
+  DISCONNECTED (none goes on silently from an empty server session).
+- **Checks** (sim):
+  - `test_llm_slots.py --serve` (two sessions over one connection, `EVAL_BATCH`;
+    2-layer SmolLM2, two slots, packed K): S1–S5 pass, the logits byte-identical
+    with the local engine's;
+  - R1 (`test_llm_engine.py --serve`, the E group remote): PASS;
+  - `test_remote.py` R2–R6 and the new R8 with the client at version 2 and at
+    version 1: PASS. R8: an `EVAL` naming no session is refused; against a
+    stand-in for the version 1 server the client falls back (HELLOs 2, then 1).
+- Not on the board yet: P5 runs it there with the frameworks.
 
 ## 9. Open questions
 
