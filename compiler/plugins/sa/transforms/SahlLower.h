@@ -154,6 +154,7 @@ private:
   // ------------------------------------------------------------ local memory
   llvm::DenseMap<Value, LocalBuf> reserved;      // sahl.reserve: shared by the pieces (sahl.scope)
   LocalBuf newLocal(VType vt, int64_t n, bool bcast = false);
+  bool spadHigh = false;                         // (the next SPAD_A local from the top of bank 1)
   // the local of a buffer (allocated at its first use)
   std::optional<LocalBuf> bufOf(Value v, bool bcast = false);
   // an expanded kernel's steps (sahl-expand-kernels)

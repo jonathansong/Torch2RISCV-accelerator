@@ -6,6 +6,7 @@
 #ifndef SA_TRANSFORMS_SAHLLOCALMEMORY_H_
 #define SA_TRANSFORMS_SAHLLOCALMEMORY_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 
@@ -18,6 +19,7 @@ class LocalMemory {
   explicit LocalMemory(const ::sa::Layout &lay) : lay(lay) {
     acc[0] = lay.acc0;
     acc[1] = lay.acc1;
+    spadHigh = 2 * lay.sbank;
   }
 
   // ACC words (bank `preferBank` first when set: a linear chunk's temps next to its accumulator)
@@ -36,9 +38,15 @@ class LocalMemory {
     }
     return std::nullopt;
   }
-  // SPAD_A words (both banks)
-  std::optional<uint32_t> allocSpad(uint32_t words) {
-    if (spad + words > 2 * lay.sbank) return std::nullopt;
+  // SPAD_A words (both banks; with `high`, from the top of bank 1 down: a buffer
+  // kept out of bank 0, which the GEMV unit reads while it is written)
+  std::optional<uint32_t> allocSpad(uint32_t words, bool high = false) {
+    if (high) {
+      if (spadHigh < words || spadHigh - words < std::max(spad, lay.sbank)) return std::nullopt;
+      spadHigh -= words;
+      return spadHigh;
+    }
+    if (spad + words > spadHigh) return std::nullopt;
     uint32_t w = spad;
     spad += words;
     return w;
@@ -50,9 +58,9 @@ class LocalMemory {
 
   struct Mark {
     uint32_t acc[2];
-    uint32_t spad;
+    uint32_t spad, spadHigh;
   };
-  Mark mark() const { return Mark{{acc[0], acc[1]}, spad}; }
+  Mark mark() const { return Mark{{acc[0], acc[1]}, spad, spadHigh}; }
   void releaseAcc(const Mark &m) {
     acc[0] = m.acc[0];
     acc[1] = m.acc[1];
@@ -60,6 +68,7 @@ class LocalMemory {
   void release(const Mark &m) {
     releaseAcc(m);
     spad = m.spad;
+    spadHigh = m.spadHigh;
   }
 
   int preferBank = -1;
@@ -67,7 +76,7 @@ class LocalMemory {
  private:
   ::sa::Layout lay;
   uint32_t acc[2];
-  uint32_t spad = 0;
+  uint32_t spad = 0, spadHigh = 0;
 };
 
 }  // namespace mlir::iree_compiler::sa

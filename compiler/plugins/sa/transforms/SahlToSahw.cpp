@@ -566,7 +566,7 @@ LocalBuf Lowerer::newLocal(VType vt, int64_t n, bool bcast) {
   l.bcast = bcast;
   uint32_t words = std::max<uint32_t>(bcast ? uint32_t(n) : uint32_t((n + d - 1) / d), 1);
   if (vt == ::sa::VT_I8) {
-    auto w = mem.allocSpad(words);
+    auto w = mem.allocSpad(words, spadHigh);
     if (!w) fail("SPAD_A full");
     l.la = ::sa::laddr(::sa::MEM_SPAD_A, w.value_or(0));
   } else {
@@ -726,7 +726,10 @@ std::optional<LocalBuf> Lowerer::bufOf(Value v, bool bcast) {
     locals[v] = l;
     return l;
   }
+  // (sa.spad_high: SPAD_A bank 1, from its top)
+  spadHigh = alloc->hasAttr("sa.spad_high");
   LocalBuf l = newLocal(*vt, n, bcast);
+  spadHigh = false;
   locals[v] = l;
   return l;
 }

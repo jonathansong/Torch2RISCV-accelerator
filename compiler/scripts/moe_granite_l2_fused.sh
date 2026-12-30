@@ -1,6 +1,6 @@
 #!/bin/bash
 # compiler/scripts/moe_granite_l2_fused.sh: Granite-3.1-1B-A400M, 2 layers, with one dispatch per decode MoE
-# layer (--iree-sa-moe-fuse-experts, docs/moe_small_items_design.md K1) against the split build of
+# layer (--iree-sa-moe-fuse-experts, docs/moe_small_items_design.md K1, scheduled by K2) against the split build of
 # compiler/scripts/moe_granite_l2_trace.sh (run that first: build/moe/granite/l2_v314):
 #   1. compile the export build/moe/granite/l2 into build/moe/granite/l2_fused, its RISC-V image;
 #   2. the sim: 32 prompt tokens and 4 decode steps, the logits byte for byte against l2_v314's;

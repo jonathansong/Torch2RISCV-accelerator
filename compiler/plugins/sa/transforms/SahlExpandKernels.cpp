@@ -80,6 +80,7 @@
 // The order of the operations and of the first uses of the local buffers is
 // the order in which the lowering emitted the commands and allocated the
 // words before, so the descriptors are the same (the golden corpus).
+#include <map>
 #include <cstdlib>
 #include <functional>
 #include "SahlDialect.h"
@@ -90,6 +91,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/MapVector.h"
@@ -267,75 +269,521 @@ void bcastScalarViews(func::FuncOp f, int64_t d) {
   }
 }
 
-// The operations [first, last] of the block in one sahl.scope (keep): their
-// local memory released after it. A buffer allocated by the lowering in it and
-// used after it is reserved before it (a fused MoE layer's expert: h_q and its
-// amax stay for the down; docs/moe_small_items_design.md §3.3).
-bool scopeRange(Operation *first, Operation *last) {
-  Block *blk = first->getBlock();
-  SmallVector<Operation *> ops;
-  for (Operation *o = first;; o = o->getNextNode()) {
-    if (!o) return false;
-    ops.push_back(o);
-    if (o == last) break;
+// A fused MoE layer's terms by chunk (docs/moe_small_items_design.md §3.3, K2):
+// expert j's down accumulator, its row scales, the partial sums and what
+// follows them (the residual, the result) in P chunk buffers, chunk c in ACC
+// half c & 1; the element-wise operations over them in P pieces (each
+// element's operations unchanged: bit-exact), the result's store by chunk. A
+// down chunk's term then runs in the half the next chunk's GEMVs do not write.
+// Leaves the function as it is (false) when a buffer has a reader it cannot follow.
+static Value rootOfView(Value v) {
+  while (Operation *d = v.getDefiningOp()) {
+    if (isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp>(d)) v = d->getOperand(0);
+    else break;
   }
-  llvm::DenseSet<Operation *> in(ops.begin(), ops.end());
-  auto outside = [&](Operation *u) {
-    Operation *t = blk->findAncestorOpInBlock(*u);
-    return !t || !in.contains(t);
+  return v;
+}
+
+bool chunkMoeTerms(func::FuncOp f, ArrayRef<Value> downAcc, int64_t d) {
+  Block &blk = f.getBody().front();
+  constexpr int64_t P = 4;
+  MLIRContext *ctx = f.getContext();
+  Type i32 = IntegerType::get(ctx, 32);
+  auto isView = [](Operation *u) {
+    return isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp>(u);
   };
-  auto isDef = [](Operation *o) {
-    return isa<memref::AllocOp, memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp,
-               arith::ConstantOp>(o);
-  };
-  // definitions used after the range go before the scope (their operands too)
-  llvm::DenseSet<Operation *> hoisted;
-  for (Operation *o : ops) {
-    bool esc = llvm::any_of(o->getUsers(), outside);
-    if (!esc) continue;
-    if (!isDef(o)) return false;
-    for (Value v : o->getOperands())
-      if (Operation *dp = v.getDefiningOp(); dp && in.contains(dp) && !hoisted.contains(dp)) return false;
-    hoisted.insert(o);
-  }
-  // allocs the range uses that are used after it: reserved before the scope
-  auto usedAfter = [&](Value root) {
+  // the readers of a buffer, through views (top-level operations)
+  auto usersOf = [&](Value root) {
+    SmallVector<Operation *> us;
     SmallVector<Value> vs = {root};
     for (size_t i = 0; i < vs.size(); ++i)
       for (Operation *u : vs[i].getUsers()) {
-        if (isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp>(u)) {
-          vs.push_back(u->getResult(0));
-          continue;
-        }
-        Operation *t = blk->findAncestorOpInBlock(*u);
-        if (t && !in.contains(t) && last->isBeforeInBlock(t)) return true;
+        if (isView(u)) vs.push_back(u->getResult(0));
+        else if (Operation *t = blk.findAncestorOpInBlock(*u)) us.push_back(t);
       }
-    return false;
+    return us;
   };
-  llvm::SetVector<Operation *> keep;
-  for (Operation *o : ops)
-    o->walk([&](Operation *x) {
-      for (Value v : x->getOperands()) {
-        auto al = v.getDefiningOp<memref::AllocOp>();
-        if (!al || al->getBlock() != blk || al->hasAttr("sa.word")) continue;
-        if (auto m = al->getAttrOfType<StringAttr>("sa.mem"); m && m.getValue() == "spad_b") continue;
-        if (usedAfter(al.getResult())) keep.insert(al);
-      }
-    });
-  OpBuilder b(first);
-  auto sc = sahl::ScopeOp::create(b, first->getLoc(), /*keep=*/true, /*spad_from=*/IntegerAttr());
-  Block *sb = &sc.getBody().emplaceBlock();
-  for (Operation *o : ops) {
-    if (hoisted.contains(o) || (keep.contains(o))) o->moveBefore(sc);
-    else o->moveBefore(sb, sb->end());
+  auto elementwise1d = [](linalg::GenericOp g, int64_t N) {
+    if (g.getNumLoops() != 1 || g.getNumReductionLoops() || g.getNumDpsInits() != 1) return false;
+    auto maps = g.getIndexingMapsArray();
+    for (auto [v, m] : llvm::zip(g->getOperands(), maps)) {
+      auto mt = cast<MemRefType>(v.getType());
+      if (m.getNumResults() == 0 && mt.getRank() == 0) continue;
+      if (!m.isIdentity() || mt.getRank() != 1 || mt.getDimSize(0) != N) return false;
+    }
+    return maps.back().isIdentity();
+  };
+  // the plan: each down accumulator, the generics to split (the terms and what consumes their results)
+  if (downAcc.empty()) return false;
+  auto at = cast<MemRefType>(downAcc[0].getType());
+  if (at.getRank() != 2 || at.getDimSize(1) != d || at.getDimSize(0) % (P * 8)) return false;
+  const int64_t nt = at.getDimSize(0), sc = nt / P, N = nt * d, M = N / P;
+  SmallVector<linalg::GenericOp> split;
+  llvm::DenseSet<Value> chunked;                   // roots that become P buffers
+  SmallVector<sahl::StoreOp> stores;
+  for (Value acc : downAcc) {
+    if (cast<MemRefType>(acc.getType()) != at || !acc.getDefiningOp<memref::AllocOp>()) return false;
+    chunked.insert(acc);
   }
-  for (Operation *al : keep) {
-    if (sc->isBeforeInBlock(al)) al->moveBefore(sc);
-    OpBuilder rb(sc);
-    auto l = al->getAttrOfType<StringAttr>("sa.layout");
-    sahl::ReserveOp::create(rb, al->getLoc(), al->getResult(0), l && l.getValue() == "bcast");
+  // follow the chunked roots to their readers, in block order
+  bool grew = true;
+  llvm::DenseSet<Operation *> seen;
+  while (grew) {
+    grew = false;
+    for (Operation &o : blk) {
+      if (seen.contains(&o)) continue;
+      auto reads = [&](Value v) { return chunked.contains(rootOfView(v)); };
+      if (auto g = dyn_cast<linalg::GenericOp>(&o)) {
+        if (!llvm::any_of(g.getDpsInputs(), reads)) continue;
+        if (!elementwise1d(g, N) || !g.getDpsInits()[0].getDefiningOp<memref::AllocOp>()) return false;
+        seen.insert(&o);
+        split.push_back(g);
+        chunked.insert(g.getDpsInits()[0]);
+        grew = true;
+      } else if (auto st = dyn_cast<sahl::StoreOp>(&o)) {
+        if (!reads(st.getSrc())) continue;
+        auto stt = cast<MemRefType>(st.getSrc().getType());
+        if (st.getSrc() != rootOfView(st.getSrc()) || stt.getRank() != 1 || stt.getDimSize(0) != N) return false;
+        seen.insert(&o);
+        stores.push_back(st);
+      }
+    }
+  }
+  // every reader of a chunked root: a split generic, a store, a D GEMV (the accumulators), or its own init write
+  for (Value r : chunked)
+    for (Operation *u : usersOf(r)) {
+      if (llvm::is_contained(split, dyn_cast<linalg::GenericOp>(u)) || llvm::is_contained(stores, dyn_cast<sahl::StoreOp>(u)))
+        continue;
+      if (auto gv = dyn_cast<sahl::GemvOp>(u); gv && rootOfView(gv.getAcc()) == r) {
+        auto sv = gv.getAcc().getDefiningOp<memref::SubViewOp>();
+        if (!sv || sv.getSource() != r || llvm::any_of(sv.getStaticOffsets(), ShapedType::isDynamic) ||
+            sv.getStaticOffsets()[0] % 8 || sv.getStaticSizes()[0] != 8 || sv.getStaticOffsets()[0] / sc !=
+            (sv.getStaticOffsets()[0] + 7) / sc)
+          return false;
+        continue;
+      }
+      return false;
+    }
+  // the rewrite
+  OpBuilder b(ctx);
+  llvm::DenseMap<Value, SmallVector<Value>> parts;
+  auto reserved = [&](Operation *before, ArrayRef<int64_t> shape, Type et, int bank) {
+    b.setInsertionPoint(before);
+    auto a = memref::AllocOp::create(b, before->getLoc(), MemRefType::get(shape, et));
+    a->setAttr("sa.mem", b.getStringAttr("acc"));
+    a->setAttr("sa.layout", b.getStringAttr("packed"));
+    auto r = sahl::ReserveOp::create(b, before->getLoc(), a.getResult(), false);
+    r->setAttr("sa.prefer_bank", b.getI64IntegerAttr(bank));
+    for (StringRef t : {"sa.moe.part", "sa.moe.expert"})
+      if (Attribute v = before->getAttr(t)) r->setAttr(t, v);
+    return a.getResult();
+  };
+  Expander e{OpBuilder(ctx), f.getLoc(), d};
+  // the accumulators: chunk c's strips [c sc, (c + 1) sc) in their own buffer
+  for (Value acc : downAcc) {
+    SmallVector<sahl::GemvOp> gvs;
+    for (Operation *u : usersOf(acc))
+      if (auto gv = dyn_cast<sahl::GemvOp>(u)) gvs.push_back(gv);
+    if (gvs.empty()) return false;
+    llvm::sort(gvs, [](sahl::GemvOp x, sahl::GemvOp y) { return x->isBeforeInBlock(y); });
+    SmallVector<Value> cs;
+    for (int64_t c = 0; c < P; ++c) cs.push_back(reserved(gvs.front(), {sc, d}, i32, int(c & 1)));
+    for (sahl::GemvOp gv : gvs) {
+      auto sv = gv.getAcc().getDefiningOp<memref::SubViewOp>();
+      const int64_t g = sv.getStaticOffsets()[0];
+      e.b.setInsertionPoint(gv);
+      gv.getAccMutable().assign(e.sub(cs[g / sc], {g % sc, 0}, {8, d}));
+    }
+    for (int64_t c = 0; c < P; ++c) {
+      e.b.setInsertionPointAfterValue(cs[c]);
+      cs[c] = memref::CollapseShapeOp::create(e.b, f.getLoc(), cs[c], ArrayRef<ReassociationIndices>{{0, 1}});
+    }
+    parts[acc] = cs;
+  }
+  // a DDR-loaded input (the row scales, the residual): P loads
+  auto loadedParts = [&](Value root, Operation *user) -> std::optional<SmallVector<Value>> {
+    if (auto it = parts.find(root); it != parts.end()) return it->second;
+    sahl::LoadOp ld;
+    for (Operation *u : root.getUsers())
+      if (auto l = dyn_cast<sahl::LoadOp>(u); l && l.getDst() == root) {
+        if (ld) return std::nullopt;
+        ld = l;
+      }
+    if (!ld || !root.getDefiningOp<memref::AllocOp>()) return std::nullopt;
+    for (Operation *u : usersOf(root))
+      if (u != ld.getOperation() && u != user) return std::nullopt;   // (one reader: the piece's generic)
+    SmallVector<Value> cs;
+    Type et = cast<MemRefType>(root.getType()).getElementType();
+    for (int64_t c = 0; c < P; ++c) {
+      Value a = reserved(ld, {M}, et, int(c & 1));
+      e.b.setInsertionPoint(ld);
+      auto nl = sahl::LoadOp::create(e.b, ld.getLoc(), e.sub(ld.getSrc(), {c * M}, {M}), a);
+      for (StringRef t : {"sa.moe.part", "sa.moe.expert"})
+        if (Attribute v = user->getAttr(t)) nl->setAttr(t, v);
+      cs.push_back(a);
+    }
+    ld.erase();
+    parts[root] = cs;
+    return cs;
+  };
+  for (linalg::GenericOp g : split) {
+    SmallVector<SmallVector<Value>> ins(P);
+    for (Value v : g.getDpsInputs()) {
+      auto mt = cast<MemRefType>(v.getType());
+      if (mt.getRank() == 0) {
+        for (int64_t c = 0; c < P; ++c) ins[c].push_back(v);
+        continue;
+      }
+      Value r = rootOfView(v);
+      std::optional<SmallVector<Value>> ps;
+      if (parts.count(r)) ps = parts[r];
+      else if (r == v) ps = loadedParts(r, g);
+      if (ps) {
+        for (int64_t c = 0; c < P; ++c) ins[c].push_back((*ps)[c]);
+      } else {
+        for (int64_t c = 0; c < P; ++c) {
+          e.b.setInsertionPoint(g);
+          ins[c].push_back(e.sub(v, {c * M}, {M}));
+        }
+      }
+    }
+    Value out = g.getDpsInits()[0];
+    SmallVector<Value> outs;
+    for (int64_t c = 0; c < P; ++c) outs.push_back(reserved(g, {M}, cast<MemRefType>(out.getType()).getElementType(), int(c & 1)));
+    for (int64_t c = 0; c < P; ++c) {
+      b.setInsertionPoint(g);
+      auto pg = linalg::GenericOp::create(b, g.getLoc(), TypeRange{}, ins[c], ValueRange{outs[c]},
+                                          g.getIndexingMapsArray(), g.getIteratorTypesArray());
+      IRMapping map;
+      g.getRegion().cloneInto(&pg.getRegion(), map);
+      for (NamedAttribute a : g->getDiscardableAttrs()) pg->setAttr(a.getName(), a.getValue());
+      pg->setAttr("sa.prefer_bank", b.getI64IntegerAttr(c & 1));
+      pg->setAttr("sa.release_temps", b.getUnitAttr());
+    }
+    parts[out] = outs;
+    g.erase();
+  }
+  for (sahl::StoreOp st : stores) {
+    auto &ps = parts[st.getSrc()];
+    for (int64_t c = 0; c < P; ++c) {
+      e.b.setInsertionPoint(st);
+      sahl::StoreOp::create(e.b, st.getLoc(), ps[c], e.sub(st.getDst(), {c * M}, {M}));
+    }
+    st.erase();
+  }
+  // the old buffers and their views, unused now
+  bool erased = true;
+  while (erased) {
+    erased = false;
+    for (Operation &o : llvm::make_early_inc_range(blk))
+      if (((isa<memref::AllocOp>(o) || isView(&o)) && o.use_empty()) ||
+          (isa<linalg::FillOp>(o) && chunked.contains(rootOfView(cast<linalg::FillOp>(o).getDpsInits()[0])))) {
+        o.erase();
+        erased = true;
+      }
   }
   return true;
+}
+
+void tagMoe(Operation *o, StringRef part, int64_t j) {
+  Builder b(o->getContext());
+  o->setAttr("sa.moe.part", b.getStringAttr(part));
+  o->setAttr("sa.moe.expert", b.getI64IntegerAttr(j));
+}
+
+// A fused MoE layer's h_q (each expert's int8 output, the x of its down): one
+// buffer the bufferization shares between the experts. Every second expert's
+// gets a copy, so that expert j + 1's tail can write its h_q while expert j's
+// down still reads its own (docs/moe_small_items_design.md §3.3, K2).
+void doubleBufferHq(func::FuncOp f, int64_t d) {
+  Block &blk = f.getBody().front();
+  // x of each gemv_acc kernel, in order: an int8 alloc
+  llvm::MapVector<Operation *, SmallVector<sahl::KernelOp>> readers;
+  for (auto k : blk.getOps<sahl::KernelOp>()) {
+    if (k.getKind() != "gemv_acc") continue;
+    for (Operation &o : k.getBody().front())
+      if (auto g = dyn_cast<linalg::GenericOp>(&o); g && o.hasAttr("sahl.anchor"))
+        if (auto a = g.getDpsInputs()[0].getDefiningOp<memref::AllocOp>()) readers[a].push_back(k);
+  }
+  for (auto &entry : readers) {
+    Operation *a = entry.first;
+    auto &ks = entry.second;
+    if (ks.size() < 2) continue;
+    // the writers of a at the top level (an FFN kernel's int8 output, after it)
+    auto writes = [&](Operation *t) {
+      bool w = false;
+      t->walk([&](linalg::GenericOp g) {
+        for (Value v : g.getDpsInits())
+          if (v == a->getResult(0)) w = true;
+      });
+      return w;
+    };
+    // the ops of expert j: from its write of a (inclusive) to the next one (exclusive)
+    SmallVector<Operation *> starts;
+    for (Operation &o : blk)
+      if (!isa<sahl::KernelOp>(o) || cast<sahl::KernelOp>(o).getKind() != "gemv_acc")
+        if (writes(&o)) starts.push_back(&o);
+    if (starts.size() != ks.size()) continue;
+    for (size_t j = 1; j < starts.size(); j += 2) {
+      OpBuilder b(a);
+      Operation *copy = b.clone(*a);
+      copy->setAttr("sa.spad_high", b.getUnitAttr());   // (SPAD_A bank 1: the even experts' x and h_q in bank 0)
+      Operation *end = j + 1 < starts.size() ? starts[j + 1] : nullptr;
+      llvm::DenseSet<Operation *> range;
+      for (Operation *o = starts[j]; o && o != end; o = o->getNextNode()) range.insert(o);
+      a->getResult(0).replaceUsesWithIf(copy->getResult(0), [&](OpOperand &u) {
+        Operation *t = blk.findAncestorOpInBlock(*u.getOwner());
+        return t && range.contains(t);
+      });
+    }
+  }
+  // h (each FFN kernel's f32 output): its own buffer per expert, so that expandFfn
+  // splits it over the banks and moves the amax into the chunks
+  llvm::MapVector<Operation *, SmallVector<Operation *>> hWriters;   // alloc -> the FFN kernels writing it
+  for (auto k : blk.getOps<sahl::KernelOp>()) {
+    if (k.getKind() != "ffn") continue;
+    for (Operation &o : k.getBody().front())
+      if (auto g = dyn_cast<linalg::GenericOp>(&o); g && !g.getNumReductionLoops() && g.getNumDpsInits() == 1)
+        if (auto a = g.getDpsInits()[0].getDefiningOp<memref::AllocOp>();
+            a && a->getBlock() == &blk && cast<MemRefType>(a.getType()).getElementType().isF32() &&
+            (hWriters[a].empty() || hWriters[a].back() != k.getOperation()))
+          hWriters[a].push_back(k.getOperation());
+  }
+  for (auto &entry : hWriters) {
+    Operation *a = entry.first;
+    auto &ws = entry.second;
+    for (size_t j = 1; j < ws.size(); ++j) {
+      OpBuilder b(a);
+      Operation *copy = b.clone(*a);
+      Operation *end = j + 1 < ws.size() ? ws[j + 1] : nullptr;
+      llvm::DenseSet<Operation *> range;
+      for (Operation *o = ws[j]; o && o != end; o = o->getNextNode()) range.insert(o);
+      a->getResult(0).replaceUsesWithIf(copy->getResult(0), [&](OpOperand &u) {
+        Operation *t = blk.findAncestorOpInBlock(*u.getOwner());
+        return t && range.contains(t);
+      });
+    }
+  }
+  (void)d;
+}
+
+// The schedule of a fused MoE layer (docs/moe_small_items_design.md §3.3, K2):
+// the top-level operations reordered so that the GEMV stream runs G0, G1, D0,
+// G2, D1, ...: expert j + 1's gate / up chunks before expert j's down, the
+// tails and the terms' VE work behind them. A list schedule: every dependency
+// kept (SSA, and two operations touching the same buffer, one writing, in their
+// order: local buffers by allocation, placed ones by their ACC words, DDR by
+// binding); among the ready operations the one earliest in that order.
+void scheduleMoeLayer(func::FuncOp f, int64_t k) {
+  Block &blk = f.getBody().front();
+  SmallVector<Operation *> ops;
+  for (Operation &o : blk) ops.push_back(&o);
+  const size_t n = ops.size();
+  llvm::DenseMap<Operation *, size_t> idx;
+  for (size_t i = 0; i < n; ++i) idx[ops[i]] = i;
+  // rank of a tagged operation: its part's place in G0 tail0 G1 D0 tail1 T0 G2 D1 ...
+  auto partRank = [&](StringRef part, int64_t j) -> double {
+    if (part == "G") return j == 0 ? 0 : 4.0 * (j - 1) + 2;
+    if (part == "tail") return j == 0 ? 1 : 4.0 * (j - 1) + 4;
+    if (part == "D") return 4.0 * j + 3;
+    if (part == "T") return j + 1 < k ? 4.0 * j + 5 : 4.0 * j + 3.5;
+    return 1e9;
+  };
+  SmallVector<double> rank(n, -1);
+  for (size_t i = 0; i < n; ++i) {
+    auto part = ops[i]->getAttrOfType<StringAttr>("sa.moe.part");
+    auto j = ops[i]->getAttrOfType<IntegerAttr>("sa.moe.expert");
+    if (part && j) rank[i] = partRank(part.getValue(), j.getInt());
+  }
+  // memory: the root of a memref (through views) and whether an operation writes it
+  auto rootOf = [](Value v) -> Value {
+    while (Operation *d = v.getDefiningOp()) {
+      if (isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp>(d)) v = d->getOperand(0);
+      else break;
+    }
+    return v;
+  };
+  // (an access: its root and the elements of the root it spans, from its view's
+  // static layout; the whole root when not static)
+  struct Access { Value root; bool write; int64_t lo, hi; };
+  auto span = [](Value v) -> std::pair<int64_t, int64_t> {
+    auto mt = cast<MemRefType>(v.getType());
+    SmallVector<int64_t> strides;
+    int64_t off;
+    if (!mt.hasStaticShape() || failed(mt.getStridesAndOffset(strides, off)) || ShapedType::isDynamic(off) ||
+        llvm::any_of(strides, ShapedType::isDynamic))
+      return {0, INT64_MAX};
+    int64_t hi = off + 1;
+    for (auto [sz, st] : llvm::zip(mt.getShape(), strides)) hi += (sz - 1) * st;
+    return {off, hi};
+  };
+  auto accesses = [&](Operation *top) {
+    SmallVector<Access> as;
+    top->walk([&](Operation *o) {
+      auto add = [&](Value v, bool w) {
+        if (!isa<MemRefType>(v.getType())) return;
+        auto [lo, hi] = span(v);
+        as.push_back({rootOf(v), w, lo, hi});
+      };
+      if (auto g = dyn_cast<linalg::GenericOp>(o)) {
+        for (Value v : g.getDpsInputs()) add(v, false);
+        for (Value v : g.getDpsInits()) add(v, true);
+      } else if (auto l = dyn_cast<sahl::LoadOp>(o)) {
+        add(l.getSrc(), false), add(l.getDst(), true);
+      } else if (auto st = dyn_cast<sahl::StoreOp>(o)) {
+        add(st.getSrc(), false), add(st.getDst(), true);
+      } else if (auto gv = dyn_cast<sahl::GemvOp>(o)) {
+        add(gv.getX(), false), add(gv.getW(), false), add(gv.getAcc(), true);
+      } else if (isa<memref::AllocOp, memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp,
+                     memref::DimOp, arith::ConstantOp, sahl::ScopeOp, linalg::YieldOp>(o) ||
+                 o->getDialect()->getNamespace() == "arith" || o->getDialect()->getNamespace() == "math") {
+      } else {
+        for (Value v : o->getOperands()) add(v, true);   // (anything else: as a write of its operands)
+      }
+    });
+    return as;
+  };
+  // placed ACC buffers alias by their words
+  auto wordsOf = [](Value root) -> std::optional<std::pair<int64_t, int64_t>> {
+    auto a = root.getDefiningOp<memref::AllocOp>();
+    if (!a) return std::nullopt;
+    auto w = a->getAttrOfType<IntegerAttr>("sa.word");
+    auto m = a->getAttrOfType<StringAttr>("sa.mem");
+    if (!w || (m && m.getValue() != "acc")) return std::nullopt;
+    auto l = a->getAttrOfType<StringAttr>("sa.layout");
+    int64_t el = a.getType().getNumElements(), words = l && l.getValue() == "bcast" ? el : (el + 15) / 16;
+    return std::make_pair(w.getInt(), w.getInt() + std::max<int64_t>(words, 1));
+  };
+  auto alias = [&](Value a, Value b) {
+    if (a == b) return true;
+    auto wa = wordsOf(a), wb = wordsOf(b);
+    return wa && wb && wa->first < wb->second && wb->first < wa->second;
+  };
+  SmallVector<SmallVector<Access>> acc(n);
+  for (size_t i = 0; i < n; ++i) acc[i] = accesses(ops[i]);
+  SmallVector<SmallVector<size_t>> preds(n);
+  for (size_t i = 0; i < n; ++i) {
+    llvm::SmallDenseSet<size_t, 8> ps;
+    ops[i]->walk([&](Operation *x) {
+      for (Value v : x->getOperands())
+        if (Operation *d = v.getDefiningOp())
+          if (Operation *t = blk.findAncestorOpInBlock(*d); t && t != ops[i]) ps.insert(idx[t]);
+    });
+    for (size_t p = 0; p < i; ++p) {
+      if (ps.contains(p)) continue;
+      bool conflict = false;
+      for (const Access &x : acc[i])
+        for (const Access &y : acc[p])
+          if ((x.write || y.write) && alias(x.root, y.root) &&
+              (x.root != y.root || (x.lo < y.hi && y.lo < x.hi)))
+            conflict = true;
+      // (the terminator, the reserves before a scope: kept in place relative to everything)
+      if (conflict || ops[i]->hasTrait<OpTrait::IsTerminator>()) ps.insert(p);
+    }
+    preds[i].assign(ps.begin(), ps.end());
+  }
+  // an untagged operation: the rank of its earliest-ranked user (a definition
+  // comes just before what needs it), else of the last tagged operation before it
+  SmallVector<SmallVector<size_t>> succs(n);
+  for (size_t i = 0; i < n; ++i)
+    for (size_t p : preds[i]) succs[p].push_back(i);
+  for (size_t i = n; i-- > 0;) {
+    if (rank[i] >= 0) continue;
+    double r = 1e18;
+    for (size_t s : succs[i])
+      if (rank[s] >= 0) r = std::min(r, rank[s]);
+    rank[i] = r;
+  }
+  double lastTag = -1;
+  for (size_t i = 0; i < n; ++i) {
+    if (ops[i]->hasAttr("sa.moe.part")) lastTag = rank[i];
+    else if (rank[i] >= 1e18) rank[i] = std::max(lastTag, 0.0) + 0.5;
+  }
+  // The order: the GEMV operations (the stream) by rank; after stream operation
+  // m, the other ready operations that depend on no stream operation later than
+  // m - 1 (the unit hands out commands in order: work behind a GEMV that waits
+  // on that GEMV would hold the next one back; expandFfn's rule within a
+  // dispatch); what a stream operation needs, just before it.
+  SmallVector<bool> isStream(n, false);
+  for (size_t i = 0; i < n; ++i)
+    ops[i]->walk([&](sahl::GemvOp) { isStream[i] = true; });
+  SmallVector<size_t> stream;
+  for (size_t i = 0; i < n; ++i)
+    if (isStream[i]) stream.push_back(i);
+  llvm::stable_sort(stream, [&](size_t a, size_t b) { return rank[a] < rank[b]; });
+  SmallVector<int64_t> streamAt(n, -1);
+  for (size_t m = 0; m < stream.size(); ++m) streamAt[stream[m]] = int64_t(m);
+  // the latest stream operation each one depends on (transitively)
+  SmallVector<int64_t> dep(n, -1);
+  for (size_t i = 0; i < n; ++i)
+    for (size_t p : preds[i]) dep[i] = std::max(dep[i], isStream[p] ? streamAt[p] : dep[p]);
+  // and the stream operation of its own part it follows in the expansion's order
+  // (expandFfn places a chunk's scale loads after the next chunk's GEMVs: before
+  // them, they wait on the LD engine for the epilogue reading their bank)
+  SmallVector<int64_t> after(n, -1);
+  {
+    std::map<double, int64_t> lastOf;
+    for (size_t i = 0; i < n; ++i) {
+      if (isStream[i]) {
+        lastOf[rank[i]] = streamAt[i];
+        continue;
+      }
+      if (auto it = lastOf.find(rank[i]); it != lastOf.end()) after[i] = it->second;
+    }
+  }
+  // a tail's pieces by bank (sa.moe.half), spread over the next expert's first
+  // GEMV operations: bank 1's (the copy of the amax there) behind its first
+  // chunk's (bank 0), bank 0's behind its second chunk's (bank 1)
+  for (size_t i = 0; i < n; ++i) {
+    auto h = ops[i]->getAttrOfType<IntegerAttr>("sa.moe.half");
+    auto e = ops[i]->getAttrOfType<IntegerAttr>("sa.moe.expert");
+    if (!h || !e) continue;
+    const double gNext = double(4 * e.getInt() + 2);   // (G of expert j + 1)
+    int64_t s0 = -1;
+    for (size_t m = 0; m < stream.size() && s0 < 0; ++m)
+      if (rank[stream[m]] == gNext) s0 = int64_t(m);
+    // (two pieces after each: bank 1's after the first chunk's GEMV operations, bank 0's after the second's)
+    auto pc = ops[i]->getAttrOfType<IntegerAttr>("sa.moe.piece");
+    const int64_t q = pc ? pc.getInt() / 2 / 2 : 0;
+    if (s0 >= 0) after[i] = std::max(after[i], s0 + (h.getInt() ? 0 : 2) + std::min<int64_t>(q, 1));
+  }
+  SmallVector<bool> done(n, false);
+  SmallVector<size_t> order;
+  std::function<bool(size_t)> emit = [&](size_t i) -> bool {
+    if (done[i]) return true;
+    SmallVector<size_t> ps(preds[i]);
+    llvm::sort(ps, [&](size_t a, size_t b) { return rank[a] != rank[b] ? rank[a] < rank[b] : a < b; });
+    for (size_t p : ps)
+      if (!done[p] && (isStream[p] ? false : !emit(p))) return false;
+    for (size_t p : ps)
+      if (!done[p]) return false;                 // (a stream operation not yet emitted: out of rank order)
+    done[i] = true;
+    order.push_back(i);
+    return true;
+  };
+  auto readyWork = [&](int64_t upTo) {
+    bool any = true;
+    while (any) {
+      any = false;
+      SmallVector<size_t> cand;
+      for (size_t i = 0; i < n; ++i)
+        if (!done[i] && !isStream[i] && dep[i] <= upTo && after[i] <= upTo + 1 &&
+            !ops[i]->hasTrait<OpTrait::IsTerminator>() &&
+            llvm::all_of(preds[i], [&](size_t p) { return done[p]; }))
+          cand.push_back(i);
+      llvm::sort(cand, [&](size_t a, size_t b) { return rank[a] != rank[b] ? rank[a] < rank[b] : a < b; });
+      for (size_t i : cand) any |= emit(i);
+    }
+  };
+  for (size_t m = 0; m < stream.size(); ++m) {
+    if (!emit(stream[m])) return;                 // (the ranks against a dependency: left as it is)
+    readyWork(int64_t(m) - 1);
+  }
+  readyWork(int64_t(stream.size()));
+  for (size_t i = 0; i < n; ++i)
+    if (!done[i] && !emit(i)) return;
+  if (order.size() != n) return;
+  for (size_t i : order) ops[i]->moveBefore(&blk, blk.end());
 }
 
 void eraseKernel(sahl::KernelOp k) {
@@ -886,8 +1334,23 @@ struct FfnPair {
 
 // (lastOut: the last operation of what follows h, the int8 output: a fused
 // MoE layer's scope ends there)
+// A reduction whose combiner is a max of the element (or its absolute value)
+// and the accumulator: its partial results combine with a max, in any order.
+static bool maxOnly(linalg::GenericOp red) {
+  Block &b = red.getRegion().front();
+  if (b.getNumArguments() != 2) return false;
+  auto y = cast<linalg::YieldOp>(b.getTerminator());
+  auto mx = y.getNumOperands() == 1 ? y.getOperand(0).getDefiningOp() : nullptr;
+  if (!mx || !isa<arith::MaximumFOp>(mx)) return false;
+  for (Operation &o : b.without_terminator())
+    if (!isa<arith::MaximumFOp, math::AbsFOp>(o)) return false;
+  Value acc = b.getArgument(1);
+  return (mx->getOperand(0) == acc) != (mx->getOperand(1) == acc) && acc.hasOneUse();
+}
+
 bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
-               const FfnRow *row = nullptr, const FfnPair *pair = nullptr, Operation **lastOut = nullptr) {
+               const FfnRow *row = nullptr, const FfnPair *pair = nullptr, Operation **lastOut = nullptr,
+               Operation **chunksOut = nullptr, bool amaxBanks = false) {
   if (!gemvPorts) return false;
   auto wt = cast<MemRefType>(p.w[0].getType());
   const int64_t K = wt.getDimSize(1), nt = wt.getDimSize(0), cb = lay.cbank, scr = lay.scr;
@@ -923,9 +1386,36 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
                  return u == p.epi.getOperation() || u == red.getOperation() || u == ew.getOperation() ||
                         isa<memref::DeallocOp>(u);
                });
-  for (Operation *o = k->getNextNode(); split && o && o != red.getOperation(); o = o->getNextNode())
+  // (the amax's own initial fill after the kernel, a fused MoE layer's: moved
+  // before it when nothing between the two reads the amax's buffer)
+  SmallVector<Operation *> hoist;
+  for (Operation *o = k->getNextNode(); split && o && o != red.getOperation(); o = o->getNextNode()) {
+    if (auto fl = dyn_cast<linalg::FillOp>(o); fl && fl.getDpsInits()[0] == red.getDpsInits()[0]) {
+      Value a = red.getDpsInits()[0];
+      Operation *def = a.getDefiningOp();
+      // (the buffer's allocation and the fill's constant move with it when after the kernel)
+      auto movable = [&](Operation *dv) {
+        return !dv || dv->getBlock() != k->getBlock() || dv->isBeforeInBlock(k) ||
+               (isa<memref::AllocOp, arith::ConstantOp>(dv) && !dv->getNumOperands());
+      };
+      Operation *cst = fl.getDpsInputs()[0].getDefiningOp();
+      if (def && movable(def) && movable(cst) &&
+          llvm::all_of(a.getUsers(), [&](Operation *u) {
+            Operation *t = k->getBlock()->findAncestorOpInBlock(*u);
+            return u == o || (t && (t == red.getOperation() || red->isBeforeInBlock(t)));
+          })) {
+        for (Operation *dv : {def, cst})
+          if (dv && dv->getBlock() == k->getBlock() && !dv->isBeforeInBlock(k) && !llvm::is_contained(hoist, dv))
+            hoist.push_back(dv);
+        hoist.push_back(o);
+        continue;
+      }
+    }
     for (Value v : o->getOperands())
       if (v == p.out || v == red.getDpsInits()[0]) split = false;
+  }
+  if (split)
+    for (Operation *o : hoist) o->moveBefore(k);
   // a bank's scratch holds both accumulators, the chunked inputs, its half of
   // h's slices (split) and a copy of each scalar input; the gating's
   // temporaries (one of nc words per operation, the generic lowering) take at
@@ -1045,17 +1535,62 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
       sahl::LoadOp::create(e.b, e.loc, e.sub(p.chunked[m].second, {cs[i] * d}, {cn[i] * d}),
                            cn[i] == nc ? cols[i & 1][m] : e.sub(cols[i & 1][m], {0}, {cn[i] * d}));
   };
+  // (amaxBanks, a max of h: the odd chunks' amax pieces into a scalar of their own
+  // in bank 1, merged into the amax after the chunks; an odd chunk's piece then
+  // writes nothing in bank 0, where the next chunk's GEMV commands write: max is
+  // exact in any order)
+  Value amax1, amax1v;                             // (its [1] buffer, the pieces' rank-0 view of it)
+  Value amax0, amax0v, amaxFill;                   // (the amax, its [1] buffer, its initial value)
+  if (split && amaxBanks && nch > 1 && maxOnly(red)) {
+    amax1v = memref::AllocOp::create(e.b, e.loc, MemRefType::get({1}, f32));
+    if (Operation *d0 = red.getDpsInits()[0].getDefiningOp())
+      for (NamedAttribute a : d0->getDiscardableAttrs()) amax1v.getDefiningOp()->setAttr(a.getName(), a.getValue());
+    amax1 = memref::SubViewOp::create(e.b, e.loc, MemRefType::get({}, f32, StridedLayoutAttr::get(ctx, 0, {})),
+                                      amax1v, ArrayRef<OpFoldResult>{e.b.getIndexAttr(0)},
+                                      ArrayRef<OpFoldResult>{e.b.getIndexAttr(1)},
+                                      ArrayRef<OpFoldResult>{e.b.getIndexAttr(1)});
+    // (its initial value: the amax's fill)
+    linalg::FillOp fl;
+    for (Operation *u : red.getDpsInits()[0].getUsers())
+      if (auto f = dyn_cast<linalg::FillOp>(u); f && f->getBlock() == k->getBlock() && f->isBeforeInBlock(k)) fl = f;
+    if (fl) {
+      amaxFill = fl.getDpsInputs()[0];
+      linalg::FillOp::create(e.b, e.loc, amaxFill, amax1);
+      // the amax itself a view of a [1] buffer too (its copy into amax1 after the
+      // merge reads it as a vector: the odd pieces of the int8 output read the copy)
+      Value a0 = red.getDpsInits()[0];
+      auto al = a0.getDefiningOp<memref::AllocOp>();
+      if (al) {
+        OpBuilder ab(al->getBlock(), std::next(al->getIterator()));
+        amax0v = memref::AllocOp::create(ab, al.getLoc(), MemRefType::get({1}, f32));
+        for (NamedAttribute a : al->getDiscardableAttrs()) amax0v.getDefiningOp()->setAttr(a.getName(), a.getValue());
+        Value v0 = memref::SubViewOp::create(ab, al.getLoc(), cast<MemRefType>(amax1.getType()), amax0v,
+                                             ArrayRef<OpFoldResult>{ab.getIndexAttr(0)},
+                                             ArrayRef<OpFoldResult>{ab.getIndexAttr(1)},
+                                             ArrayRef<OpFoldResult>{ab.getIndexAttr(1)});
+        // (the users take the view: a rank-0 memref of a strided layout)
+        a0.replaceAllUsesWith(v0);
+        al.erase();
+        amax0 = v0;
+      }
+    } else {
+      amax1 = {};
+    }
+  }
+  if (!amax0) amax0 = split ? red.getDpsInits()[0] : Value();
   // a piece of g (the amax or the int8 output) over chunk i's slice of h
   auto piece = [&](OpBuilder &ib, linalg::GenericOp g, int64_t i, bool reduce) {
     Expander pe{ib, g.getLoc(), d};
     SmallVector<Value> ins;
-    for (Value v : g.getDpsInputs()) ins.push_back(v == p.out ? hSlice(pe, i) : v);
-    Value o = reduce ? g.getDpsInits()[0] : pe.sub(g.getDpsInits()[0], {i * nc * d}, {nc * d});
+    for (Value v : g.getDpsInputs())
+      ins.push_back(v == p.out ? hSlice(pe, i) : !reduce && amax0v && (i & 1) && v == amax0 ? amax1 : v);
+    Value o = reduce ? (amax1 && (i & 1) ? amax1 : g.getDpsInits()[0])
+                     : pe.sub(g.getDpsInits()[0], {i * nc * d}, {nc * d});
     auto c = linalg::GenericOp::create(ib, g.getLoc(), TypeRange{}, ins, ValueRange{o}, g.getIndexingMapsArray(),
                                        g.getIteratorTypesArray());
     IRMapping map;
     g.getRegion().cloneInto(&c.getRegion(), map);
-    if (reduce && i > 0) c->setAttr("sahl.accumulate", UnitAttr::get(ctx));
+    if (reduce && i >= (amax1 ? 2 : 1)) c->setAttr("sahl.accumulate", UnitAttr::get(ctx));
     return c;
   };
   // a pair with a row pitch: row r's gating over strips [g0, g0 + n) of chunk i
@@ -1085,7 +1620,13 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
     if (pair->amax) pair->amax(e.b, e.loc, r, o, bank);     // (the row's amax piece over its slice)
     return true;
   };
-  if (split) sahl::ReserveOp::create(e.b, e.loc, red.getDpsInits()[0], true);
+  if (split) {
+    auto r0 = sahl::ReserveOp::create(e.b, e.loc, red.getDpsInits()[0], true);
+    if (amax1) {
+      r0->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(0));
+      sahl::ReserveOp::create(e.b, e.loc, amax1v, true)->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(1));
+    }
+  }
   gemvs(0, 0);
   gemvs(0, 1);
   scales(0);
@@ -1189,6 +1730,23 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
       scales(i + 1);
     }
   }
+  if (amax1) {                                     // amax = max(amax, amax1): the amax over amax1's [1]
+    auto mg = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ValueRange{amax1v}, ValueRange{red.getDpsInits()[0]},
+                                        red.getIndexingMapsArray(), red.getIteratorTypesArray());
+    IRMapping map;
+    red.getRegion().cloneInto(&mg.getRegion(), map);
+    mg->setAttr("sahl.accumulate", UnitAttr::get(ctx));
+    mg->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(0));
+    if (amax0v) {                                  // amax1 = the amax (max(|amax|, fill) = amax: exact)
+      linalg::FillOp::create(e.b, e.loc, amaxFill, amax1);
+      auto cp = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ValueRange{amax0v}, ValueRange{amax1},
+                                          red.getIndexingMapsArray(), red.getIteratorTypesArray());
+      IRMapping cmap;
+      red.getRegion().cloneInto(&cp.getRegion(), cmap);
+      cp->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(1));
+    }
+  }
+  if (chunksOut) *chunksOut = k->getPrevNode();    // (the chunks' last operation)
   // the pieces after the kernel: the int8 output (and the amax when not moved into the chunks)
   Operation *lastPiece = nullptr;
   auto pieces = [&](linalg::GenericOp g, bool reduce) {
@@ -1197,7 +1755,14 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
     for (int64_t i = 0; i < nch; ++i) {
       auto s = sahl::ScopeOp::create(pb, g.getLoc(), /*keep=*/true, /*spad_from=*/IntegerAttr());
       OpBuilder ib = OpBuilder::atBlockEnd(&s.getBody().emplaceBlock());
-      piece(ib, g, i, reduce);
+      auto pg = piece(ib, g, i, reduce);
+      // (amaxBanks, a fused MoE layer's: a split h's piece in its slice's bank, the
+      // bank marked for the schedule: the next expert's first GEMV commands write the other)
+      if (amax1 && split) {
+        pg->setAttr("sa.prefer_bank", ib.getI64IntegerAttr(i & 1));
+        s->setAttr("sa.moe.half", ib.getI64IntegerAttr(i & 1));
+        s->setAttr("sa.moe.piece", ib.getI64IntegerAttr(i));
+      }
       lastPiece = s;
     }
     g.erase();
@@ -3032,6 +3597,9 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
     // expert's FFN in a scope of its own (its local memory released after it)
     const bool moeLayer = llvm::count_if(ks, [](sahl::KernelOp k) { return k.getKind() == "ffn"; }) > 1 &&
                           llvm::any_of(ks, [](sahl::KernelOp k) { return k.getKind() == "gemv_acc"; });
+    int64_t ffnIdx = 0;
+    SmallVector<Value> downAcc;                    // (expert j's down accumulator)
+    if (moeLayer) doubleBufferHq(f, cfg.d);
     ::sa::Layout lay(uint32_t(cfg.d), uint32_t(cfg.spadBytes), uint32_t(cfg.accBytes));
     for (sahl::KernelOp k : ks) {
       if (k.getKind() == "contraction") {
@@ -3084,7 +3652,22 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
           auto g = dyn_cast<linalg::GenericOp>(&o);
           if (!g || !o.hasAttr("sahl.anchor")) continue;
           KernelMatcher km(cfg);
-          if (!km.matchGemvAcc(g) || !expandGemvAcc(k, km.gemvAccs[g.getOperation()], cfg.d)) notExpanded(k, __LINE__);
+          Operation *mark = OpBuilder(k).create<arith::ConstantIndexOp>(k.getLoc(), 0).getOperation();
+          Operation *next = k->getNextNode();
+          if (!km.matchGemvAcc(g)) {
+            mark->erase();
+            notExpanded(k, __LINE__);
+            break;
+          }
+          Value acc = km.gemvAccs[g.getOperation()].acc;
+          if (!expandGemvAcc(k, km.gemvAccs[g.getOperation()], cfg.d)) {
+            notExpanded(k, __LINE__);
+          } else if (moeLayer) {                 // (expert j's down: its GEMVs tagged for the schedule)
+            for (Operation *o = mark->getNextNode(); o && o != next; o = o->getNextNode())
+              if (isa<sahl::GemvOp>(o)) tagMoe(o, "D", int64_t(downAcc.size()));
+            downAcc.push_back(acc);
+          }
+          mark->erase();
           break;
         }
         continue;
@@ -3098,13 +3681,36 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
             notExpanded(k, __LINE__);
           } else {
             FfnPlan &fp = km.ffns[g.getOperation()];
-            Operation *prev = k->getPrevNode(), *last = nullptr;
-            Block *kb = k->getBlock();
+            Operation *last = nullptr, *chunksEnd = nullptr;
+            // (a marker before the kernel: the operation before it may be an allocation the expansion erases)
+            Operation *mark = moeLayer ? OpBuilder(k).create<arith::ConstantIndexOp>(k.getLoc(), 0).getOperation() : nullptr;
             if (!(fp.rows ? expandFfnFewRows(k, fp, lay, cfg.d, cfg.gemvPorts, cfg.gemvMr, cfg.gemvRpitch)
-                          : expandFfn(k, fp, lay, cfg.d, cfg.gemvPorts, nullptr, nullptr, moeLayer ? &last : nullptr)))
+                          : expandFfn(k, fp, lay, cfg.d, cfg.gemvPorts, nullptr, nullptr, moeLayer ? &last : nullptr,
+                                      moeLayer ? &chunksEnd : nullptr, moeLayer))) {
               notExpanded(k, __LINE__);
-            else if (moeLayer && last && !scopeRange(prev ? prev->getNextNode() : &kb->front(), last))
-              f.emitWarning("sa-expand: a fused MoE expert's FFN not scoped");
+            } else if (moeLayer && last) {
+              // expert j's FFN in two scopes, its chunks (G) and the tail (the amax and the
+              // int8 h_q), each released after it, tagged for the schedule
+              const int64_t j = ffnIdx++;
+              Operation *first = mark->getNextNode();
+              mark->erase();
+              mark = nullptr;
+              Builder tb(f.getContext());
+              auto tags = [&](StringRef part) {
+                return SmallVector<NamedAttribute>{tb.getNamedAttr("sa.moe.part", tb.getStringAttr(part)),
+                                                   tb.getNamedAttr("sa.moe.expert", tb.getI64IntegerAttr(j))};
+              };
+              // (every top-level operation of the expansion: the schedule interleaves them
+              // with the other experts' at this granularity; the chunks' and the pieces'
+              // temps are released by their own scopes)
+              bool inTail = false;
+              for (Operation *o = first;; o = o->getNextNode()) {
+                for (const NamedAttribute &t : tags(inTail ? "tail" : "G")) o->setAttr(t.getName(), t.getValue());
+                if (o == chunksEnd) inTail = true;
+                if (o == last) break;
+              }
+            }
+            if (mark) mark->erase();
           }
           break;
         }
@@ -3126,6 +3732,29 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
         }
         break;
       }
+    }
+    if (moeLayer && !downAcc.empty()) {
+      // expert j's term: the top-level generics reading its down accumulator
+      for (auto [j, acc] : llvm::enumerate(downAcc)) {
+        SmallVector<Value> vs = {acc};
+        for (size_t i = 0; i < vs.size(); ++i)
+          for (Operation *u : vs[i].getUsers()) {
+            if (isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp>(u)) {
+              vs.push_back(u->getResult(0));
+              continue;
+            }
+            Operation *t = f.getBody().front().findAncestorOpInBlock(*u);
+            if (t && isa<linalg::GenericOp>(t)) tagMoe(t, "T", int64_t(j));
+          }
+      }
+      chunkMoeTerms(f, downAcc, cfg.d);
+      // an odd expert's own int8 buffers (its x) in SPAD_A bank 1: expert j's x in the
+      // bank expert j - 1's h_q is not written in (the scoreboard tracks a bank)
+      for (auto a : f.getBody().front().getOps<memref::AllocOp>())
+        if (auto e = a->getAttrOfType<IntegerAttr>("sa.moe.expert"); e && (e.getInt() & 1) &&
+            cast<MemRefType>(a.getType()).getElementType().isInteger(8))
+          a->setAttr("sa.spad_high", UnitAttr::get(f.getContext()));
+      scheduleMoeLayer(f, int64_t(downAcc.size()));
     }
     bcastScalarViews(f, cfg.d);
     // (a fused MoE layer: each element-wise operation's temps released after it,

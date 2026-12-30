@@ -433,3 +433,101 @@ IsolateMoeExperts, which then sees only prefill's experts):
 
 Reproduction: `compiler/scripts/moe_granite_l2_fused.sh`, after
 `compiler/scripts/moe_granite_l2_trace.sh`.
+
+### 8.4 K2: the schedule (2026-12-31)
+
+`sahl-expand-kernels` now reorders a fused MoE layer once its kernels are expanded
+(`scheduleMoeLayer`, `SahlExpandKernels.cpp`). The GEMV stream runs in the order
+G0, G1, D0, G2, D1, …, G7, D6, D7, and each expert's VE work goes into the gaps
+between the GEMV commands. The model on each trace guided every step.
+
+**Buffers.** The goal is that consecutive experts never meet in a bank half:
+- **h_q.** Two h_q buffers, alternating by expert (`doubleBufferHq`), and one h per
+  expert. An odd expert's int8 buffers (its x copy and its h_q) sit at the top of
+  SPAD_A's bank 1 (`sa.spad_high`, a new allocation from the top down). Expert
+  j + 1's G then reads a bank that expert j's tail does not write.
+- **h and the amax.** h is split over the two ACC banks again. The amax's fill,
+  which in the fused layer came after the kernel and blocked the split, moves
+  before the kernel.
+- **The amax by bank** (`amaxBanks`). The odd chunks' amax pieces go into a scalar
+  of their own in bank 1, merged into the amax after the chunks. Max is exact in
+  any order.
+  - The merged amax is copied back into bank 1. The tail's odd int8 pieces read
+    that copy, so they touch bank 1 only, and the even pieces bank 0 only.
+- **The terms by chunk** (`chunkMoeTerms`). Expert j's down accumulator, its row
+  scales, the partial sums and the residual are each kept as 4 chunk buffers;
+  chunk c sits in bank c & 1. The element-wise operations run in 4 pieces, and
+  the result is stored by chunk. Each element's operations are unchanged.
+
+K1's expert scopes are gone: the expansion's own scopes (a chunk's, a piece's)
+and `sa.release_temps` keep the ACC within its room. The operations carry
+`sa.moe.part` / `sa.moe.expert` tags for the schedule instead.
+
+**The order** (`scheduleMoeLayer`): a list schedule of the top-level operations.
+- **Dependencies:**
+  - SSA uses and memory conflicts;
+  - placed ACC buffers alias by word range;
+  - views of one buffer alias by their static element range, so the pieces of one
+    output are independent.
+- **The stream.** The GEMV operations, sorted by part rank:
+  - G_j: 4(j−1)+2;
+  - tail_j: 4(j−1)+4;
+  - D_j: 4j+3;
+  - T_j: 4j+5.
+- **The other operations.** After stream operation m come the ready operations
+  that depend on no stream operation later than m − 1. Each also waits for the
+  stream operation of its own part that it followed in the expansion's order.
+  - That keeps `expandFfn`'s placement of a chunk's scale loads after the next
+    chunk's GEMVs. Placed earlier, a load waits on the LD engine for the epilogue
+    still reading its bank.
+- **Expert j's tail.** Its int8 pieces are spread two at a time over expert
+  j + 1's first GEMV operations:
+  - the bank-1 pieces after its first chunk's GEMVs (bank 0);
+  - the bank-0 pieces after its second chunk's GEMVs (bank 1).
+- **Fallback.** A cycle leaves the order as it was.
+
+What did not help (measured, then dropped):
+- loads ordered as stream operations: 150.0k;
+- loads pulled in just before their first reader: 191k, because the VE then waits
+  on them behind the queued GEMVs.
+
+**Checks:**
+- Sim logits byte for byte equal with the split build (983,040 bytes).
+- `dispatch_check` OK 41 at T = 16 (`--dirty`), 32, 48 (`--dirty`), 64 and `--pos 0`.
+- Golden: only `moe_granite_fused`'s dispatch 22 changes (re-recorded). The other
+  5,352 dispatches are unchanged.
+- Lit 41 / 41.
+
+**The model:**
+
+| One fused layer's dispatch | Cycles | LD engine busy |
+|---|---:|---:|
+| K1, unscheduled | 156,828 | 129,647 |
+| K2 | **139,843** | 133,290 |
+| K0, the scales per chunk | 133,164 | |
+| K0, the scales batched | 129,496 | |
+
+| Decode step, 2 layers | Cycles | Per layer |
+|---|---:|---:|
+| split (`l2_v314`) | 967,079 | 232,155 |
+| K1 | 950,313 | 223,772 |
+| **K2** | **916,345** | **207,388** |
+
+- **K2 against K0.** K2 is within 5% of K0's prediction for the same scale
+  loads, per chunk (139.8k against 133.2k), and 8% over the batched one.
+- **Saving.** 24.8k cycles per layer against the split build, 5.9 ms per 24-layer
+  step at 100 MHz.
+- **The LD engine bounds the dispatch.** It is busy 95% of the time (133.3k of
+  139.8k).
+- **The 5.8k cycles it stands idle:**
+  - the last expert's down and terms, with no next expert to hide them (1.1k);
+  - D chunks waiting on the previous expert's term pieces (14 × 164);
+  - loads waiting on the VE's work in their bank (1.5k), and the front end (0.8k).
+- **What remains:**
+  - the scale loads batched: one strided load per table and half, K0's 3.7k
+    cycles;
+  - the per-bank amax, the spread tail and the high SPAD_A placement are general,
+    but are on only in a fused MoE layer (the dense FFN dispatches' golden is
+    unchanged); they are worth trying on the dense FFNs.
+
+Reproduction: `compiler/scripts/moe_granite_l2_fused.sh`.
