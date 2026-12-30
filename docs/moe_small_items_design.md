@@ -323,3 +323,44 @@ replaced (logs in `build/deploy_moe_granite24q_v31/results/t1/`):
   - the rest is its 32 score loads and 16 stores to DDR.
 - **SmolLM2** (`deploy_hfgen_smollm2c_v31`, no `rv_only` export): `llm` 17 / 17
   bit-exact, 28.1 ms per step, unchanged.
+
+### 8.2 K0: the scheduled kernel in the model (2026-12-31)
+
+`moe_kexpert_whatif.py` now builds the command stream of §3.3 from the trace's own
+commands (their costs) and models it. The memories set the rules:
+- the GEMV reads x only from SPAD_A;
+- the VE keeps f32 and i32 data only in the ACC;
+- the scoreboard tracks hazards per bank half.
+
+So the experts are pipelined by ACC half, as `expandFfn`'s chunks are within one
+dispatch:
+- **Chunk halves.** Every chunk, gate / up or down, writes the ACC half of its index
+  parity. G has 8 chunks and D has 4, both even counts, so a down chunk c is always
+  in half c & 1, and the sum's slice c is kept there.
+- **SPAD_A.** x is in half 0 for every G, and h_q is in half 1. Expert j's tail
+  writes h_q after D_{j−1} has read it and before D_j reads it.
+- **Issue order.** A chunk's VE work (gating, or dequantization and the add into
+  the sum) is issued between the next chunk's two GEMV commands. Expert j's tail is
+  issued two pieces at a time under the next chunks of the other half: first the
+  amax combined over both halves, then the int8 output per chunk.
+- **Removed.** The h_q ST and LD, the f32 terms' ST, and the combine dispatch. The
+  residual is added at the end, then stored.
+
+| Layer 0's experts | Cycles per layer | Saved per step (24 layers) |
+|---|---:|---:|
+| today (17 dispatches) | 163,120 | |
+| K0, the row scales loaded per chunk as today | 133,164 | 7.2 ms |
+| **K0, the row scales in one strided load per table and half** | **129,496** | **8.1 ms** |
+| floor: the LD engine's busy time in that stream | 122,460 | 9.8 ms |
+
+- **The gate passes:** 33.6k cycles saved per layer against the 25k required.
+- **The LD engine is the limit.** The stream comes within 5% of the LD engine's busy
+  time, and the VE's 61k cycles are all hidden.
+- **What remains on the LD engine:**
+  - the 64 KB GEMV commands' starts (73 cycles each, 192 per layer);
+  - x reloaded into the GEMV unit each time a tail piece writes SPAD_A: any SPAD_A
+    write drops the resident x;
+  - the scale loads.
+
+  A finer resident-x tag (by address range, not the whole SPAD_A) or longer GEMV
+  commands would be the hardware side of the next step. Neither is in this plan.
