@@ -18294,6 +18294,798 @@
     }
    ]
   },
+  "moe_granite_fused": {
+   "flags": [
+    "--iree-sa-max-dynamic=64"
+   ],
+   "from": "build/moe/granite/l2_fused/sa_sources",
+   "entries": [
+    {
+     "name": "module_main$async_dispatch_0.mlir",
+     "key": "1cfd1c5388237cbbce4c"
+    },
+    {
+     "name": "module_main$async_dispatch_1.mlir",
+     "key": "47d93185ccc3ee46ab06"
+    },
+    {
+     "name": "module_main$async_dispatch_10.mlir",
+     "key": "7dcce0a0730372c46791"
+    },
+    {
+     "name": "module_main$async_dispatch_11.mlir",
+     "key": "745d5f7b984ebfec8c0c"
+    },
+    {
+     "name": "module_main$async_dispatch_12.mlir",
+     "key": "243fe13636d00e9aafa9"
+    },
+    {
+     "name": "module_main$async_dispatch_13.mlir",
+     "key": "023b3989aacd1ea73393"
+    },
+    {
+     "name": "module_main$async_dispatch_14.mlir",
+     "key": "b0d9b6c11075fd80ff54"
+    },
+    {
+     "name": "module_main$async_dispatch_19.mlir",
+     "key": "2666e512bf3ac8ff9a83"
+    },
+    {
+     "name": "module_main$async_dispatch_20.mlir",
+     "key": "784a23e76ca9f0e97f81"
+    },
+    {
+     "name": "module_main$async_dispatch_21.mlir",
+     "key": "f17704170e61635285d9"
+    },
+    {
+     "name": "module_main$async_dispatch_22.mlir",
+     "key": "a6da324b10259b640834"
+    },
+    {
+     "name": "module_main$async_dispatch_23.mlir",
+     "key": "22e16e62206ad4848e05"
+    },
+    {
+     "name": "module_main$async_dispatch_28.mlir",
+     "key": "5ac3c7c7b90202fbc43d"
+    },
+    {
+     "name": "module_main$async_dispatch_3.mlir",
+     "key": "e146263805606904eaf0"
+    },
+    {
+     "name": "module_main$async_dispatch_4.mlir",
+     "key": "6bc7b9652f2f3752a197"
+    },
+    {
+     "name": "module_main$async_dispatch_41.mlir",
+     "key": "a984f662557b90442d96"
+    },
+    {
+     "name": "module_main$async_dispatch_5.mlir",
+     "key": "c040d9757d98c6f1568d"
+    },
+    {
+     "name": "module_main$async_dispatch_6.mlir",
+     "key": "ce15591a82b8f8a92245"
+    },
+    {
+     "name": "module_main$async_dispatch_7.mlir",
+     "key": "74a9ed6b8a81bb25ac7c"
+    },
+    {
+     "name": "module_main$async_dispatch_8.mlir",
+     "key": "99532729df1f05dd464c"
+    },
+    {
+     "name": "module_main$async_dispatch_9.mlir",
+     "key": "b7bff79a50a46d6b12ae"
+    },
+    {
+     "name": "module_prefill$async_dispatch_0.mlir",
+     "key": "fff81e9d94e7ae78425e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_1.mlir",
+     "key": "353cb3caaa525580de63"
+    },
+    {
+     "name": "module_prefill$async_dispatch_10.mlir",
+     "key": "3be229d889ad6af97ee2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_101.mlir",
+     "key": "85b849d32dffb32c3fbc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_102.mlir",
+     "key": "a3b0944ca51b524dea6e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_103.mlir",
+     "key": "1101dfb313bba688c391"
+    },
+    {
+     "name": "module_prefill$async_dispatch_104.mlir",
+     "key": "b7b384ad8eb2119e4fc5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_107.mlir",
+     "key": "e7005b5a6c8f43f8ae6a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_11.mlir",
+     "key": "a55d0a9fbfb369dda9f0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_110.mlir",
+     "key": "62040bc92a7800b7efd2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_114.mlir",
+     "key": "d37db5f7fc6466b3ca92"
+    },
+    {
+     "name": "module_prefill$async_dispatch_115.mlir",
+     "key": "4e61e79d922bf64d45b9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_116.mlir",
+     "key": "0b069294bc18fcccca46"
+    },
+    {
+     "name": "module_prefill$async_dispatch_117.mlir",
+     "key": "f43aa8b5a47fc0e05dc6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_118.mlir",
+     "key": "9356e0d074872257ecb6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_119.mlir",
+     "key": "a719a73a97ecfc3f0721"
+    },
+    {
+     "name": "module_prefill$async_dispatch_12.mlir",
+     "key": "9d2ed721a295596f5303"
+    },
+    {
+     "name": "module_prefill$async_dispatch_120.mlir",
+     "key": "8191cb9c65aa9c832657"
+    },
+    {
+     "name": "module_prefill$async_dispatch_121.mlir",
+     "key": "1b93bb0e98128daaa8a9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_122.mlir",
+     "key": "9ab493fba6c435906725"
+    },
+    {
+     "name": "module_prefill$async_dispatch_123.mlir",
+     "key": "0b4b9362026b86bca768"
+    },
+    {
+     "name": "module_prefill$async_dispatch_124.mlir",
+     "key": "d9b7ab0cd8891e321380"
+    },
+    {
+     "name": "module_prefill$async_dispatch_125.mlir",
+     "key": "06eb6970a365e36397f7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_126.mlir",
+     "key": "0f096368ce4b1577afed"
+    },
+    {
+     "name": "module_prefill$async_dispatch_127.mlir",
+     "key": "6946e5492bb974754aa9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_128.mlir",
+     "key": "9284daa154e5e9604c24"
+    },
+    {
+     "name": "module_prefill$async_dispatch_129.mlir",
+     "key": "6ac572bbe5e155f6b2f5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_13.mlir",
+     "key": "44d5e06d55c41d1b794f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_130.mlir",
+     "key": "c0da2657e6bff570ce6d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_131.mlir",
+     "key": "244045632e4df18210a7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_132.mlir",
+     "key": "405d261a54554ce679aa"
+    },
+    {
+     "name": "module_prefill$async_dispatch_133.mlir",
+     "key": "c7b8c9d90e9d613648df"
+    },
+    {
+     "name": "module_prefill$async_dispatch_14.mlir",
+     "key": "1832f87dcf3c15c07dcd"
+    },
+    {
+     "name": "module_prefill$async_dispatch_15.mlir",
+     "key": "9b0fa09023d9266405fe"
+    },
+    {
+     "name": "module_prefill$async_dispatch_156.mlir",
+     "key": "2c473f3c329d6afb95cf"
+    },
+    {
+     "name": "module_prefill$async_dispatch_16.mlir",
+     "key": "ddd9af1f912e64b457f2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_17.mlir",
+     "key": "25652d257b9a3e1bcf6a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_179.mlir",
+     "key": "1a160040fa11058dcb61"
+    },
+    {
+     "name": "module_prefill$async_dispatch_18.mlir",
+     "key": "6550313131786ed7a405"
+    },
+    {
+     "name": "module_prefill$async_dispatch_19.mlir",
+     "key": "26409a6fa042a437d52b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_2.mlir",
+     "key": "1cad59511d9fbeb4ffcd"
+    },
+    {
+     "name": "module_prefill$async_dispatch_20.mlir",
+     "key": "7b6c515dbace638200fd"
+    },
+    {
+     "name": "module_prefill$async_dispatch_202.mlir",
+     "key": "997f612b3ec6645d1558"
+    },
+    {
+     "name": "module_prefill$async_dispatch_21.mlir",
+     "key": "8fec6790daf5215aa739"
+    },
+    {
+     "name": "module_prefill$async_dispatch_22.mlir",
+     "key": "c1b1c92e29b80e34ecea"
+    },
+    {
+     "name": "module_prefill$async_dispatch_225.mlir",
+     "key": "9d6845bbcebddb25834e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_24.mlir",
+     "key": "e1c3147942d190dd37f1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_248.mlir",
+     "key": "97590f8a803cf2a690f2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_26.mlir",
+     "key": "1e9689b1623614e9c28d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_27.mlir",
+     "key": "7bf5b56e2fcf0e1d7801"
+    },
+    {
+     "name": "module_prefill$async_dispatch_271.mlir",
+     "key": "d05af0f93face8a2cc18"
+    },
+    {
+     "name": "module_prefill$async_dispatch_28.mlir",
+     "key": "d1db47843a14b3d3bf49"
+    },
+    {
+     "name": "module_prefill$async_dispatch_29.mlir",
+     "key": "af8cc6c970be4bd9c353"
+    },
+    {
+     "name": "module_prefill$async_dispatch_294.mlir",
+     "key": "92a9c889acbf4cc80084"
+    },
+    {
+     "name": "module_prefill$async_dispatch_3.mlir",
+     "key": "c906157b7a87b0bf9edc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_31.mlir",
+     "key": "466f0a8c69028b18e950"
+    },
+    {
+     "name": "module_prefill$async_dispatch_317.mlir",
+     "key": "2dcaa9c972878aaa1d42"
+    },
+    {
+     "name": "module_prefill$async_dispatch_32.mlir",
+     "key": "56d6778f614cb7a5b5d0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_33.mlir",
+     "key": "a8684e1090c24111b1f9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_34.mlir",
+     "key": "f07ff26c754912862fe4"
+    },
+    {
+     "name": "module_prefill$async_dispatch_340.mlir",
+     "key": "d32e01f3f254b17e2734"
+    },
+    {
+     "name": "module_prefill$async_dispatch_36.mlir",
+     "key": "209c510e9e33b481560f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_363.mlir",
+     "key": "acdb8228c3d4c1e67ee2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_37.mlir",
+     "key": "8c1679515f923c269bd6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_38.mlir",
+     "key": "5499b0cc5bc6165f7309"
+    },
+    {
+     "name": "module_prefill$async_dispatch_386.mlir",
+     "key": "144a73fdb0c5fa12464d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_39.mlir",
+     "key": "fa936b05a307ca232e43"
+    },
+    {
+     "name": "module_prefill$async_dispatch_4.mlir",
+     "key": "5abcf90c753880240401"
+    },
+    {
+     "name": "module_prefill$async_dispatch_409.mlir",
+     "key": "5d006168199afb8e9006"
+    },
+    {
+     "name": "module_prefill$async_dispatch_41.mlir",
+     "key": "2489f1313e9c13696b98"
+    },
+    {
+     "name": "module_prefill$async_dispatch_42.mlir",
+     "key": "4681649e5ca15c43a8be"
+    },
+    {
+     "name": "module_prefill$async_dispatch_43.mlir",
+     "key": "f98b69535c49d613b9e6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_432.mlir",
+     "key": "df77ebefd9508644dffb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_44.mlir",
+     "key": "aac674f02daceb7c0f69"
+    },
+    {
+     "name": "module_prefill$async_dispatch_455.mlir",
+     "key": "521dc2fe0425b821d03c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_46.mlir",
+     "key": "53554f3485ff9623fb02"
+    },
+    {
+     "name": "module_prefill$async_dispatch_47.mlir",
+     "key": "b03010e56cc5098cb611"
+    },
+    {
+     "name": "module_prefill$async_dispatch_478.mlir",
+     "key": "1c33e9bdf183958e7125"
+    },
+    {
+     "name": "module_prefill$async_dispatch_48.mlir",
+     "key": "bd2b260a2178ceb568f4"
+    },
+    {
+     "name": "module_prefill$async_dispatch_486.mlir",
+     "key": "38ed13b0979ff5986b05"
+    },
+    {
+     "name": "module_prefill$async_dispatch_487.mlir",
+     "key": "73e7c95299c75847929b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_488.mlir",
+     "key": "aa9baca454fdb1be801f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_489.mlir",
+     "key": "4ca2fd7112047df31f51"
+    },
+    {
+     "name": "module_prefill$async_dispatch_49.mlir",
+     "key": "86f12de52b78720a699b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_490.mlir",
+     "key": "8c4c802ee1feacfa0f7d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_491.mlir",
+     "key": "48fa9d5721025a49bf6e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_492.mlir",
+     "key": "f5db8a3c5dc63ad966eb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_493.mlir",
+     "key": "e41ac09469d1fe0dc34a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_494.mlir",
+     "key": "e556d66fc0947f8bc479"
+    },
+    {
+     "name": "module_prefill$async_dispatch_495.mlir",
+     "key": "84af8ad61e8aa7f762bf"
+    },
+    {
+     "name": "module_prefill$async_dispatch_496.mlir",
+     "key": "979ab2dd7073d9766377"
+    },
+    {
+     "name": "module_prefill$async_dispatch_497.mlir",
+     "key": "256596bc6166fb98c1eb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_498.mlir",
+     "key": "5e57e330e4df209e7273"
+    },
+    {
+     "name": "module_prefill$async_dispatch_499.mlir",
+     "key": "e013e467d925b9b13c10"
+    },
+    {
+     "name": "module_prefill$async_dispatch_5.mlir",
+     "key": "a0d0cd4b9af57d4476e8"
+    },
+    {
+     "name": "module_prefill$async_dispatch_500.mlir",
+     "key": "16d054e1b4e681e8a974"
+    },
+    {
+     "name": "module_prefill$async_dispatch_501.mlir",
+     "key": "e193fd89ce43010ab200"
+    },
+    {
+     "name": "module_prefill$async_dispatch_502.mlir",
+     "key": "93fe54897cbe9bdbfbfe"
+    },
+    {
+     "name": "module_prefill$async_dispatch_503.mlir",
+     "key": "fc0d46726152962ec15a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_504.mlir",
+     "key": "750e4cb0f9b8d40e4fd7"
+    },
+    {
+     "name": "module_prefill$async_dispatch_505.mlir",
+     "key": "1388bec39820bc31fc97"
+    },
+    {
+     "name": "module_prefill$async_dispatch_506.mlir",
+     "key": "b9fbab6838a0167a511b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_507.mlir",
+     "key": "e981bad51d64f496eb88"
+    },
+    {
+     "name": "module_prefill$async_dispatch_508.mlir",
+     "key": "e7bc66dedbbb046f1916"
+    },
+    {
+     "name": "module_prefill$async_dispatch_509.mlir",
+     "key": "692aefd3c0772981c388"
+    },
+    {
+     "name": "module_prefill$async_dispatch_51.mlir",
+     "key": "211e702da0b2a3525477"
+    },
+    {
+     "name": "module_prefill$async_dispatch_510.mlir",
+     "key": "799e6a7534538a273952"
+    },
+    {
+     "name": "module_prefill$async_dispatch_511.mlir",
+     "key": "7f3a4ea7a832702a9570"
+    },
+    {
+     "name": "module_prefill$async_dispatch_512.mlir",
+     "key": "63437d9f5622b73180a6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_513.mlir",
+     "key": "57c3a1d407547ee63364"
+    },
+    {
+     "name": "module_prefill$async_dispatch_514.mlir",
+     "key": "8f5a3de490e1b94ef3b5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_515.mlir",
+     "key": "3a5d7a3e8f2ecb72bb9b"
+    },
+    {
+     "name": "module_prefill$async_dispatch_516.mlir",
+     "key": "e156367ff0b571d4f099"
+    },
+    {
+     "name": "module_prefill$async_dispatch_517.mlir",
+     "key": "d0c2d2341ec215d32006"
+    },
+    {
+     "name": "module_prefill$async_dispatch_518.mlir",
+     "key": "6934c3f2294ae231f223"
+    },
+    {
+     "name": "module_prefill$async_dispatch_519.mlir",
+     "key": "482f465c10d2e0f8ea61"
+    },
+    {
+     "name": "module_prefill$async_dispatch_52.mlir",
+     "key": "60d9d570cb948102235e"
+    },
+    {
+     "name": "module_prefill$async_dispatch_520.mlir",
+     "key": "de3b18ff9ab19dd45ec9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_521.mlir",
+     "key": "ca2ee76d03caf4a496eb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_522.mlir",
+     "key": "aae968978659dbbcec45"
+    },
+    {
+     "name": "module_prefill$async_dispatch_523.mlir",
+     "key": "2166bf2de1be2dc49e6f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_524.mlir",
+     "key": "9bbfd898685fc94fe894"
+    },
+    {
+     "name": "module_prefill$async_dispatch_525.mlir",
+     "key": "a7580b05e88a14feca3f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_526.mlir",
+     "key": "1ed03f5894fb9ca853bb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_527.mlir",
+     "key": "5d38d790d4c703b3e627"
+    },
+    {
+     "name": "module_prefill$async_dispatch_528.mlir",
+     "key": "1e12b0f588d733a706ed"
+    },
+    {
+     "name": "module_prefill$async_dispatch_529.mlir",
+     "key": "a9c46ec0521b50523c26"
+    },
+    {
+     "name": "module_prefill$async_dispatch_53.mlir",
+     "key": "bb531d368f108017eada"
+    },
+    {
+     "name": "module_prefill$async_dispatch_530.mlir",
+     "key": "10c77fb2c135b8a360ce"
+    },
+    {
+     "name": "module_prefill$async_dispatch_531.mlir",
+     "key": "404913af1ee2faad3987"
+    },
+    {
+     "name": "module_prefill$async_dispatch_532.mlir",
+     "key": "a51e75cb69fc1822ba17"
+    },
+    {
+     "name": "module_prefill$async_dispatch_533.mlir",
+     "key": "c0929eb7d9a880719164"
+    },
+    {
+     "name": "module_prefill$async_dispatch_54.mlir",
+     "key": "ffae17e1bb003d67728a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_56.mlir",
+     "key": "f2266f63af005ef0abdc"
+    },
+    {
+     "name": "module_prefill$async_dispatch_57.mlir",
+     "key": "e8db206c3ec2bee0eda4"
+    },
+    {
+     "name": "module_prefill$async_dispatch_58.mlir",
+     "key": "c2c107786a9eda22c398"
+    },
+    {
+     "name": "module_prefill$async_dispatch_59.mlir",
+     "key": "35da70f15f84dee5376d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_6.mlir",
+     "key": "1b618c73bb687833c61a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_61.mlir",
+     "key": "3238e38bb396c6b1b17a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_62.mlir",
+     "key": "f4ceb2a4003d6f2d8960"
+    },
+    {
+     "name": "module_prefill$async_dispatch_63.mlir",
+     "key": "f93b6e101ea2a44e89e8"
+    },
+    {
+     "name": "module_prefill$async_dispatch_64.mlir",
+     "key": "269cf50d386d011c1bda"
+    },
+    {
+     "name": "module_prefill$async_dispatch_66.mlir",
+     "key": "171026f655601f734a93"
+    },
+    {
+     "name": "module_prefill$async_dispatch_67.mlir",
+     "key": "6a1806ea2716c12f4a09"
+    },
+    {
+     "name": "module_prefill$async_dispatch_68.mlir",
+     "key": "7c3c18e478dc3940231f"
+    },
+    {
+     "name": "module_prefill$async_dispatch_69.mlir",
+     "key": "6e47a5c7aef7b561789a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_7.mlir",
+     "key": "ff5934073ba6e0888bb1"
+    },
+    {
+     "name": "module_prefill$async_dispatch_71.mlir",
+     "key": "bddbe5a5323e620d5af2"
+    },
+    {
+     "name": "module_prefill$async_dispatch_72.mlir",
+     "key": "63cf14c060f31715b8ce"
+    },
+    {
+     "name": "module_prefill$async_dispatch_73.mlir",
+     "key": "dd45cfda642769e9b2a8"
+    },
+    {
+     "name": "module_prefill$async_dispatch_74.mlir",
+     "key": "1a7c0f00537277953cdf"
+    },
+    {
+     "name": "module_prefill$async_dispatch_76.mlir",
+     "key": "d2fc2d47d8e9cfd9d6a6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_77.mlir",
+     "key": "62368b5915bb14e73127"
+    },
+    {
+     "name": "module_prefill$async_dispatch_78.mlir",
+     "key": "52e08bf45b146a4ac16d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_79.mlir",
+     "key": "1254936525adf343a06a"
+    },
+    {
+     "name": "module_prefill$async_dispatch_8.mlir",
+     "key": "a2673bd9da509b7ba127"
+    },
+    {
+     "name": "module_prefill$async_dispatch_81.mlir",
+     "key": "51faa24ebd361c0d1c01"
+    },
+    {
+     "name": "module_prefill$async_dispatch_82.mlir",
+     "key": "db2c65d1c78897aa954c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_83.mlir",
+     "key": "b9433417be6c0a945aa9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_84.mlir",
+     "key": "587eea9b6e5573acf8f0"
+    },
+    {
+     "name": "module_prefill$async_dispatch_86.mlir",
+     "key": "3ad6991fc0c6f5c71fb9"
+    },
+    {
+     "name": "module_prefill$async_dispatch_87.mlir",
+     "key": "8071a3ad2a4ad2432de6"
+    },
+    {
+     "name": "module_prefill$async_dispatch_88.mlir",
+     "key": "7e36f3295e6805c5c4ce"
+    },
+    {
+     "name": "module_prefill$async_dispatch_89.mlir",
+     "key": "2b07f7a877dc4aa87254"
+    },
+    {
+     "name": "module_prefill$async_dispatch_9.mlir",
+     "key": "b3ffda9551c61d9378bb"
+    },
+    {
+     "name": "module_prefill$async_dispatch_91.mlir",
+     "key": "debd5251dd3bc89296db"
+    },
+    {
+     "name": "module_prefill$async_dispatch_910.mlir",
+     "key": "d1dd21edaca731163dd5"
+    },
+    {
+     "name": "module_prefill$async_dispatch_92.mlir",
+     "key": "b5969047c2c0b328cd5d"
+    },
+    {
+     "name": "module_prefill$async_dispatch_93.mlir",
+     "key": "6ad00b8cda331b3cfb83"
+    },
+    {
+     "name": "module_prefill$async_dispatch_94.mlir",
+     "key": "3400fd3a3bd0dedeb947"
+    },
+    {
+     "name": "module_prefill$async_dispatch_96.mlir",
+     "key": "436f19e008dfa12f5ebd"
+    },
+    {
+     "name": "module_prefill$async_dispatch_97.mlir",
+     "key": "700ad0ee9e1d1718ff40"
+    },
+    {
+     "name": "module_prefill$async_dispatch_98.mlir",
+     "key": "ec44dba9dd357a9bf46c"
+    },
+    {
+     "name": "module_prefill$async_dispatch_99.mlir",
+     "key": "228a5d18a0b93ab5d9cf"
+    },
+    {
+     "name": "module_prefill_kv$async_dispatch_910.mlir",
+     "key": "602ea14fe1400ead3b94"
+    }
+   ]
+  },
   "kp_qwen3": {
    "flags": [
     "--iree-sa-max-dynamic=2048"

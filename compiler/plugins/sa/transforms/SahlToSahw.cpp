@@ -103,6 +103,27 @@ bool Lowerer::applyExpertBases() {
   }
   err.clear();                                     // (a binding ddrOf could not read is just not a scratch)
   std::map<std::tuple<const void *, int64_t, int64_t>, Value> pOf;
+  // More offsets than PARAM registers (a fused MoE layer's k experts, three
+  // strides each: docs/moe_small_items_design.md §3.3): each LDPARAM just
+  // before its offset's first use, so that sahw-assign-registers reuses the
+  // registers over the experts; a product through the scratch then has a slot
+  // of its own (8 bytes a key), its LD / VE / ST still in the prologue.
+  using Key = std::tuple<const void *, int64_t, int64_t>;
+  std::map<Key, Operation *> firstUse;
+  std::map<Key, int64_t> slotOf;
+  for (auto &[tagged, eb] : expertBases) {
+    if (eb.pcOff) continue;
+    Key key = std::make_tuple(eb.idBase.getAsOpaquePointer(), eb.idOff, eb.stride);
+    Operation *&fu = firstUse[key];
+    for (Operation *u : tagged.getUsers())
+      if (Operation *a = blk.findAncestorOpInBlock(*u); a && (!fu || a->isBeforeInBlock(fu))) fu = a;
+    if (eb.stride > 0xFFFF && !slotOf.count(key)) slotOf[key] = int64_t(slotOf.size());
+  }
+  int64_t regs = 0;
+  for (Operation &o : *regB.getBlock()) regs += isa<sahw::ParamOp, sahw::PrivateOp>(o);
+  const bool late = regs + int64_t(firstUse.size()) > 8;
+  if (late && !slotOf.empty() && (!scratch || scratch->n * int64_t(esize(scratch->et)) < 8 * int64_t(slotOf.size())))
+    return fail("expert slice: the scratch binding too small for the experts' byte offsets");
   for (auto &[tagged, eb] : expertBases) {
     auto key = std::make_tuple(eb.idBase.getAsOpaquePointer(), eb.idOff, eb.stride);
     Value pcP = eb.pcOff ? paramFor(*eb.pcOff) : Value();
@@ -111,8 +132,28 @@ bool Lowerer::applyExpertBases() {
       if (eb.stride <= 0 || eb.maxId * eb.stride >= (int64_t(1) << 31))
         return fail("expert slice: the table's byte offsets beyond 32 bits");
       p = privateParam();
+      OpBuilder lb = late && firstUse[key] ? OpBuilder(firstUse[key]) : pb;   // (where the LDPARAM goes)
       if (eb.stride <= 0xFFFF) {
-        sahw::LdParamOp::create(pb, loc, eb.idBase, p, eb.idOff, eb.stride, 0, ValueRange{});
+        sahw::LdParamOp::create(lb, loc, eb.idBase, p, eb.idOff, eb.stride, 0, ValueRange{});
+      } else if (late) {
+        for (int64_t e = 1; e <= eb.maxId; ++e)
+          if (double(float(e)) * double(float(eb.stride)) != double(e * eb.stride) ||
+              double(float(double(e) * double(eb.stride))) != double(e * eb.stride))
+            return fail("expert slice: id * stride not exact in fp32");
+        uint32_t w0 = ::sa::laddr(::sa::MEM_ACC, 0), w1 = ::sa::laddr(::sa::MEM_ACC, 1);
+        int64_t off8 = eb.idOff & ~int64_t(7), slot = scratch->off + 8 * slotOf[key];
+        sahw::LdOp::create(pb, loc, eb.idBase, off8, int64_t(w0), 1, 8, 8, 0, ValueRange{});
+        {
+          OpBuilder::InsertionGuard g(bb);
+          StaticLen fixedLen(*this);
+          Operation *savedVe = lastVe;
+          bb.setInsertionPoint(first);
+          ve({w0, ::sa::VT_I32}, std::nullopt, w1, ::sa::VT_I32, d, ::sa::VOP_COPY, float(eb.stride), 0.0f);
+          lastVe = savedVe;
+        }
+        sahw::StOp::create(pb, loc, scratch->base, slot, int64_t(w1), 1, 8, 8, ValueRange{});
+        sahw::FenceOp::create(pb, loc, int64_t(0));
+        sahw::LdParamOp::create(lb, loc, scratch->base, p, slot + (eb.idOff - off8), 1, 0, ValueRange{});
       } else {
         for (int64_t e = 1; e <= eb.maxId; ++e)
           if (double(float(e)) * double(float(eb.stride)) != double(e * eb.stride) ||

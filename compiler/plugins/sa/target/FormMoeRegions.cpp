@@ -451,6 +451,182 @@ struct DropMoeIsolationPass : public PassWrapper<DropMoeIsolationPass, Operation
 };
 } // namespace
 
+// iree-sa-fuse-moe-experts (after FormFfnRegions, before
+// iree-sa-isolate-moe-experts, which then sees prefill's experts only;
+// docs/moe_small_items_design.md §3.2): one
+// dispatch region per decode MoE layer for everything that depends on its
+// Top-k: the softmax of the k values, the k experts' FFN regions (inlined),
+// their down projections with their epilogues, the sum of the terms and what
+// follows it on a single-use chain (the residual). The intermediates are then
+// internal to the dispatch and the bindings are the tables and vectors.
+namespace {
+// a zero-result generic that only asserts (the frontend's shape checks)
+bool isAssertOnly(Operation *op) {
+  auto g = dyn_cast<linalg::GenericOp>(op);
+  return g && g->getNumResults() == 0;
+}
+
+struct FuseMoeExpertsPass : public PassWrapper<FuseMoeExpertsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseMoeExpertsPass)
+  FuseMoeExpertsPass() = default;
+  FuseMoeExpertsPass(const FuseMoeExpertsPass &other) : PassWrapper(other) {}
+  StringRef getArgument() const override { return "iree-sa-fuse-moe-experts"; }
+  StringRef getDescription() const override {
+    return "Forms one dispatch region per decode MoE layer over its k experts (Top-k, k > 2)";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<IREE::Flow::FlowDialect>();
+  }
+
+  // the end of an expert's chain: through single-use parallel generics and reshapes
+  static Value chainEnd(Value v, Block *blk) {
+    while (v.hasOneUse()) {
+      Operation *u = *v.user_begin();
+      if (u->getBlock() != blk || u->getNumResults() != 1) break;
+      auto g = dyn_cast<linalg::GenericOp>(u);
+      if (!(g && g.getNumLoops() == g.getNumParallelLoops()) && !isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp>(u))
+        break;
+      v = u->getResult(0);
+    }
+    return v;
+  }
+
+  void runOnOperation() override {
+    if (!force && !targetsSA(getOperation())) return;
+    IRRewriter rw(&getContext());
+    unsigned layers = 0;
+    SmallVector<Operation *> topks;
+    getOperation()->walk([&](IREE::Flow::DispatchRegionOp r) {
+      auto k = r->getAttrOfType<IntegerAttr>("sa.moe.top_k");
+      if (k && k.getInt() > 2 && r->getAttr("sa.moe.kind")) topks.push_back(r);
+    });
+    // F: the ops of a Top-k's block that depend on it; its down projections (not in a region)
+    auto forward = [](Operation *topk) {
+      Block *blk = topk->getBlock();
+      llvm::DenseSet<Operation *> fwd;
+      SmallVector<Operation *> work{topk};
+      while (!work.empty()) {
+        Operation *o = work.pop_back_val();
+        for (Value r : o->getResults())
+          for (Operation *u : r.getUsers()) {
+            Operation *a = blk->findAncestorOpInBlock(*u);
+            if (a && fwd.insert(a).second) work.push_back(a);
+          }
+      }
+      return fwd;
+    };
+    auto downsOf = [](Operation *topk, const llvm::DenseSet<Operation *> &fwd) {
+      SmallVector<Operation *> downs;
+      for (Operation &op : *topk->getBlock())
+        if (fwd.contains(&op) && isInt8Contraction(&op) && isExpertSlice(op.getOperand(1))) downs.push_back(&op);
+      return downs;
+    };
+    // the table a down projection slices (a global): a prefill chunk's rows each
+    // have a Top-k over the same tables, and stay as they are (decode only)
+    auto tableOf = [](Operation *down) -> Operation * {
+      auto sl = down->getOperand(1).getDefiningOp<tensor::ExtractSliceOp>();
+      return sl ? sl.getSource().getDefiningOp() : nullptr;
+    };
+    llvm::DenseMap<std::pair<Block *, StringRef>, unsigned> perTable;
+    llvm::DenseMap<Operation *, StringRef> tableName;
+    for (Operation *topk : topks) {
+      auto downs = downsOf(topk, forward(topk));
+      if (downs.empty()) continue;
+      auto ld = dyn_cast_or_null<IREE::Util::GlobalLoadOp>(tableOf(downs.front()));
+      if (!ld) continue;
+      tableName[topk] = ld.getGlobal();
+      ++perTable[{topk->getBlock(), ld.getGlobal()}];
+    }
+    for (Operation *topk : topks) {
+      Block *blk = topk->getBlock();
+      int64_t k = topk->getAttrOfType<IntegerAttr>("sa.moe.top_k").getInt();
+      if (!tableName.count(topk) || perTable[{blk, tableName[topk]}] != 1) continue;
+      llvm::DenseSet<Operation *> fwd = forward(topk);
+      SmallVector<Operation *> work;
+      // (its own layer's: the later layers depend on it too, through the residual)
+      SmallVector<Operation *> downs;
+      for (Operation *dn : downsOf(topk, fwd))
+        if (auto ld = dyn_cast_or_null<IREE::Util::GlobalLoadOp>(tableOf(dn)); ld && ld.getGlobal() == tableName[topk])
+          downs.push_back(dn);
+      if (int64_t(downs.size()) != k) {
+        if (report) llvm::errs() << "sa fuse-moe-experts: " << downs.size() << " down projections for Top-" << k << "\n";
+        continue;
+      }
+      Operation *root = nullptr;
+      bool same = true;
+      for (Operation *dn : downs) {
+        Operation *e = chainEnd(dn->getResult(0), blk).getDefiningOp();
+        if (root && e != root) same = false;
+        root = e;
+      }
+      if (!same || !root) {
+        if (report) llvm::errs() << "sa fuse-moe-experts: the experts' terms do not meet in one chain\n";
+        continue;
+      }
+      // the ops the root depends on, among F (FFN regions included), in block order
+      llvm::DenseSet<Operation *> back;
+      work.assign({root});
+      while (!work.empty()) {
+        Operation *o = work.pop_back_val();
+        auto visit = [&](Value v) {
+          Operation *d = v.getDefiningOp();
+          if (!d) return;
+          Operation *a = blk->findAncestorOpInBlock(*d);
+          if (a && a != topk && fwd.contains(a) && back.insert(a).second) work.push_back(a);
+        };
+        for (Value v : o->getOperands()) visit(v);
+        o->walk([&](Operation *in) {                 // (a region's body reads values from above)
+          if (in != o) for (Value v : in->getOperands()) visit(v);
+        });
+      }
+      // inline the FFN regions among them
+      SmallVector<IREE::Flow::DispatchRegionOp> inner;
+      for (Operation *o : back)
+        if (auto r = dyn_cast<IREE::Flow::DispatchRegionOp>(o)) inner.push_back(r);
+      for (auto r : inner) {
+        Block &body = r.getBody().front();
+        auto ret = cast<IREE::Flow::ReturnOp>(body.getTerminator());
+        SmallVector<Value> vals(ret.getOperands());
+        SmallVector<Operation *> moved;
+        for (Operation &o : body.without_terminator()) moved.push_back(&o);
+        for (Operation *o : moved) {
+          o->moveBefore(r);
+          back.insert(o);
+        }
+        rw.replaceOp(r, vals);
+        back.erase(r.getOperation());
+      }
+      // the asserts on values the region will own go (--iree-opt-strip-assertions drops them anyway)
+      SmallVector<Operation *> asserts;
+      for (Operation &op : *blk)
+        if (isAssertOnly(&op) && llvm::any_of(op.getOperands(), [&](Value v) {
+              Operation *d = v.getDefiningOp();
+              return d && back.contains(d);
+            }))
+          asserts.push_back(&op);
+      for (Operation *a : asserts) a->erase();
+      SmallVector<Operation *> ops;
+      for (Operation &op : *blk)
+        if (back.contains(&op)) ops.push_back(&op);
+      rw.setInsertionPoint(root);
+      auto region = IREE::Flow::wrapOpInDispatchRegion(rw, root);
+      if (failed(region)) return signalPassFailure();
+      (*region)->setAttr("sa.moe.experts_fused", rw.getI64IntegerAttr(k));
+      if (!ops.empty() && failed(IREE::Flow::movePrecedingOpsIntoDispatchRegion(rw, ops, *region)))
+        return signalPassFailure();
+      ++layers;
+    }
+    if (report) llvm::errs() << "sa fuse-moe-experts: " << layers << " MoE layers in one dispatch each\n";
+  }
+
+  Option<bool> force{*this, "force", llvm::cl::desc("Run without an sa device target (tests)"), llvm::cl::init(false)};
+  Option<bool> report{*this, "report", llvm::cl::desc("Print the fused layer count"), llvm::cl::init(false)};
+};
+} // namespace
+
+std::unique_ptr<Pass> createFuseMoeExpertsPass() { return std::make_unique<FuseMoeExpertsPass>(); }
+void registerFuseMoeExpertsPass() { PassRegistration<FuseMoeExpertsPass>(); }
+
 std::unique_ptr<Pass> createDropMoeIsolationPass() { return std::make_unique<DropMoeIsolationPass>(); }
 void registerDropMoeIsolationPass() { PassRegistration<DropMoeIsolationPass>(); }
 

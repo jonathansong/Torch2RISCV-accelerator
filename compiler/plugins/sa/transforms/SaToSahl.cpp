@@ -700,6 +700,7 @@ LogicalResult groupKernels(func::FuncOp f, const TargetConfig &cfg) {
     else if (km.linears.count(&op)) anchors.push_back({&op, "linear"});
     else if (km.attns.count(&op)) anchors.push_back({&op, "attention"});
     else if (km.contracts.count(&op)) anchors.push_back({&op, "contraction"});
+    else if (km.gemvAccs.count(&op)) anchors.push_back({&op, "gemv_acc"});
   }
   if (anchors.size() != km.covers.size()) return f.emitError("sa-to-sahl: a kernel anchor is not at the top level");
   // an operation two matches cover (a chunk's rows as decode attention kernels: the

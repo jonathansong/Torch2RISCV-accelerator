@@ -63,6 +63,11 @@ void KernelMatcher::matchAll(func::FuncOp f) {
     f.walk([&](linalg::GenericOp g) {
       if (g->getParentOp() == f.getOperation()) matchLinear(g);
     });
+  // a GEMV of a local x (a fused MoE layer's downs: x is the expert's h_q)
+  if (cfg.ukernel("linear") && cfg.gemvPorts)
+    f.walk([&](linalg::GenericOp g) {
+      if (g->getParentOp() == f.getOperation() && !owned.contains(g.getOperation())) matchGemvAcc(g);
+    });
   // a fused dispatch's attention (on the GEMV unit's p . V): a prefill chunk's rows, or one
   if (cfg.ukernel("attention") && cfg.gemvPorts) matchAttnChunk(f.getBody().front());
   if (cfg.ukernel("attention") && cfg.gemvPorts)
@@ -1120,8 +1125,10 @@ static Operation *zeroInit(Value acc) {
 }
 
 // (rows: also the form of M rows of x, (m, t, j, k) x[m, k] W[t, k, j]; *rows = M, 0 for decode's)
+// (xLocal: x may also be a local int8 buffer another operation wrote, lx then
+// null and *xLocal true)
 static bool gemvContraction(linalg::GenericOp con, sahl::LoadOp &lx, sahl::LoadOp &lw, Operation *&fill,
-                            int64_t *rows = nullptr) {
+                            int64_t *rows = nullptr, bool *xLocal = nullptr) {
   MLIRContext *ctx = con.getContext();
   AffineExpr d0, d1, d2, d3;
   bindDims(ctx, d0, d1, d2, d3);
@@ -1148,8 +1155,11 @@ static bool gemvContraction(linalg::GenericOp con, sahl::LoadOp &lx, sahl::LoadO
     return false;
   lx = loadInto(con.getDpsInputs()[0]);
   lw = loadInto(con.getDpsInputs()[1]);
-  if (!lx || !lw) return false;
-  auto xt = cast<MemRefType>(lx.getSrc().getType()), wt = cast<MemRefType>(lw.getSrc().getType());
+  if (xLocal) *xLocal = false;
+  if (!lx && xLocal && !rows && con.getDpsInputs()[0].getDefiningOp<memref::AllocOp>()) *xLocal = true;
+  if ((!lx && !(xLocal && *xLocal)) || !lw) return false;
+  auto xt = cast<MemRefType>(lx ? lx.getSrc().getType() : con.getDpsInputs()[0].getType()),
+       wt = cast<MemRefType>(lw.getSrc().getType());
   if (!xt.getElementType().isInteger(8) || xt.getRank() != (r4 ? 2 : 1) || !wt.getElementType().isInteger(8) ||
       wt.getRank() != 3)
     return false;
@@ -1224,9 +1234,17 @@ bool KernelMatcher::matchFfn(linalg::GenericOp con) {
     }
     auto l = loadInto(in);
     if (!l) return false;
-    for (Operation *u : in.getUsers())
-      if (u != epi.getOperation() && u != l.getOperation() && !isa<memref::DeallocOp>(u)) return false;
     auto it = cast<MemRefType>(in.getType());
+    // (a scalar may also be read by other element-wise operations: a fused MoE
+    // layer's experts share s_x; the kernel loads its own copy from l's source)
+    auto readsOnly = [&](Operation *u) {
+      if (auto lo = dyn_cast<sahl::LoadOp>(u); lo && lo.getDst() == in && lo.getSrc() == l.getSrc()) return it.getRank() == 0;
+      auto g = dyn_cast<linalg::GenericOp>(u);
+      return it.getRank() == 0 && g && !g.getNumReductionLoops() &&
+             llvm::none_of(g.getDpsInits(), [&](Value v) { return v == in; });
+    };
+    for (Operation *u : in.getUsers())
+      if (u != epi.getOperation() && u != l.getOperation() && !isa<memref::DeallocOp>(u) && !readsOnly(u)) return false;
     const bool f = it.getElementType().isF32();
     if (it.getRank() == 0 && m.getNumResults() == 0 && f) p.whole.push_back({i, l.getSrc()});
     else if (it.getRank() == 1 && (rows ? m == colMap : m.isIdentity()) && f && it.getNumElements() == N)
@@ -1237,10 +1255,23 @@ bool KernelMatcher::matchFfn(linalg::GenericOp con) {
     cover.push_back(l);
   }
   if (nacc != 2 || (p.con[0] != con && p.con[1] != con)) return false;
-  // x used by the two contractions only; anchored at the one that comes first
-  for (Operation *u : con.getDpsInputs()[0].getUsers())
-    if (u != p.con[0].getOperation() && u != p.con[1].getOperation() && u != lx.getOperation() && !isa<memref::DeallocOp>(u))
+  // x used by the two contractions only (or, read only, by other GEMV
+  // contractions: a fused MoE layer's experts, docs/moe_small_items_design.md
+  // §3.2); anchored at the one that comes first
+  for (Operation *u : con.getDpsInputs()[0].getUsers()) {
+    if (u == p.con[0].getOperation() || u == p.con[1].getOperation() || u == lx.getOperation() || isa<memref::DeallocOp>(u))
+      continue;
+    // (another kernel's copy of x's load: groupKernels clones what two kernels cover)
+    if (auto lo = dyn_cast<sahl::LoadOp>(u); lo && lo.getDst() == con.getDpsInputs()[0] && lo.getSrc() == lx.getSrc())
+      continue;
+    auto g = dyn_cast<linalg::GenericOp>(u);
+    sahl::LoadOp lxo, lwo;
+    Operation *fo;
+    int64_t ro = 0;
+    if (!g || g.getDpsInputs()[0] != con.getDpsInputs()[0] || !gemvContraction(g, lxo, lwo, fo, &ro) ||
+        lxo.getSrc() != lx.getSrc() || ro)
       return false;
+  }
   auto wt = cast<MemRefType>(p.w[0].getType());
   if (wt.getDimSize(2) != d || wt.getDimSize(0) * d != N || wt.getDimSize(1) % d) return false;
   if (p.con[1]->isBeforeInBlock(p.con[0])) {
@@ -1250,6 +1281,28 @@ bool KernelMatcher::matchFfn(linalg::GenericOp con) {
   if (p.con[0] != con || owned.contains(p.con[1].getOperation())) return false;
   record(con, cover);
   ffns[con.getOperation()] = p;
+  return true;
+}
+
+bool KernelMatcher::matchGemvAcc(linalg::GenericOp con) {
+  sahl::LoadOp lx, lw;
+  Operation *fill;
+  bool xLocal = false;
+  if (owned.contains(con.getOperation()) || !gemvContraction(con, lx, lw, fill, nullptr, &xLocal) || !xLocal)
+    return false;
+  Value acc = con.getDpsInits()[0];
+  auto at = cast<MemRefType>(acc.getType()), wt = cast<MemRefType>(lw.getSrc().getType());
+  auto xt = cast<MemRefType>(con.getDpsInputs()[0].getType());
+  if (!acc.getDefiningOp<memref::AllocOp>() || at.getRank() != 2 || at.getDimSize(1) != d || !at.hasStaticShape() ||
+      !xt.hasStaticShape() || wt.getDimSize(2) != d || wt.getDimSize(0) != at.getDimSize(0) ||
+      wt.getDimSize(1) != xt.getDimSize(0) || wt.getDimSize(1) % d)
+    return false;
+  // the weights' local copy is the kernel's only (the strips stream from DDR)
+  for (Operation *u : con.getDpsInputs()[1].getUsers())
+    if (u != con.getOperation() && u != lw.getOperation() && !isa<memref::DeallocOp>(u)) return false;
+  GemvAccPlan p{con, con.getDpsInputs()[0], lw.getSrc(), acc};
+  record(con, {con, fill, lw});
+  gemvAccs[con.getOperation()] = p;
   return true;
 }
 

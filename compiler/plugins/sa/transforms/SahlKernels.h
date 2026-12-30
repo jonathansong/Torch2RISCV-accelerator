@@ -138,6 +138,18 @@ struct LinearPlan {
   SmallVector<std::pair<int, Value>> cols, rowv;
 };
 
+// ------------------------------------------------------------ a GEMV into a local accumulator
+// A decode contraction whose x is a local int8 buffer (another kernel's
+// output in SPAD_A: an MoE expert's h_q, docs/moe_small_items_design.md §3.3):
+// the weight strips stream from DDR into acc [N / D, D] int32 (local), which
+// what follows reads (the generic lowering); no epilogue, no store.
+struct GemvAccPlan {
+  linalg::GenericOp con;
+  Value x;                                     // local, int8 [K] (SPAD_A, packed)
+  Value w;                                     // DDR, packed [N / D, K, D]
+  Value acc;                                   // local, int32 [N / D, D]
+};
+
 // ------------------------------------------------------------ decode's gated FFN (docs/fusion_design.md §4)
 // A dispatch formed by iree-sa-form-ffn-regions: two GEMV contractions of the
 // same x (i8 [K], one load), each accumulator [N / D, D] consumed through a
@@ -245,6 +257,8 @@ class KernelMatcher {
   bool matchAttnChunk(Block &blk);
   // decode's gated FFN, anchored at the contraction that comes first (FfnPlan)
   bool matchFfn(linalg::GenericOp con);
+  // a GEMV of a local x into a local accumulator (GemvAccPlan)
+  bool matchGemvAcc(linalg::GenericOp con);
   bool matchContraction(linalg::LinalgOp op);
 
   std::optional<SmallVector<Range>> loopRanges(linalg::LinalgOp op);
@@ -255,6 +269,7 @@ class KernelMatcher {
   llvm::DenseMap<Operation *, AttnPlan> attns;
   llvm::DenseMap<Operation *, ContractPlan> contracts;
   llvm::DenseMap<Operation *, FfnPlan> ffns;
+  llvm::DenseMap<Operation *, GemvAccPlan> gemvAccs;
   llvm::DenseMap<Operation *, AttnLayerPlan> attnLayers;
   llvm::DenseMap<Operation *, AttnChunkPlan> attnChunks;
   llvm::DenseSet<Operation *> owned;

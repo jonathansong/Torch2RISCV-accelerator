@@ -85,6 +85,7 @@ struct SAOptions {
   // MoE: an MoE router's Top-k in a region of its own (FormMoeRegions.cpp,
   // docs/moe_native_lowering_design.md)
   bool formMoe = false;
+  bool fuseMoeExperts = false;
   // Decode's attention in one dispatch (docs/fusion_design.md §6): the q path, the
   // scores, the probabilities, p . V and the int8 output (FormAttnRegions.cpp).
   bool fuseAttn = false;
@@ -137,6 +138,9 @@ struct SAOptions {
     binder.opt<bool>("iree-sa-form-moe", formMoe, llvm::cl::cat(category),
                     llvm::cl::desc("An MoE router's Top-k in a dispatch region of its own, run as RISC-V code "
                                    "(docs/moe_native_lowering_design.md)."));
+    binder.opt<bool>("iree-sa-moe-fuse-experts", fuseMoeExperts, llvm::cl::cat(category),
+                     llvm::cl::desc("With --iree-sa-form-moe and --iree-sa-fuse-ffn: a decode MoE layer's k experts "
+                                    "(softmax, FFNs, downs, sum) in one dispatch (docs/moe_small_items_design.md)."));
     binder.opt<bool>("iree-sa-fuse-attn", fuseAttn, llvm::cl::cat(category),
                      llvm::cl::desc("Decode's attention (q path, scores, probabilities, p . V, int8 output) in one "
                                     "dispatch (docs/fusion_design.md §6)."));
@@ -407,6 +411,7 @@ struct SASession final
     sa::registerFormMoeRegionsPass();
     sa::registerIsolateMoeExpertsPass();
     sa::registerDropMoeIsolationPass();
+    sa::registerFuseMoeExpertsPass();
     sa::registerFormAttnRegionsPass();
     sa::registerLowerWorkgroupCountPass();
     sa::registerSahwPasses();
@@ -427,6 +432,8 @@ struct SASession final
       passManager.addPass(createCanonicalizerPass());
       passManager.addPass(sa::createFormFfnRegionsPass(true, options.d, options.accKB));
     }
+    // (the fused layers' downs are inside their regions: the isolation sees only the others, prefill's)
+    if (options.formMoe && options.fuseMoeExperts && options.fuseFfn) passManager.addPass(sa::createFuseMoeExpertsPass());
     if (options.formMoe) passManager.addPass(sa::createIsolateMoeExpertsPass());
   }
   // After IREE forms the dispatch regions (IREE patch 0004): the pieces keep the

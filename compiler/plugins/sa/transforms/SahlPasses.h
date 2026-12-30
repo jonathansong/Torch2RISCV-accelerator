@@ -40,6 +40,8 @@ std::unique_ptr<Pass> createSahwFuseVePass();
 void registerSahwFuseVePass();
 void registerSaCollapseIndexedNestsPass();
 void registerSaSplitInsertSliceStoresPass();
+void registerSaUnshareFillsPass();
+void registerSaSplitSumChainsPass();
 
 // The whole C5 pipeline for one dispatch function (in a module of its own):
 // bufferize, sa-to-sahl, sahl-to-sahw, sahw-fuse-ve.

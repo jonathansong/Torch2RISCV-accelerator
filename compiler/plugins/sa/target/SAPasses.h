@@ -33,6 +33,10 @@ void registerFormMoeRegionsPass();
 // (FormMoeRegions.cpp, docs/moe_native_lowering_design.md §23).
 std::unique_ptr<Pass> createIsolateMoeExpertsPass();
 void registerIsolateMoeExpertsPass();
+// One dispatch region per decode MoE layer over its k experts, before the
+// isolation (FormMoeRegions.cpp, docs/moe_small_items_design.md §3.2).
+std::unique_ptr<Pass> createFuseMoeExpertsPass();
+void registerFuseMoeExpertsPass();
 // Its barriers removed after dispatch region formation (FormMoeRegions.cpp).
 std::unique_ptr<Pass> createDropMoeIsolationPass();
 void registerDropMoeIsolationPass();

@@ -364,3 +364,72 @@ dispatch:
 
   A finer resident-x tag (by address range, not the whole SPAD_A) or longer GEMV
   commands would be the hardware side of the next step. Neither is in this plan.
+
+### 8.3 K1: one dispatch per decode MoE layer (2026-12-31)
+
+`--iree-sa-moe-fuse-experts` (with `--iree-sa-form-moe` and the FFN fusion) puts a
+decode MoE layer in one dispatch: the softmax of the k values, the k experts' FFNs,
+their downs, the sum of the terms and the residual. The experts run one after
+another; the schedule is K2's.
+
+**Preprocessing** (`FuseMoeExpertsPass`, `FormMoeRegions.cpp`; before
+IsolateMoeExperts, which then sees only prefill's experts):
+- for each decode Top-k (k > 2), the forward set of its block's ops, and in it the
+  downs that slice this layer's table (the later layers depend on the Top-k too,
+  through the residual);
+- a Top-k whose tables another Top-k of the block also slices (prefill's rows) is
+  left as it was;
+- the backward slice of the downs' common chain end, the FFN regions in it inlined,
+  then one dispatch region.
+
+**Backend:**
+- `sa-unshare-fills`: the k downs share one zero fill; one copy each, so that each
+  has an accumulator of its own.
+- `sa-split-sum-chains`: IREE's elementwise fusion merges the dequantization, the
+  terms' sum and the residual into one generic over 33 operands, whose temps
+  (one 64-word buffer per operation) overflow the ACC. The pass splits it at its
+  chain of partial sums: one generic per term (s_j = s_{j-1} + t_j), the rest
+  last. Each element's operations and their order stay: bit-exact.
+- Both run only in a fused MoE layer: an int8 contraction of an x computed in the
+  function.
+- `matchFfn` accepts an x that the other experts' GEMV contractions also read, and
+  a scalar epilogue input that other element-wise operations read (s_x).
+- `gemv_acc`, a new kernel: a GEMV of a local int8 x (the expert's h_q in SPAD_A)
+  into a local int32 accumulator, with no epilogue and no store. The dequantization
+  and the sum go through the generic lowering.
+- Each expert's FFN is in a `sahl.scope` of its own. Its local memory is released
+  after it; h_q and its amax are reserved before it. The fused layer's generics
+  release their temps (`sa.release_temps`).
+- The routing weights' scalar views (element j of an 8-vector, not at a word
+  boundary) read the vector's broadcast copy (`bcastScalarViews`).
+- The expert offsets need 3 PARAMs per expert, 24 in all. With more than 8 needed,
+  each LDPARAM goes just before its offset's first use, so that
+  `sahw-assign-registers` reuses the registers over the experts. A product through
+  the scratch binding (a stride past 16 bits) gets an 8-byte slot per key.
+
+**Checks:**
+- The sim, 2-layer Granite, 32 prompt tokens and 4 decode steps: logits **byte for
+  byte** equal with the split build (983,040 bytes).
+- `dispatch_check` of all 41 decode-numbered dispatches: OK at T = 16 (`--dirty`),
+  32, 48 (`--dirty`), 64 and `--pos 0`, each with another set of 8 expert ids
+  (0–7, 24–31, mixed).
+- Golden: the new case `moe_granite_fused`. 126 new dispatches; the 5,201 recorded
+  before are unchanged.
+- Lit: `sa_fuse_moe_experts.mlir` (the region), `sahl_gemv_acc.mlir` (the kernel),
+  `sa_split_sum_chains.mlir` (the sum and the fills).
+
+**The model** (`qwen3g_cal.json`, 128 B / cycle):
+
+| Decode step, 2 layers | Dispatches | Cycles | Per layer |
+|---|---:|---:|---:|
+| split (`l2_v314`) | 80 | 967,079 | 232,155 |
+| fused, unscheduled (K1) | 40 | 950,313 | 223,772 |
+
+- The fused layer's dispatch alone is 156,828 cycles (1,364 commands). Out of
+  order it would be 151,861. The LD engine is busy for 129,647 cycles, and the
+  weight stream alone takes 98,304.
+- K1 saves 8.4k cycles per layer, 2.0 ms per 24-layer step: about the "one list"
+  what-if of §3.1. K2's schedule is where the rest is (K0: 129.5k for the experts).
+
+Reproduction: `compiler/scripts/moe_granite_l2_fused.sh`, after
+`compiler/scripts/moe_granite_l2_trace.sh`.

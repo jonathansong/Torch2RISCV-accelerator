@@ -21,6 +21,8 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
 #include "mlir/Dialect/Affine/ViewLikeInterfaceUtils.h"
+#include "llvm/ADT/SetVector.h"
+#include "mlir/IR/IRMapping.h"
 
 namespace mlir::iree_compiler::sa {
 namespace {
@@ -375,16 +377,169 @@ struct SaSplitInsertSliceStoresPass : public PassWrapper<SaSplitInsertSliceStore
   }
 };
 
+// A fused MoE layer's dispatch (iree-sa-fuse-moe-experts): an int8 contraction
+// whose x another operation of the dispatch computes (an expert's h_q).
+bool isFusedMoeLayer(func::FuncOp f) {
+  bool found = false;
+  f.walk([&](linalg::GenericOp g) {
+    if (found || !g.getNumReductionLoops() || g.getNumDpsInputs() != 2) return;
+    auto xt = dyn_cast<RankedTensorType>(g.getDpsInputs()[0].getType());
+    found = xt && xt.getElementType().isInteger(8) && g.getDpsInputs()[0].getDefiningOp<linalg::GenericOp>();
+  });
+  return found;
+}
+
+// The sum of the experts' terms as one element-wise generic per term
+// (docs/moe_small_items_design.md §3.3): in a parallel generic whose body adds
+// its terms in sequence (s1 = t0 + t1', s2 = s1 + t2, ...; each partial used
+// once), generic j computes s_j from s_{j-1} and term j's inputs, the last
+// one the rest of the body from s_m. Each element's operations and their
+// order stay (bit-exact); the lowering's temps are then one term's, not all.
+// Returns the generic that replaces g (g itself when no chain of 3 terms).
+linalg::GenericOp splitSumChain(linalg::GenericOp g, RewriterBase &rw) {
+  if (g.getNumDpsInits() != 1 || g.getNumLoops() != g.getNumParallelLoops() || g.getNumResults() != 1 ||
+      !g.getIndexingMapsArray().back().isIdentity())
+    return g;
+  auto rt = dyn_cast<RankedTensorType>(g.getResult(0).getType());
+  if (!rt || !rt.hasStaticShape()) return g;
+  Block &body = g.getRegion().front();
+  auto isStep = [](Operation *o) { return isa<arith::AddFOp>(o); };
+  // the previous partial of a step: a single-use addf operand (the lhs first)
+  auto prevOf = [&](Operation *a) -> Operation * {
+    for (Value v : a->getOperands())
+      if (Operation *p = v.getDefiningOp(); p && p->getBlock() == &body && isStep(p) && p->getResult(0).hasOneUse())
+        return p;
+    return nullptr;
+  };
+  SmallVector<Operation *> best;
+  for (Operation &o : body) {
+    if (!isStep(&o)) continue;
+    SmallVector<Operation *> ch;
+    for (Operation *a = &o; a; a = prevOf(a)) ch.push_back(a);
+    if (ch.size() > best.size()) best = ch;
+  }
+  if (best.size() < 3) return g;
+  std::reverse(best.begin(), best.end());         // A_1 ... A_m
+  const unsigned nIn = g.getNumDpsInputs();
+  auto maps = g.getIndexingMapsArray();
+  Location loc = g.getLoc();
+  MLIRContext *ctx = g.getContext();
+  AffineMap id = AffineMap::getMultiDimIdentityMap(g.getNumLoops(), ctx);
+  // one generic computing `target` (the body's ops it needs; `prev` its partial input)
+  auto build = [&](Value target, Value prev, Value prevT, Value init) -> linalg::GenericOp {
+    llvm::SetVector<Operation *> need;
+    SmallVector<Value> work = {target};
+    llvm::SmallSetVector<unsigned, 8> args;
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (v == prev) continue;
+      if (auto ba = dyn_cast<BlockArgument>(v)) {
+        if (ba.getOwner() == &body) args.insert(ba.getArgNumber());
+        continue;
+      }
+      Operation *d = v.getDefiningOp();
+      if (!d || d->getBlock() != &body || !need.insert(d)) continue;
+      for (Value x : d->getOperands()) work.push_back(x);
+    }
+    SmallVector<unsigned> argList(args.begin(), args.end());
+    llvm::sort(argList);
+    SmallVector<Value> ins;
+    SmallVector<AffineMap> ms;
+    for (unsigned a : argList) {
+      if (a >= nIn) return {};                     // (the output's value read: not split)
+      ins.push_back(g.getDpsInputs()[a]);
+      ms.push_back(maps[a]);
+    }
+    if (prevT) {
+      ins.push_back(prevT);
+      ms.push_back(id);
+    }
+    ms.push_back(id);
+    auto ng = linalg::GenericOp::create(rw, loc, TypeRange{rt}, ins, ValueRange{init}, ms, g.getIteratorTypesArray());
+    Block *nb = rw.createBlock(&ng.getRegion());
+    IRMapping map;
+    for (unsigned a : argList) map.map(body.getArgument(a), nb->addArgument(body.getArgument(a).getType(), loc));
+    if (prevT) map.map(prev, nb->addArgument(rt.getElementType(), loc));
+    nb->addArgument(rt.getElementType(), loc);
+    rw.setInsertionPointToEnd(nb);
+    for (Operation &o : body)
+      if (need.contains(&o)) rw.clone(o, map);
+    linalg::YieldOp::create(rw, loc, map.lookup(target));
+    rw.setInsertionPoint(g);
+    return ng;
+  };
+  rw.setInsertionPoint(g);
+  Value prevT;
+  Value prev;
+  for (Operation *a : best) {
+    Value empty = tensor::EmptyOp::create(rw, loc, rt.getShape(), rt.getElementType());
+    auto ng = build(a->getResult(0), prev, prevT, empty);
+    if (!ng) return g;
+    prev = a->getResult(0);
+    prevT = ng.getResult(0);
+  }
+  auto yield = cast<linalg::YieldOp>(body.getTerminator());
+  auto last = build(yield.getOperand(0), prev, prevT, g.getDpsInits()[0]);
+  if (!last) return g;
+  rw.replaceOp(g, last.getResults());
+  return last;
+}
+
+struct SaSplitSumChainsPass : public PassWrapper<SaSplitSumChainsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SaSplitSumChainsPass)
+  StringRef getArgument() const override { return "sa-split-sum-chains"; }
+  StringRef getDescription() const override { return "A fused MoE layer's sum of terms: one generic per term"; }
+  void runOnOperation() override {
+    if (!isFusedMoeLayer(getOperation())) return;
+    SmallVector<linalg::GenericOp> gs;
+    getOperation().walk([&](linalg::GenericOp g) { gs.push_back(g); });
+    IRRewriter rw(&getContext());
+    for (linalg::GenericOp g : gs) splitSumChain(g, rw);
+  }
+};
+
+// A zero fill shared by more than two contractions (a fused MoE layer's k
+// downs, docs/moe_small_items_design.md §3.2): one copy per contraction, so
+// that bufferization gives each its own buffer and the linear kernel finds its
+// init a fill (the two projections of a gated FFN share one, as they always did).
+struct SaUnshareFillsPass : public PassWrapper<SaUnshareFillsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SaUnshareFillsPass)
+  StringRef getArgument() const override { return "sa-unshare-fills"; }
+  StringRef getDescription() const override { return "One copy of a widely shared fill per contraction"; }
+  void runOnOperation() override {
+    if (!isFusedMoeLayer(getOperation())) return;
+    SmallVector<linalg::FillOp> fills;
+    getOperation().walk([&](linalg::FillOp f) {
+      if (f->getNumResults() == 1 && llvm::range_size(f->getResult(0).getUses()) > 2) fills.push_back(f);
+    });
+    for (linalg::FillOp f : fills) {
+      SmallVector<OpOperand *> uses;
+      for (OpOperand &u : f->getResult(0).getUses()) uses.push_back(&u);
+      for (size_t i = 1; i < uses.size(); ++i) {
+        OpBuilder b(uses[i]->getOwner());
+        IRMapping m;
+        Value init = f.getDpsInits()[0];
+        if (auto e = init.getDefiningOp<tensor::EmptyOp>()) m.map(init, b.clone(*e)->getResult(0));
+        uses[i]->set(b.clone(*f, m)->getResult(0));
+      }
+    }
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<Pass> createSahwFuseVePass() { return std::make_unique<SahwFuseVePass>(); }
 void registerSahwFuseVePass() { PassRegistration<SahwFuseVePass>(); }
 void registerSaCollapseIndexedNestsPass() { PassRegistration<SaCollapseIndexedNestsPass>(); }
 void registerSaSplitInsertSliceStoresPass() { PassRegistration<SaSplitInsertSliceStoresPass>(); }
+void registerSaUnshareFillsPass() { PassRegistration<SaUnshareFillsPass>(); }
+void registerSaSplitSumChainsPass() { PassRegistration<SaSplitSumChainsPass>(); }
 
 void buildSahlPipeline(OpPassManager &pm, const TargetConfig &config) {
   pm.nest<func::FuncOp>().addPass(std::make_unique<SaSplitInsertSliceStoresPass>());
   pm.nest<func::FuncOp>().addPass(std::make_unique<SaCollapseIndexedNestsPass>());
+  pm.nest<func::FuncOp>().addPass(std::make_unique<SaUnshareFillsPass>());
+  pm.nest<func::FuncOp>().addPass(std::make_unique<SaSplitSumChainsPass>());
   pm.nest<func::FuncOp>().addPass(createIREEComprehensiveBufferizePass(std::nullopt, std::nullopt));
   pm.nest<func::FuncOp>().addPass(createSaToSahlPass(config));
   pm.nest<func::FuncOp>().addPass(createSahlTilePass(config));

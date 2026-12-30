@@ -32,6 +32,9 @@ struct SahlPlanMemoryPass : public PassWrapper<SahlPlanMemoryPass, OperationPass
     // the results of reductions: broadcast words
     llvm::DenseSet<Value> bcast;
     f.walk([&](linalg::GenericOp g) {
+      // (a gemv_acc kernel's contraction writes its accumulator packed, one word per strip)
+      auto k = g->getParentOfType<sahl::KernelOp>();
+      if (k && k.getKind() == "gemv_acc") return;
       if (g.getNumReductionLoops())
         for (Value v : g.getDpsInits()) bcast.insert(v);
     });
