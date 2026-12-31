@@ -395,7 +395,7 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
 
 | Item | What it adds | Effort |
 |---|---|---|
-| **MoE prefill (M6: rows grouped by expert)** | Granite prefill; also fixes the export's memory (a 24-layer export with prefill rows traces past 10 GB) | 2–3 weeks |
+| **MoE prefill (rows grouped by expert)** | Granite prefill; also fixes the export's memory (a 24-layer export with prefill rows traces past 10 GB). Designed 2026-12-31 in [`moe_prefill_design.md`](moe_prefill_design.md): 26–29 tok/s per 16-token chunk (model) against 16.3 decoding the prompt | 2–3 weeks |
 | **FP16 GEMV** ([`fp16_gemv_design.md`](fp16_gemv_design.md)) | unquantized FP16 checkpoints in decode (Qwen2.5-0.5B prototype, 50 MHz, two ports) | 3–4 weeks (stages F1–F6) |
 | Shared experts and sigmoid routers (Qwen2-MoE, DeepSeek-style) | today `moe_rewrite` raises `NotImplementedError` | 1–2 weeks |
 | New model families (Phi, Mistral, …) | the most direct measure of generality: count the frontend and compiler changes each needs | days each |
@@ -405,11 +405,13 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
 **MoE prefill.** Today a prefill chunk's rows each run their own k experts, one
 row at a time. Grouping a chunk's rows by expert means:
 - a device-side histogram and gather of the rows per expert;
-- one GEMM per expert, on the EX path;
+- one weight pass per pair of an expert's rows (GEMV, MR = 2);
 - a scatter-add of the weighted results.
 
-Each expert's weights then stream once per chunk instead of once per row. Plan in
-[`moe_implementation_plan.md`](moe_implementation_plan.md) §M6.
+Each expert's weights then stream once per pair of its rows instead of once per row. Design in
+[`moe_prefill_design.md`](moe_prefill_design.md): the pairs of an expert's rows on the
+GEMV unit (MR = 2), a static schedule entered at a position the core computes; the array
+does not win at chunks of 16 (16 B / cycle weight path).
 
 ## 3. Compiler engineering
 

@@ -1,0 +1,356 @@
+# MoE prefill: a chunk's rows grouped by expert
+
+Status (2026-12-31): design. Supersedes the M6 section of
+[`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
+ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
+it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
+v3.1's overlay (128 B / cycle GEMV, MR = 2, D = 16 array).
+
+## 1. Summary
+
+Granite has no prefill today. Its 24-layer export with prefill rows traced past
+10 GB, so the bundle is decode-only, and a prompt is decoded token by token at
+61.3 ms per token (16.3 tok/s, after K3).
+
+The proposal:
+- **The export** states a prefill chunk's MoE as all experts over all rows, followed
+  by a gather at the Top-k ids. The form is static, small to trace, and bit-exact
+  with decode's per-row form.
+- **The compiler** recognizes that form and computes only the gathered (expert,
+  row) pairs, grouped by expert. Each expert's weights stream once per pair of its
+  rows, on the GEMV unit with MR = 2.
+- **The control flow** that depends on the routing stays on the device. The core,
+  which already runs the Top-k, also builds a pair table. The grouped dispatch is
+  a static schedule over the maximum number of pairs, entered at a position
+  computed from the table: one LDPARAM and a JUMP whose target is patched by it.
+  No host round trip, and no new hardware.
+
+| Per 16-token chunk, 24 layers (model) | Cycles | tok/s |
+|---|---:|---:|
+| The prompt decoded token by token (board, K3) | | 16.3 |
+| Rows one at a time (today's 2-layer form, if it exported) | 92M | 17.4 |
+| **Rows grouped by expert, GEMV MR = 2** | **55–61M** | **26–29** |
+
+The gain is 1.6–1.8× over decoding the prompt. It is capped by the hardware: the
+GEMV unit takes at most two rows per weight beat, and the array reads its weights
+at 16 B / cycle (§3.4).
+
+## 2. Where Granite's prefill stands
+
+### 2.1 The export
+
+`QMixtralMoe.forward` (`hf_generic.py`) runs a chunk's rows one at a time, and each
+row runs its k experts. Each expert's tables are selected by `index_select`, which
+the tracer materializes: at 24 layers × 16 rows × 8 experts, the traced graph
+passes 10 GB (`moe_native_lowering_design.md` §24). The 2-layer export
+`build/moe/granite/l2` has `prefill` and `prefill_kv` in this form; it is the
+baseline here.
+
+### 2.2 The per-row chunk in the model
+
+From `build/perfmodel/granite_l2.trace` (the split build, `--prefill 16`, 16 prompt
+tokens), with `qwen3g_cal.json` and 8 ports. The first segment is one prefill chunk
+of 2 layers, 847 dispatches and 7.38M cycles, or 3.69M per layer:
+
+| Per layer, one chunk of 16 rows | Cycles |
+|---|---:|
+| gate and up GEMVs per row and expert (`matvec_like_32x16x1024`) | 1.70M |
+| down GEMVs (`matvec_like_64x16x512`) | 0.83M |
+| per-row, per-expert elementwise (`elementwise_broadcast_1024_i64xf32`) | 0.33M |
+| **MoE** | **2.87M** |
+| the rest: attention, q / k / v / o on the array, norms | 0.82M |
+| the 16 Top-k calls on the core (T1: 8.5k each), not in the lists | 0.14M |
+
+The MoE streams each selected expert once per row: 128 expert passes per layer.
+The weight-stream floor of those passes is 1.57M cycles.
+
+## 3. Which engine
+
+### 3.1 Costs
+
+An expert's three tables are W = 3 × 512 × 1024 bytes = 1.5 MiB.
+- **GEMV unit**, m rows: ceil(m / MR) × W / 128 cycles. MR = 2 gives 12.3k cycles
+  per pass of two rows.
+- **Array** (output-stationary, D × D outputs, K streamed; weights through LD at
+  16 B / cycle): about W / 16 = 98k cycles for any m ≤ 16
+  (`multirow_gemv_design.md` §3.4).
+
+The two engines meet at m = 16. Below that, the GEMV unit wins by about 16 / m.
+
+### 3.2 Rows per expert
+
+With uniform routing (each row picks 8 distinct experts of 32; 4,000 draws), the
+weight stream per layer comes to:
+
+| Chunk M | Pairs Σ ceil(m_e / 2) | Experts touched | Per row, MR = 1 | **Grouped, MR = 2** | Grouped, array | Grouped, MR = 4 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 72.0 (min 64) | 31.7 | 1.57M | **0.89M** | 3.11M | 0.54M |
+| 32 | 136.0 | 32.0 | 3.15M | **1.67M** | 3.15M | 0.93M |
+| 64 | 264.0 | 32.0 | 6.29M | **3.24M** | 4.51M | 1.72M |
+| 128 | 520.0 | 32.0 | 12.58M | **6.39M** | 7.71M | 3.29M |
+
+- At M = 16 a chunk touches almost every expert. Grouping on the array saves
+  nothing over computing all 32 experts for all rows, and is 2× slower than
+  today's per-row GEMVs.
+- Grouping on the GEMV unit halves the stream: each expert's rows go in pairs. An
+  odd group costs half a pair more, and the 32 experts add 8 pairs on average.
+- Real routing is skewed. Fewer, larger groups make fewer odd groups, which helps;
+  G0 measures it (§6).
+
+### 3.3 The estimate
+
+- **A pair** is K2's expert (§8.4 of `moe_small_items_design.md`: 17.5k cycles per
+  expert, the LD engine 95% busy) with two rows: the same weight stream, twice the
+  per-row VE work (quantize, gating, amax, terms). Estimate: 17.5k–21k cycles.
+- **Per layer:**
+  - 72 pairs: 1.26M–1.51M cycles;
+  - the Top-k of 16 rows and the grouping on the core: about 0.16M;
+  - the gather and the combine (§4.4): about 0.05M;
+  - in total 1.46M–1.71M against 2.87M + 0.14M per row: **1.8–2.1× on the MoE**.
+- **Per chunk:** with the rest (0.82M per layer), 24 layers come to 55–61M cycles,
+  0.55–0.61 s per 16 tokens, 26–29 tok/s. The vocabulary projection (one row, 0.46M)
+  runs once per prompt.
+
+| Prompt | Decoded token by token | Grouped prefill |
+|---|---:|---:|
+| 32 tokens | 1.96 s | 1.1–1.2 s |
+| 128 tokens | 7.8 s | 4.4–4.9 s |
+
+### 3.4 What the hardware caps
+
+This design changes no hardware, but the numbers say where MoE prefill is bound.
+- **MR.** Grouped MoE prefill costs at least k / MR weight passes per token. MR = 4
+  would take the stream from 0.89M to 0.54M per layer at M = 16. It does not
+  fit the LUT budget (`multirow_gemv_design.md` §4.11).
+- **The array's weight path.** At 16 B / cycle, the array needs m ≥ 16 rows per
+  expert to match MR = 2. A chunk of 16 averages m = 4. A chunk of 128 would make
+  the array competitive (7.7M against 6.4M), but its attention and SPAD planning
+  are built around chunks of 16.
+- **A hybrid** (array for experts with m_e ≥ 16, GEMV for the others) pays off only
+  at large chunks. It is left out.
+
+## 4. Design
+
+### 4.1 The export: all experts, then a gather
+
+For M > 1 rows (prefill), `QMixtralMoe.forward` computes:
+
+```
+xq, xs  = quant(x)                       # [M, H] int8, [M] f32: once, shared with the router
+ids, w  = route(xq, xs)                  # [M, k], per row as decode
+g_all   = qlinear(xq, gq, gs)            # [E, M, I]: the whole table [E, I, H], no index_select
+u_all   = qlinear(xq, uq, us)            # [E, M, I]
+h_all   = quant(act(g_all) * u_all)      # per (e, row): amax over I, int8
+y_all   = qlinear(h_all, dq, ds)         # [E, M, H]
+y[r]    = sum_j w[r, j] * y_all[ids[r, j], r]   # in rank order j = 0 .. k-1, from 0, as decode
+```
+
+- **Bit-exact with decode.**
+  - Every (expert, row) element goes through the same operations as decode's
+    per-row form: an int32 dot product, the same f32 scalings, and an amax per
+    row (max is exact in any order).
+  - The sum keeps decode's order, starting from 0. That matters for −0.0:
+    0 + (−0.0) = +0.0.
+  - The last prompt position therefore stays byte-equal with decode
+    (`test_moe_sim.py` B).
+- **Small to trace.** The tables enter as the parameters they already are. The
+  host computes E / k = 4× the needed products, about 0.8 GMAC per layer and
+  chunk on the CPU.
+- **Decode is unchanged.** M = 1 keeps the per-row form, so the decode bundle,
+  K1–K3 and golden stay as they are.
+- **The fallback is correct.** A compiler that does not recognize the form
+  computes every expert for every row: 3.1M cycles per layer on the array (§3.2),
+  slower but bit-exact.
+
+### 4.2 The compiler: recognize and rewrite (Flow)
+
+A new pass, `iree-sa-group-moe-rows`, runs with `--iree-sa-form-moe` before
+`PackLinearWeights`. It matches:
+- a Top-k over M > 1 rows of a router projection (today's matcher takes one row);
+- a chain over [E, M, ·] that is independent per (expert, row): the three
+  contractions with the tables, the SwiGLU and the row quantization;
+- the chain consumed only through the gather at (ids[r, j], r) and the weighted
+  sum in rank order.
+
+It rewrites the MoE into three dispatches per layer and chunk:
+
+1. **The router** (as today): an [M, 32] projection of xq.
+2. **Top-k and grouping** (an `rv_only` export on the core, §4.3). In: the scores
+   [M, E]. Out: ids and weights [M, k], the pair table, the slot table and the
+   combine map.
+3. **The grouped experts** (descriptor lists, §4.4).
+
+The rewrite expresses each pair's expert as decode does: a dynamic
+`extract_slice` of each table at an offset loaded from the pair table (S4's form,
+`moe_native_lowering_design.md` §6). So `PackLinearWeights` sees the slice forms it
+already packs, and prefill shares decode's packed copy. There is no second copy
+of 1.2 GB; the pool has 32 MB to spare.
+
+### 4.3 Top-k and grouping on the core
+
+The Top-k kernel of `SahwToRiscv.cpp` (Top-k ≤ 16 of ≤ 64 experts,
+`moe_native_lowering_design.md` §23) is extended to loop over the M rows. A new
+hand-built kernel follows it in the same export, the grouping:
+- **Histogram and order.** count[e] over the M·k ids, an exclusive scan, and slots
+  assigned in increasing (row, rank) order within each expert. The order is stable,
+  so traces and results are deterministic.
+- **Pairs.** Each expert's slots go two at a time.
+  - An odd group's last pair gets a dummy second slot: it repeats the first row
+    and writes to a dead record.
+  - P = Σ ceil(m_e / 2), between M·k / 2 and M·k / 2 + E / 2 (64–80 at M = 16).
+  - Pairs are numbered from S = P_max − P up to P_max − 1. Positions below S stay
+    unused (§4.5).
+- **The pair table.** Per pair:
+  - the weight offset e × I·H (the same for the gate, up and down tables,
+    I·H = H·I);
+  - the scale offset e × I × 4. The down scales use twice that (H = 2I): the DMA
+    field adds the same PARAM twice through its two dynamic slots.
+  - The core computes these 32-bit products, so LDPARAM needs no `mul` and the
+    decode path's VE multiply trick is not needed.
+- **The slot table.** The byte offset of each slot's row in xq, for the gather.
+- **The combine map.** For each (row, rank), the byte offset of its slot's output.
+- **The entry.** The word S, from which the grouped dispatch computes its entry
+  (§4.5).
+
+The work is M·k = 128 entries, about 10–20k cycles from the local memory. The Top-k
+of 16 rows is about 0.14M (T1's 8.5k per call, 16 calls in one). It is the largest
+overhead (§7).
+
+### 4.4 The grouped dispatch
+
+Its buffers per layer and chunk are records in DDR, one per pair position (P_max =
+80, about 10 KB each, 0.8 MB, transient and shared by the layers). A record holds:
+- the two x rows (int8, with their scales);
+- the two routing weights;
+- the two output rows (f32).
+
+The record of position p sits at a static address, so the commands need no loop
+PARAM for it.
+
+1. **Gather** (positions ≥ S). Per slot: LDPARAM of its row offset, LD of the
+   row and its scale, ST into the record. It reads 2P rows of 1 KB: about 25k
+   cycles, mostly fetch stalls of the LDPARAMs.
+2. **Pairs.** K2's schedule (`scheduleMoeLayer`) with pairs in place of experts:
+   - the order G_p, G_{p+1}, D_p, …;
+   - buffers alternating between consecutive pairs;
+   - the GEMV commands with MR = 2 (the two x rows of the record in SPAD_A);
+   - the per-row epilogues: scales, SwiGLU, amax and int8 h, the down
+     projection's scales, times the routing weight;
+   - each output stored into its record.
+   - Each pair's three LDPARAMs (weight and scale offsets) come before its first
+     GEMV. Two pairs overlap, so 4 PARAMs are live.
+3. **Combine.** Per row and rank j = 0 … k−1: LDPARAM of the slot's output
+   offset, LD, and a VE add into the row's sum, which starts from 0.
+   - M·k = 128 terms, a static count.
+   - The residual and whatever follows it on the single-use chain go in here, as
+     K1 does for decode.
+
+### 4.5 Control flow from device data
+
+The number of pairs P depends on the routing. The command fetcher can already
+patch a descriptor field from a PARAM: two dynamic slots per descriptor, including
+JUMP's target and LOOP_END's count (`sa_cmdfetch.v`). LDPARAM loads a PARAM from
+DDR. Two ways to use that:
+
+- **A static schedule, entered at a computed position (chosen).**
+  - The pair section is scheduled over all P_max positions. The compiler emits
+    the descriptor index where each position S can be entered, a table of
+    P_max − M·k/2 + 1 = 17 entries at M = 16, into the executable's constants.
+  - At run time: LDPARAM PARAM_a = 4 · S; LDPARAM PARAM_b = entry[S] (address
+    patched by PARAM_a); then a relative JUMP patched by PARAM_b. The gather
+    section is entered the same way.
+  - **The skipped tail.** In an interleaved schedule, entering at G_S also runs
+    the tail of position S − 1. A stub before the JUMP sets that position's
+    expert PARAMs to 0 (SETREG). The grouping zeroes the record of position S − 1.
+    Its dead commands then read expert 0's slices and a zeroed record, and write
+    only that record.
+  - **Size.** About 300 descriptors per pair (K2: 190 per expert, the VE doubled),
+    1.5 MB for 80 pairs. Executable generalization shares it across the 24 layers:
+    the runtime CALLs an executable's list (`sa_context.c`), so it is stored once.
+  - Every pair sits in the global schedule, K2's interleaving included.
+- **A rolled loop with a computed count (fallback).**
+  - The body is two pairs. LOOP_END's count is patched from LDPARAM(P / 2), and a
+    loop PARAM steps the record and table addresses.
+  - The lists are small, but the overlap stops at the body's boundary, and the
+    PARAM budget is tighter: a loop PARAM plus the pairs' 4, plus any inner loop's
+    2, of 8.
+  - The fallback for chunks larger than 16 (P_max = 272 at M = 64: 5 MB of lists).
+
+Neither needs the host or new hardware. A loop count of 0 is an error in the
+fetcher, but P ≥ M·k / 2 ≥ 1 always.
+
+**Plan A.** The same sahw program as RISC-V code needs:
+- a load of S, then a computed branch (or a loop to P);
+- the LDPARAMs as loads.
+
+The runtime's `rv_only` / plan-A policy is unchanged.
+
+### 4.6 What stays the same
+
+- **Decode.** The per-row form, K1–K3, the decode bundle and golden.
+- **The rest of the chunk.** Attention, the q / k / v / o projections on the
+  array, the norms, and the KV writes: the dense models' prefill.
+- **The runtime and the board ABI.** No new driver calls; the pair table and the
+  records are ordinary transient buffers of the dispatch.
+
+## 5. Alternatives not chosen
+
+| Alternative | Per layer at M = 16 | Why not |
+|---|---:|---|
+| Rows one at a time (today's 2-layer form) | 2.87M + 0.14M | 128 expert passes; the export does not trace at 24 layers |
+| Rows one at a time with K1 / K2's kernel per row | about 2.4M | simpler (static), but no shared stream; still needs §4.1's form to export |
+| All experts for all rows (the fallback) | 3.1M | 4× the products; kept only as the unrecognized-form path |
+| Grouped on the array | ≥ 3.11M | 16 B / cycle weight path; m_e = 4 of 16 rows used |
+| Grouped GEMV, the core issuing every command (plan A only) | | the core's PCPI issue is 2–19% slower than lists (`local_memory_t1.md`); kept as plan A |
+| Per-expert choice of array or GEMV | | wins only for m_e ≥ 16, i.e. chunks of about 128 |
+
+## 6. Stages
+
+| Stage | Content | Acceptance |
+|---|---|---|
+| **G0** | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
+| **G1** | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
+| **G2** | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
+| **G3** | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs, combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
+| **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
+| **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
+
+G1 is useful alone: Granite gets a correct prefill, bit-exact through the fallback,
+before any compiler work. Effort: 2–3 weeks.
+
+## 7. Risks and open questions
+
+- **The pair's VE work.** With two rows, `decode2`'s Linear epilogues took 2.2× the
+  VE time (`multirow_gemv_design.md`), and LD and VE together set the time. If a
+  pair is VE-bound, it costs more than 21k cycles. G0 models it; the epilogue's
+  VE commands for both rows as one is the known remedy.
+- **The Top-k on the core.** 16 rows at about 8.5k cycles each is about 0.14M per
+  layer, 10% of the grouped MoE. Device Top-k (`future_work.md` §5) would remove it.
+- **The skipped tail** (§4.5): the stub and the zeroed record must make the dead
+  commands harmless on the funcsim and the board (no DMA outside the window, no fault
+  from the values they compute; to check: the VE's int8 conversion of a non-finite value). G3 tests positions S = 0,
+  1 and 16.
+- **LDPARAM fetch stalls.** Each LDPARAM drops the prefetched descriptors: three per
+  pair, about 100–200 cycles each. They are hidden while the engines' queues hold
+  GEMV work; the gather and the combine are made of them (about 50k cycles per
+  layer).
+- **The rewrite's match.** IREE may fuse or reshape the [E, M, ·] chain before the
+  pass sees it. The pass runs early (before `PackLinearWeights`), and the fallback
+  stays correct if it does not match.
+- **The PARAM budget** (8): the chosen design needs 4 for the pairs plus 2 for the
+  entry, which `FormMoeRegions` should check at compile time.
+- **The padded rows of the last chunk** route like real rows and add pairs. If the
+  chunk's valid row count reaches the core's export, padded rows get no slots.
+- **Device memory.** 32 MB of the pool are free with decode. Prefill adds its
+  transient buffers (records 0.8 MB, activations of 16 rows) and one shared list
+  per executable. G5 checks the peak.
+
+## 8. Reproduction (baseline)
+
+```
+compiler/scripts/moe_granite_l2_trace.sh     # build/moe/granite/l2_v314, build/perfmodel/granite_l2.trace
+# per segment, with qwen3g_cal.json and 8 ports: segment 0 is the per-row prefill chunk (§2.2)
+```
+
+The routing statistics of §3.2 are uniform draws (numpy, seed 0, 4,000 chunks);
+G0 replaces them with Granite's own routing.
