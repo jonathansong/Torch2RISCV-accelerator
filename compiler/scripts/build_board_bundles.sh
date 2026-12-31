@@ -10,13 +10,14 @@
 #   compiler/scripts/build_board_bundles.sh [step ...]   steps: gemma qwen3 llama smollm2 rvb and
 #     gemma_rv qwen3_rv llama_rv smollm2_rv (default: gemma qwen3 llama rvb)
 #   REDO=1 compiler/scripts/build_board_bundles.sh qwen3  rebuild a finished step
-#   SA_KV260_CONFIG (default d16_100mhz_w128_p6_gemv_np4_pcpi), LC_SUFFIX (default _pcpi)
+#   SA_KV260_CONFIG (default v3.1's overlay d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp;
+#   before 2026-12-31 d16_100mhz_w128_p6_gemv_np4_pcpi), LC_SUFFIX (default _v31; _pcpi: the v2.x bundles)
 # Logs and markers: build/bundles<LC_SUFFIX>/<step>.log, .done / .failed; bundles:
 # build/deploy_hfgen_<model>_lc<len><LC_SUFFIX>, build/deploy_rvb_<config>.
 set -uo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd)
-export SA_KV260_CONFIG=${SA_KV260_CONFIG:-d16_100mhz_w128_p6_gemv_np4_pcpi}
-export LC_SUFFIX=${LC_SUFFIX:-_pcpi}
+export SA_KV260_CONFIG=${SA_KV260_CONFIG:-d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp}
+export LC_SUFFIX=${LC_SUFFIX:-_v31}
 L=$R/build/bundles$LC_SUFFIX
 mkdir -p "$L"
 BIT=$R/boards/kv260/build/output/$SA_KV260_CONFIG/picorv32.bit

@@ -8,8 +8,9 @@
 # runs as the executable's embedded RISC-V code (rv_only), the rest as descriptor lists.
 #   compiler/scripts/deploy_moe.sh [bundle, default build/moe/native/tm]   -> build/deploy_moe_<name>
 #   board: python3 board_run.py llm [--decode-only]
+# SA_KV260_CONFIG: the overlay (default v3.1's; before 2026-12-31 v3.0's d16_100mhz_w128_p6_gemv_np4_pcpi).
 set -euo pipefail
-export SA_KV260_CONFIG=${SA_KV260_CONFIG:-d16_100mhz_w128_p6_gemv_np4_pcpi}
+export SA_KV260_CONFIG=${SA_KV260_CONFIG:-d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp}
 source "$(dirname "$0")/../env.sh"
 source "$(dirname "$0")/board_env.sh"
 B=$(realpath "${1:-$SA_REPO/build/moe/native/tm}")

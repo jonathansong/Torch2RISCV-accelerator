@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On the board: the acceptance tests of the _pcpi overlay's bundles (compiler/scripts/
+# On the board: the acceptance tests of an overlay's bundles (compiler/scripts/
 # build_board_bundles.sh), one after another through each bundle's board_run.py (results
 # under <bundle>/results/<commit>/<test>/<overlay>/<mode>/). Each test gets its own log; a
 # failing test does not stop the next ones; a rerun skips the tests that passed (REDO=1:
@@ -16,7 +16,9 @@
 #   (board_rvperf.py; then compiler/tests/rv_perf.py on the rvperf_*.csv)
 #   (rvsched: the decode loop on the RISC-V core, after compiler/scripts/deploy_rvsched.sh; without
 #   REDO only the tests not passed yet run)
-# LC_SUFFIX: the model bundles of another build_board_bundles.sh suffix (default _pcpi; logs in
+# SA_KV260_CONFIG: the overlay (default v3.1's d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp;
+# before 2026-12-31 d16_100mhz_w128_p6_gemv_np4_pcpi; only the rvb bundles' names and the summary use it).
+# LC_SUFFIX: the model bundles of another build_board_bundles.sh suffix (default _v31, _pcpi the v2.x ones; logs in
 # ~/board_tests<suffix>). smollm2: SmolLM2-135M at 2048, every test of the release set.
 # smollm2f / gemmaf / qwen3f / llamaf: the same models with decode's gated FFN in one dispatch
 # (SA_FUSE_FFN=1, docs/fusion_design.md; build/fuse/bundles.sh), against the g bundles' speed.
@@ -26,11 +28,11 @@
 # per layer too (SA_FUSE_ATTN=1, fusion_design.md §6.4; build/fuse/bundles_attn.sh).
 # smollm2c / gemmac / qwen3c / llamac: the defaults with a prefill chunk's attention in one dispatch
 # per layer too (SA_FUSE_ATTN_CHUNK=1, the chunk kernel, fusion_design.md §6.7; build/chunk/bundles_chunk.sh).
-# Logs: ~/board_tests<LC_SUFFIX, default _pcpi>/<bundle>.<mode>.log, markers .done / .failed, summary.txt.
+# Logs: ~/board_tests<LC_SUFFIX, default _v31>/<bundle>.<mode>.log, markers .done / .failed, summary.txt.
 set -u
 H=${BUNDLE_HOME:-/home/ubuntu}
-CFG=${SA_KV260_CONFIG:-d16_100mhz_w128_p6_gemv_np4_pcpi}
-SUF=${LC_SUFFIX:-_pcpi}
+CFG=${SA_KV260_CONFIG:-d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_pcpi_rp}
+SUF=${LC_SUFFIX:-_v31}
 L=$H/board_tests$SUF
 mkdir -p "$L"
 [ "$(id -u)" = 0 ] || { echo "run as root: sudo bash $0 $*" >&2; exit 1; }
