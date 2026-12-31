@@ -40,6 +40,8 @@ namespace mlir::iree_compiler::sa {
 namespace {
 
 constexpr int64_t kMinExperts = 4, kMaxExperts = 64, kMaxK = 16;
+// rows of one Top-k: decode's 1, a prefill chunk's M (docs/moe_prefill_design.md G2)
+constexpr int64_t kMaxRows = 64;
 
 bool comesFromProjection(Value value, llvm::DenseSet<Operation *> &seen, unsigned depth = 0) {
   Operation *op = value.getDefiningOp();
@@ -86,18 +88,18 @@ bool isIotaIndices(Value value) {
          index && index.getDim() == generic.getNumLoops() - 1;
 }
 
-// The sorted tensor's only use, a prefix [1, k] (or [k]) slice; k from it
-tensor::ExtractSliceOp topkPrefixSlice(Value sorted, int64_t &k) {
+// The sorted tensor's only use, a prefix [rows, k] slice (or [k] of one row); k from it
+tensor::ExtractSliceOp topkPrefixSlice(Value sorted, int64_t rows, int64_t &k) {
   if (!sorted.hasOneUse()) return {};
   auto slice = dyn_cast<tensor::ExtractSliceOp>(*sorted.user_begin());
   if (!slice || slice.getStaticOffsets() != ArrayRef<int64_t>({0, 0}) ||
-      slice.getStaticSizes().size() != 2 || slice.getStaticSizes()[0] != 1 ||
+      slice.getStaticSizes().size() != 2 || slice.getStaticSizes()[0] != rows ||
       slice.getStaticStrides() != ArrayRef<int64_t>({1, 1}))
     return {};
   k = slice.getStaticSizes()[1];
   auto type = dyn_cast<RankedTensorType>(slice.getType());
-  return type && ((type.getRank() == 1 && type.getDimSize(0) == k) ||
-                  (type.getRank() == 2 && type.getShape() == ArrayRef<int64_t>({1, k})))
+  return type && ((type.getRank() == 1 && rows == 1 && type.getDimSize(0) == k) ||
+                  (type.getRank() == 2 && type.getShape() == ArrayRef<int64_t>({rows, k})))
              ? slice : tensor::ExtractSliceOp();
 }
 
@@ -205,16 +207,17 @@ bool rewriteTorchTopkSort(IREE::LinalgExt::SortOp sort, IRRewriter &rewriter) {
   auto idsType = dyn_cast<RankedTensorType>(ids.getType());
   if (!scoresType || !idsType || !scoresType.hasStaticShape() || !idsType.hasStaticShape() ||
       scoresType.getRank() != 2 || idsType.getRank() != 2 ||
-      scoresType.getDimSize(0) != 1 || idsType.getShape() != scoresType.getShape() ||
+      scoresType.getDimSize(0) < 1 || scoresType.getDimSize(0) > kMaxRows ||
+      idsType.getShape() != scoresType.getShape() ||
       !scoresType.getElementType().isF32() || !idsType.getElementType().isInteger(64))
     return false;
-  int64_t experts = scoresType.getDimSize(1);
+  int64_t rows = scoresType.getDimSize(0), experts = scoresType.getDimSize(1);
   if (experts < kMinExperts || experts > kMaxExperts || !isIotaIndices(ids)) return false;
   llvm::DenseSet<Operation *> seen;
   if (!comesFromProjection(scores, seen)) return false;
   int64_t k = 0, kIds = 0;
-  auto valueSlice = topkPrefixSlice(sort.getResult(0), k);
-  auto indexSlice = topkPrefixSlice(sort.getResult(1), kIds);
+  auto valueSlice = topkPrefixSlice(sort.getResult(0), rows, k);
+  auto indexSlice = topkPrefixSlice(sort.getResult(1), rows, kIds);
   if (!valueSlice || !indexSlice || k != kIds || k < 1 || k >= experts || k > kMaxK) return false;
   if (!isDescendingComparator(sort.getRegion().front())) return false;
 
@@ -222,8 +225,8 @@ bool rewriteTorchTopkSort(IREE::LinalgExt::SortOp sort, IRRewriter &rewriter) {
   auto loc = sort.getLoc();
   auto f32 = rewriter.getF32Type();
   auto i32 = rewriter.getI32Type();
-  auto valuesType = RankedTensorType::get({1, k}, f32);
-  auto indicesType = RankedTensorType::get({1, k}, i32);
+  auto valuesType = RankedTensorType::get({rows, k}, f32);
+  auto indicesType = RankedTensorType::get({rows, k}, i32);
   Value negInf = arith::ConstantFloatOp::create(rewriter, loc,
       f32, APFloat(-std::numeric_limits<float>::infinity()));
   Value maxIndex = arith::ConstantIntOp::create(rewriter, loc, INT32_MAX, 32);
@@ -241,7 +244,7 @@ bool rewriteTorchTopkSort(IREE::LinalgExt::SortOp sort, IRRewriter &rewriter) {
   rewriter.setInsertionPointAfter(topk);
   SmallVector<ReassociationIndices> reassociation{{0, 1}};
   Value valuesK = topk.getResult(0);
-  auto indices64Type = RankedTensorType::get({1, k}, rewriter.getI64Type());
+  auto indices64Type = RankedTensorType::get({rows, k}, rewriter.getI64Type());
   auto ext = arith::ExtSIOp::create(rewriter, loc, indices64Type, topk.getResult(1));
   Value idsK = ext;
   if (cast<RankedTensorType>(valueSlice.getType()).getRank() == 1)
@@ -268,8 +271,9 @@ std::optional<std::pair<int64_t, int64_t>> routerExperts(IREE::LinalgExt::TopkOp
       !scores.getElementType().isF32() || !values.getElementType().isF32() ||
       !indices.getElementType().isInteger(32) || scores.getRank() != 2 ||
       values.getRank() != 2 || indices.getRank() != 2 ||
-      scores.getDimSize(0) != 1 || values.getDimSize(0) != 1 ||
-      indices.getDimSize(0) != 1 || topk.getDimension() != 1 ||
+      scores.getDimSize(0) < 1 || scores.getDimSize(0) > kMaxRows ||
+      values.getDimSize(0) != scores.getDimSize(0) ||
+      indices.getDimSize(0) != scores.getDimSize(0) || topk.getDimension() != 1 ||
       values.getDimSize(1) != indices.getDimSize(1))
     return std::nullopt;
   int64_t experts = scores.getDimSize(1), k = values.getDimSize(1);
@@ -300,7 +304,7 @@ struct FormMoeRegionsPass : public PassWrapper<FormMoeRegionsPass, OperationPass
 
   StringRef getArgument() const override { return "iree-sa-form-moe-regions"; }
   StringRef getDescription() const override {
-    return "Recognizes a batch-1 top-k MoE router and forms its dispatch region";
+    return "Recognizes a top-k MoE router (one row or a chunk's rows) and forms its dispatch region";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<IREE::Flow::FlowDialect, IREE::LinalgExt::IREELinalgExtDialect>();
@@ -323,6 +327,19 @@ struct FormMoeRegionsPass : public PassWrapper<FormMoeRegionsPass, OperationPass
       rewriter.setInsertionPoint(topk);
       auto region = IREE::Flow::wrapOpInDispatchRegion(rewriter, topk);
       if (failed(region)) return signalPassFailure();
+      // M rows (a prefill chunk, docs/moe_prefill_design.md G2): the ids' extension
+      // to i64 in the region too, the core writing them as i64: else IREE splits it
+      // into scalar dispatches per gathered id, each on the host
+      int64_t rows = cast<RankedTensorType>(topk.getValues().getType()).getDimSize(0);
+      if (rows > 1) {
+        for (Operation *u : llvm::to_vector((*region)->getResult(1).getUsers()))
+          if (auto ext = dyn_cast<arith::ExtSIOp>(u); ext &&
+              cast<RankedTensorType>(ext.getType()).getElementType().isInteger(64)) {
+            auto moved = IREE::Flow::moveFollowingOpIntoDispatchRegion(rewriter, ext, *region);
+            if (failed(moved)) return signalPassFailure();
+            region = moved;
+          }
+      }
       (*region)->setAttr("sa.moe.experts", rewriter.getI64IntegerAttr(experts));
       (*region)->setAttr("sa.moe.top_k", rewriter.getI64IntegerAttr(k));
       (*region)->setAttr("sa.moe.kind", rewriter.getStringAttr("topk"));

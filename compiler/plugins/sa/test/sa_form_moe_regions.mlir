@@ -295,3 +295,43 @@ func.func @expert_id_as_index(%x: tensor<1x32xf32>, %w: tensor<32x4xf32>, %table
   %row = tensor.extract_slice %table[%i, 0] [1, 8] [1, 1] : tensor<4x8xi8> to tensor<8xi8>
   return %row : tensor<8xi8>
 }
+
+// -----
+
+// A prefill chunk's router (docs/moe_prefill_design.md G2): one Top-8 over 16
+// rows, each row selected on its own; the ids' extension to i64 moves into the
+// region (the core writes the i64 ids), so the function's ids come from the
+// region (its unused i32 result goes at canonicalization).
+// CHECK-LABEL: func.func @torch_sort_prefix_rows
+// CHECK:       %[[R:.+]]:3 = flow.dispatch.region -> (tensor<16x8xf32>, tensor<16x8xi32>, tensor<16x8xi64>)
+// CHECK-SAME:    sa.moe.experts = 32 : i64
+// CHECK-SAME:    sa.moe.top_k = 8 : i64
+// CHECK:         %[[T:.+]]:2 = iree_linalg_ext.topk
+// CHECK-SAME:    outs({{.*}} : tensor<16x8xf32>, tensor<16x8xi32>)
+// CHECK:         %[[E:.+]] = arith.extsi %[[T]]#1 : tensor<16x8xi32> to tensor<16x8xi64>
+// CHECK:         flow.return %[[T]]#0, %[[T]]#1, %[[E]]
+// CHECK-NOT:   iree_linalg_ext.sort
+// CHECK:       return %[[R]]#0, %[[R]]#2
+func.func @torch_sort_prefix_rows(%x: tensor<16x64xf32>, %w: tensor<64x32xf32>) -> (tensor<16x8xf32>, tensor<16x8xi64>) {
+  %c0 = arith.constant 0.0 : f32
+  %empty = tensor.empty() : tensor<16x32xf32>
+  %init = linalg.fill ins(%c0 : f32) outs(%empty : tensor<16x32xf32>) -> tensor<16x32xf32>
+  %scores = linalg.matmul ins(%x, %w : tensor<16x64xf32>, tensor<64x32xf32>) outs(%init : tensor<16x32xf32>) -> tensor<16x32xf32>
+  %ids_empty = tensor.empty() : tensor<16x32xi64>
+  %ids = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]} outs(%ids_empty : tensor<16x32xi64>) {
+  ^bb0(%old: i64):
+    %index = linalg.index 1 : index
+    %cast = arith.index_cast %index : index to i64
+    linalg.yield %cast : i64
+  } -> tensor<16x32xi64>
+  %sort_init0 = tensor.empty() : tensor<16x32xf32>
+  %sort_init1 = tensor.empty() : tensor<16x32xi64>
+  %sorted:2 = iree_linalg_ext.sort dimension(1) ins(%scores, %ids : tensor<16x32xf32>, tensor<16x32xi64>) outs(%sort_init0, %sort_init1 : tensor<16x32xf32>, tensor<16x32xi64>) {
+  ^bb0(%a: f32, %b: f32, %ia: i64, %ib: i64):
+    %ge = arith.cmpf oge, %a, %b : f32
+    iree_linalg_ext.yield %ge : i1
+  } -> tensor<16x32xf32>, tensor<16x32xi64>
+  %values = tensor.extract_slice %sorted#0[0, 0] [16, 8] [1, 1] : tensor<16x32xf32> to tensor<16x8xf32>
+  %indices = tensor.extract_slice %sorted#1[0, 0] [16, 8] [1, 1] : tensor<16x32xi64> to tensor<16x8xi64>
+  return %values, %indices : tensor<16x8xf32>, tensor<16x8xi64>
+}

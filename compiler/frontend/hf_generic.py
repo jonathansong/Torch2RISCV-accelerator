@@ -793,6 +793,7 @@ MOE_ROUTERS = ("MixtralTopKRouter", "GraniteMoeTopKRouter")
 # are bit-exact with decode's per-row form.
 MOE_PREFILL = os.environ.get("SA_MOE_PREFILL", "auto")
 MOE_ALL_MAX = 8192           # elements: an eighth of the ACC's 256 KB in f32
+MOE_ROUTE_ROWS = os.environ.get("SA_MOE_ROUTE_ROWS", "0") == "1"
 
 
 class QMixtralMoe(torch.nn.Module):
@@ -836,11 +837,21 @@ class QMixtralMoe(torch.nn.Module):
         self.router_fp32 = router.weight.detach().float().clone()     # (an attribute: not exported)
 
     def route(self, x):
-        """x [1, H] -> (Top-k logits [1, k], ids [1, k], weights [1, k])"""
+        """x [M, H] -> (Top-k logits [M, k], ids [M, k], weights [M, k]): one Top-k
+        over the M rows (each row selected on its own), the weights row by row"""
         scores = _qlinear(x, self.rq, self.rs) + self.pad
         vals, ids = torch.topk(scores, self.k, dim=-1)
-        e = torch.exp(vals - vals[:, :1])                              # (vals[:, 0] the larger one)
-        return vals, ids, e * torch.reciprocal(e.sum(dim=-1, keepdim=True))
+        # each row's weights as decode's [1, k] (vals[:, 0] the largest): over [M, k]
+        # with k < D the device has neither the column vals[:, :1] nor the row sums,
+        # whose order must be decode's for bit-exactness (docs/moe_prefill_design.md G2)
+        if x.shape[0] == 1:
+            return vals, ids, self._weights(vals)
+        return vals, ids, torch.cat([self._weights(vals[r:r + 1]) for r in range(x.shape[0])])
+
+    @staticmethod
+    def _weights(vals):
+        e = torch.exp(vals - vals[:, :1])
+        return e * torch.reciprocal(e.sum(dim=-1, keepdim=True))
 
     def _row(self, x):
         _, ids, w = self.route(x)
@@ -856,17 +867,21 @@ class QMixtralMoe(torch.nn.Module):
     def _all(self, x):
         """M rows x [M, H]: every expert for every row (docs/moe_prefill_design.md
         §4.1), then each row's k outputs gathered by id and summed in rank order
-        from 0, as _row does. The routing stays row by row. Every (expert, row)
-        element goes through _row's operations: the int32 products, the same f32 scalings, the per-row amax
+        from 0, as _row does. Every (expert, row) element goes through _row's
+        operations: the int32 products, the same f32 scalings, the per-row amax
         of h; so the result is byte-equal with _row's. The gate and up tables are
         one contraction each over all experts (the table [E, I, H] as [E·I, H]);
         their scalings, the gating and the down table one per expert."""
         M = x.shape[0]
         E, I, H = self.gq.shape
-        # the routing row by row, as decode's (the device's Top-k takes one row, and its
-        # softmax then runs on the device's SFU as decode's does; G2 takes M rows)
-        routes = [self.route(x[r:r + 1]) for r in range(M)]
-        ids, w = torch.cat([r[1] for r in routes]), torch.cat([r[2] for r in routes])
+        # the routing of the M rows at once (the device's Top-k selects each row on its
+        # own, docs/moe_prefill_design.md G2), or row by row (MOE_ROUTE_ROWS: G1's form,
+        # for a compiler whose Top-k takes one row)
+        if MOE_ROUTE_ROWS:
+            routes = [self.route(x[r:r + 1]) for r in range(M)]
+            ids, w = torch.cat([r[1] for r in routes]), torch.cat([r[2] for r in routes])
+        else:
+            _, ids, w = self.route(x)
         # the gate and up products over all experts: _qlinear's int32 products, its
         # f32 scalings per expert below (a whole [M, E·I] element-wise operation
         # overflows the device's accumulator memory; per expert, the scalings, the

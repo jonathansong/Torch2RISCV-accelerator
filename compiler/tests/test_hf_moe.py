@@ -173,10 +173,13 @@ def check_export(out):
     shapes = sorted({re.search(r": !torch\.vtensor<\[([0-9,]+)\],f32>", line).group(1) for line in sorts})
     print(f"export: {mlir}: softmax ops {softmax}, Top-2 ops {len(sorts)} over f32 {shapes}")
     assert softmax == 0, "a softmax op left (linalg.softmax: host)"
-    # decode: 2 layers x 1 row; prefill / prefill_kv: 2 layers x 16 rows each (the
-    # routing row by row in both prefill forms)
-    assert len(sorts) == 2 * (1 + 16 + 16), f"expected one Top-2 per layer and row, got {len(sorts)}"
-    assert shapes == [f"1,{hg.ROUTER_PAD}"], f"Top-2 not over the padded scores: {shapes}"
+    # decode: 2 layers x 1 row; prefill / prefill_kv: 2 layers, one Top-2 over the 16
+    # rows in the all-experts form (docs/moe_prefill_design.md G2), 16 of one row else
+    per = 1 if hg.MOE_PREFILL != "rows" and not hg.MOE_ROUTE_ROWS else 16
+    want = {"1", "1" if per == 16 else "16"}
+    assert len(sorts) == 2 * (1 + per + per) and {sh.split(",")[0] for sh in shapes} == want, \
+        f"expected {2 * (1 + 2 * per)} Top-2 over {sorted(want)}, got {len(sorts)} over {shapes}"
+    assert {sh.split(",")[1] for sh in shapes} == {str(hg.ROUTER_PAD)}, f"Top-2 not over the padded scores: {shapes}"
 
 
 MARGIN = 0.05     # HF's 2nd vs 3rd router logit: closer, a W8A8 model may pick either (reported, not checked)

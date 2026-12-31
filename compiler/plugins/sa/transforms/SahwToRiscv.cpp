@@ -426,6 +426,12 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   if (!expertsAttr || !kAttr || !addresses || addresses.size() != 18)
     return t.emitError("sa riscv: invalid raw Top-k metadata");
   int64_t experts = expertsAttr.getInt(), k = kAttr.getInt();
+  auto rowsAttr = t->getAttrOfType<IntegerAttr>("sa.moe.rows");
+  int64_t rows = rowsAttr ? rowsAttr.getInt() : 1;
+  if (rows < 1 || rows > 64) return t.emitError("sa riscv: Top-k of ") << rows << " rows not supported";
+  // the ids as i64 (the dispatch's extension, M rows): the id, then its sign word 0
+  const bool ids64 = t->hasAttr("sa.moe.ids64");
+  const uint32_t idBytes = ids64 ? 8 : 4;
   if (experts < 2 || experts > 256 || k < 1 || k >= experts || k > 16)
     return t.emitError("sa riscv: Top-") << k << " of " << experts << " experts not supported";
   auto fields = addresses.asArrayRef();
@@ -450,6 +456,19 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
     ids = eb.CreateAlloca(arr, nullptr, "topk.ids");
   }
   auto at = [&](llvm::Value *a, llvm::Value *j) { return b.CreateInBoundsGEP(arr, a, {e.c32(0), j}); };
+  // the rows one after the other (a prefill chunk's M, docs/moe_prefill_design.md
+  // G2): the three addresses advance by a row of each buffer
+  llvm::AllocaInst *rSlot = e.newSlot("topk.row");
+  b.CreateStore(e.c32(0), rSlot);
+  auto *rowLoop = llvm::BasicBlock::Create(e.ctx, "topk.row", e.fn);
+  b.CreateBr(rowLoop);
+  b.SetInsertPoint(rowLoop);
+  {
+    llvm::Value *r = b.CreateLoad(e.i32, rSlot);
+    addrs[0] = b.CreateAdd(addrs[0], b.CreateMul(r, e.c32(uint32_t(4 * experts))));
+    addrs[1] = b.CreateAdd(addrs[1], b.CreateMul(r, e.c32(uint32_t(4 * k))));
+    addrs[2] = b.CreateAdd(addrs[2], b.CreateMul(r, e.c32(uint32_t(idBytes * k))));
+  }
   // the topk's initialization: -inf and the largest id, below every key (key 0: no f32 maps to it)
   for (int64_t j = 0; j < k; ++j) {
     b.CreateStore(e.c32(0), at(keys, e.c32(j)));
@@ -512,7 +531,15 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   b.SetInsertPoint(done);
   for (int64_t jj = 0; jj < k; ++jj) {
     e.store32(b.CreateAdd(addrs[1], e.c32(uint32_t(4 * jj))), b.CreateLoad(e.i32, at(vals, e.c32(jj))));
-    e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(4 * jj))), b.CreateLoad(e.i32, at(ids, e.c32(jj))));
+    e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj))), b.CreateLoad(e.i32, at(ids, e.c32(jj))));
+    if (ids64) e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj + 4))), e.c32(0));
+  }
+  if (rows > 1) {
+    auto *allDone = llvm::BasicBlock::Create(e.ctx, "topk.rows_done", e.fn);
+    llvm::Value *r1 = b.CreateAdd(b.CreateLoad(e.i32, rSlot), e.c32(1));
+    b.CreateStore(r1, rSlot);
+    b.CreateCondBr(b.CreateICmpULT(r1, e.c32(uint64_t(rows))), rowLoop, allDone);
+    b.SetInsertPoint(allDone);
   }
   return success();
 }

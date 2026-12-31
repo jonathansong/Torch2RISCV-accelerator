@@ -1,7 +1,7 @@
 # MoE prefill: a chunk's rows grouped by expert
 
 Status (2027-01-01): design; G0 done (§9: passes, on the condition that a pair's
-per-row VE work goes in one command per two rows); G1 done (§10). Supersedes the M6 section of
+per-row VE work goes in one command per two rows); G1 done (§10); G2 in progress (§11: the M-row Top-k done). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
 it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
@@ -140,7 +140,8 @@ row-by-row form, or `auto`, the default, which takes `all` when M · I ≤ 8192,
 §10.1):
 
 ```
-ids, w  = route(x[r]) for each row r     # [M, k]: one row at a time, as decode (§10.1)
+ids     = topk(router(x), k)             # [M, k]: one Top-k over the M rows, on the core (§11.1)
+w[r]    = weights(vals[r]) for each row r   # [1, k] each, decode's softmax (§11.1)
 xq, xs  = quant(x)                       # [M, H] int8, [M] f32
 acc_g   = xq @ gq[E·I, H]^T              # [M, E·I] int32: the whole table [E, I, H] seen as [E·I, H]
 acc_u   = xq @ uq[E·I, H]^T
@@ -492,8 +493,8 @@ the gate and up products on the host; sim time, not a performance figure.
 
 ### 10.4 Left for G2
 
-- The remaining host dispatch (the ids' extension to i64).
-- The routing of the M rows as one Top-k.
+- The remaining host dispatch (the ids' extension to i64): done in §11.1.
+- The routing of the M rows as one Top-k: done in §11.1.
 
 ```
 SA_D=16 SA_GEMV_PORTS=4 $SA_PY compiler/tests/test_hf_moe.py --model build/llm_cache/granite-3.1-1b-a400m-base \
@@ -505,3 +506,42 @@ SA_D=16 $SA_PY compiler/tests/test_moe_sim.py --bundle build/moe/granite/l2_g1 \
     --model build/llm_cache/granite-3.1-1b-a400m-base --layers 2 --mb 400 --host-reported
 $SA_PY compiler/tests/test_hf_moe.py --model build/llm_cache/granite-3.1-1b-a400m-base --tokens <64 ids> --check-rows
 ```
+
+## 11. G2: the M-row Top-k and the grouping (2027-01-01, in progress)
+
+### 11.1 The routing of a chunk as one Top-k (done)
+
+G1 routed the M rows one at a time: per layer and chunk, 16 router projections,
+16 Top-k exports on the core and 16 softmaxes. Now:
+- **The export** (`QMixtralMoe.route`): one router projection and one Top-k over
+  [M, 32]; the weights still row by row, each row's `[1, k]` softmax as decode's
+  (`_weights`). Over [M, k] with k = 8 < D the device has neither the column
+  `vals[:, :1]` (a load of one element per row) nor a row sum in decode's order,
+  which bit-exactness needs. The max of the scores (`amax`, the same value) was
+  tried: IREE raises `exp(x - max) / sum` into a `linalg.softmax`, run on the
+  host. `SA_MOE_ROUTE_ROWS=1` keeps G1's routing.
+- **FormMoeRegions** takes a sort prefix and a Top-k over 1 to 64 rows. With
+  M > 1 the ids' extension to i64 moves into the Top-k's region: left outside,
+  IREE split it into one scalar dispatch per gathered id, each on the host.
+- **The core.** `sahl-to-sahw` records the rows (`sa.moe.rows`) and an extension
+  of the ids to i64 in the dispatch (`sa.moe.ids64`, no element-wise work); the
+  RISC-V Top-k loops over the rows and writes each id as two words, the id and 0.
+  Decode's Top-k (one row, i32 ids) is unchanged.
+
+The 2-layer prefill now has no dispatch on the host (G1: one, 8 ids extended per
+row), and a chunk's MoE routing is one export on the core in place of 16.
+
+| Check | Result |
+|---|---|
+| Host, Granite's 24 layers (§10.2's rows) | 2,304 rows byte-equal with row by row |
+| Granite's decode function in the export | identical to G1's |
+| 2 layers, `compile_sa.sh --iree-sa-form-moe` | 309 executables, none on the host |
+| `dispatch_check`, T = 16 (`--dirty`), 32, 48 (`--dirty`), 64, `--pos 0` | 309 / 309 at each (the 16-row Top-k against the oracle's) |
+| `test_moe_sim.py --layers 2`, prompts of 24 and 32 tokens | B and C byte-equal |
+| lit, golden | 42 / 42 (`sa_form_moe_regions.mlir` `@torch_sort_prefix_rows`, `sahw_moe_topk_rows.mlir`); 5,353 dispatches identical |
+
+### 11.2 Next: the grouping
+
+The grouping kernel of §4.3 after the Top-k in the same export, and the
+recognition of §4.1's form (`iree-sa-group-moe-rows`), checked against a Python
+grouping before G3 consumes its tables.

@@ -204,6 +204,21 @@ bool Lowerer::applyExpertBases() {
   return true;
 }
 
+// The extension of a Top-k's ids to i64 (M rows, docs/moe_prefill_design.md G2):
+// an element-wise extsi i32 -> i64 of a sahl.topk's indices, written by the core.
+static bool rawTopkIds64(linalg::GenericOp g) {
+  if (g.getNumDpsInputs() != 1 || g.getNumDpsInits() != 1 || g.getNumLoops() != g.getNumParallelLoops() ||
+      !llvm::all_of(g.getIndexingMapsArray(), [](AffineMap m) { return m.isIdentity(); }))
+    return false;
+  Block &b = g.getRegion().front();
+  auto ext = b.getOperations().size() == 2 ? dyn_cast<arith::ExtSIOp>(b.front()) : arith::ExtSIOp();
+  if (!ext || ext.getIn() != b.getArgument(0) || !ext.getIn().getType().isInteger(32) ||
+      !ext.getType().isInteger(64) || b.getTerminator()->getOperand(0) != ext.getResult())
+    return false;
+  return llvm::any_of(g->getBlock()->getOps<sahl::TopkOp>(),
+                      [&](sahl::TopkOp t) { return t.getIndices() == g.getDpsInputs()[0]; });
+}
+
 bool Lowerer::lowerBlock(Block &block) {
   for (Operation &opRef : block) {
     Operation *op = &opRef;
@@ -402,6 +417,8 @@ bool Lowerer::lowerBlock(Block &block) {
       bool rawTopkOutput = false;
       for (auto topk : block.getOps<sahl::TopkOp>())
         rawTopkOutput |= topk.getValues() == s.getSrc() || topk.getIndices() == s.getSrc();
+      for (auto g : block.getOps<linalg::GenericOp>())
+        rawTopkOutput |= rawTopkIds64(g) && g.getDpsInits()[0] == s.getSrc();
       if (rawTopkOutput) continue;
       if (!store(s)) return false;
       continue;
@@ -430,6 +447,7 @@ bool Lowerer::lowerBlock(Block &block) {
       fills[fl.getDpsInits()[0]] = *c;
       continue;
     }
+    if (auto g = dyn_cast<linalg::GenericOp>(op); g && rawTopkIds64(g)) continue;   // (written by the Top-k)
     if (auto g = dyn_cast<linalg::GenericOp>(op)) {
       // an expanded kernel's epilogue: its temps next to its accumulator (that ACC bank first)
       auto pb = g->getAttrOfType<IntegerAttr>("sa.prefer_bank");
@@ -498,6 +516,15 @@ bool Lowerer::lowerBlock(Block &block) {
     if (auto topk = dyn_cast<sahl::TopkOp>(op)) {
       SmallVector<int64_t> addresses;
       Value scoreDdr = topk.getScores(), valuesDdr = topk.getValues(), indicesDdr = topk.getIndices();
+      // the ids extended to i64 in the dispatch (M rows, docs/moe_prefill_design.md
+      // G2): the core writes the i64 ids, the i32 ones only to its local buffer
+      bool ids64 = false;
+      for (auto g : block.getOps<linalg::GenericOp>())
+        if (rawTopkIds64(g) && g.getDpsInputs()[0] == topk.getIndices()) {
+          if (ids64) return fail("Top-k ids extended twice");
+          indicesDdr = g.getDpsInits()[0];
+          ids64 = true;
+        }
       unsigned scoreLoads = 0, valueStores = 0, indexStores = 0;
       for (auto l : block.getOps<sahl::LoadOp>()) {
         if (l.getDst() == topk.getScores()) {
@@ -510,7 +537,8 @@ bool Lowerer::lowerBlock(Block &block) {
           valuesDdr = s.getDst();
           ++valueStores;
         }
-        if (s.getSrc() == topk.getIndices()) {
+        if (s.getSrc() == topk.getIndices() || (ids64 && s.getSrc() == indicesDdr)) {
+          if (ids64 && s.getSrc() == topk.getIndices()) return fail("Top-k ids stored as i32 and i64");
           indicesDdr = s.getDst();
           ++indexStores;
         }
@@ -525,6 +553,16 @@ bool Lowerer::lowerBlock(Block &block) {
         addresses.append({int64_t(base.getBinding()), int64_t(base.getConstant()), int64_t(base.getMul()),
                           int64_t(base.getShift()), int64_t(base.getAdd()), r->off});
       }
+      // rows: decode's 1, a prefill chunk's M (docs/moe_prefill_design.md G2), each
+      // row's scores, values and ids contiguous after the previous row's
+      auto st = cast<MemRefType>(topk.getScores().getType());
+      int64_t rows = st.getRank() == 2 ? st.getDimSize(0) : 1;
+      if (ShapedType::isDynamic(rows) || rows < 1 ||
+          cast<MemRefType>(topk.getValues().getType()).getNumElements() != rows * topk.getK() ||
+          st.getNumElements() != rows * topk.getExperts())
+        return fail("Top-k with rows of other shapes");
+      templ->setAttr("sa.moe.rows", bb.getI64IntegerAttr(rows));
+      if (ids64) templ->setAttr("sa.moe.ids64", bb.getUnitAttr());
       templ->setAttr("sa.moe.raw_topk", bb.getI64IntegerAttr(topk.getExperts()));
       templ->setAttr("sa.moe.top_k", bb.getI64IntegerAttr(topk.getK()));
       templ->setAttr("sa.moe.addresses", bb.getDenseI64ArrayAttr(addresses));

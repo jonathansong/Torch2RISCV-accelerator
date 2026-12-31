@@ -75,11 +75,12 @@ def Sahl_ScatterOp : Sahl_Op<"scatter"> {
 }
 
 def Sahl_TopkOp : Sahl_Op<"topk"> {
-  let summary = "Batch-1 descending Top-k router selection in DDR";
+  let summary = "Descending Top-k router selection in DDR, row by row";
   let description = [{
     An MoE router's selection after bufferization (docs/moe_native_lowering_design.md
-    §16, §23). `scores` is [1, experts] f32; `values` is [1, k] f32 and
-    `indices` is [1, k] i32. The comparator is ordered greater-than, matching
+    §16, §23). `scores` is [rows, experts] f32; `values` is [rows, k] f32 and
+    `indices` is [rows, k] i32: decode's one row, or a prefill chunk's M
+    (docs/moe_prefill_design.md G2), each selected on its own. The comparator is ordered greater-than, matching
     the recognized iree_linalg_ext.topk; equal scores keep the lower ID first.
     This operation only represents raw Top-k values and IDs; it does not
     normalize routing weights or select expert parameter records.
