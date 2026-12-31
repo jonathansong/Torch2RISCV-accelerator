@@ -783,6 +783,16 @@ ROUTER_PAD = 16          # the router's expert axis padded to a multiple of this
 # Top-k routers whose weights are the softmax of the k selected logits (Mixtral's
 # renormalized Top-k probabilities equal it): the semantics QMixtralMoe computes
 MOE_ROUTERS = ("MixtralTopKRouter", "GraniteMoeTopKRouter")
+# prefill rows (M > 1) of a QMixtralMoe: "all" computes every expert for every row,
+# then gathers the k selected ones (docs/moe_prefill_design.md §4.1, G1); "rows" one
+# row at a time with its k experts (the earlier form: a traced graph past 10 GB at
+# Granite's 24 layers); "auto" (the default) "all" when an expert's gating of the
+# chunk, [M, I] f32 with its temporaries, fits the device's accumulator memory
+# (M * I <= MOE_ALL_MAX: Granite's 16 x 512; tiny-mixtral's I = 3584 does not, and
+# its gating would run on the host, not bit-exact), "rows" otherwise. Both forms
+# are bit-exact with decode's per-row form.
+MOE_PREFILL = os.environ.get("SA_MOE_PREFILL", "auto")
+MOE_ALL_MAX = 8192           # elements: an eighth of the ACC's 256 KB in f32
 
 
 class QMixtralMoe(torch.nn.Module):
@@ -792,7 +802,8 @@ class QMixtralMoe(torch.nn.Module):
     Top-k probabilities; Granite MoE's router), and the k selected SwiGLU
     experts, each one row of int8 tables [E, out, in] selected by its id
     (index_select: on the device a dynamic slice of the packed table). Rows
-    (prefill) one at a time, each with its own Top-k. Ties: torch.topk's order
+    (prefill): every expert for every row, then the k selected outputs gathered
+    (MOE_PREFILL "all"), or one row at a time ("rows"; "auto" chooses). Ties: torch.topk's order
     (the device takes the lower id). The fp32 router (router_fp32, not a
     parameter) is kept for the routing analysis (quality_eval.py --moe-routing)."""
     def __init__(self, block):
@@ -842,9 +853,50 @@ class QMixtralMoe(torch.nn.Module):
             y = y + w[:, k:k + 1] * yk
         return y
 
+    def _all(self, x):
+        """M rows x [M, H]: every expert for every row (docs/moe_prefill_design.md
+        §4.1), then each row's k outputs gathered by id and summed in rank order
+        from 0, as _row does. The routing stays row by row. Every (expert, row)
+        element goes through _row's operations: the int32 products, the same f32 scalings, the per-row amax
+        of h; so the result is byte-equal with _row's. The gate and up tables are
+        one contraction each over all experts (the table [E, I, H] as [E·I, H]);
+        their scalings, the gating and the down table one per expert."""
+        M = x.shape[0]
+        E, I, H = self.gq.shape
+        # the routing row by row, as decode's (the device's Top-k takes one row, and its
+        # softmax then runs on the device's SFU as decode's does; G2 takes M rows)
+        routes = [self.route(x[r:r + 1]) for r in range(M)]
+        ids, w = torch.cat([r[1] for r in routes]), torch.cat([r[2] for r in routes])
+        # the gate and up products over all experts: _qlinear's int32 products, its
+        # f32 scalings per expert below (a whole [M, E·I] element-wise operation
+        # overflows the device's accumulator memory; per expert, the scalings, the
+        # gating and h's amax fuse into one operation of [M, I])
+        xq, s_x = _quant_act(x)
+        rows = xq.to(torch.int32)
+        acc_g = torch.matmul(rows, self.gq.reshape(E * I, H).to(torch.int32).t())     # [M, E·I]
+        acc_u = torch.matmul(rows, self.uq.reshape(E * I, H).to(torch.int32).t())
+        ys = []
+        for e in range(E):
+            sl = slice(e * I, (e + 1) * I)
+            g = (acc_g[:, sl].to(torch.float32) * self.gs[e]) * s_x
+            u = (acc_u[:, sl].to(torch.float32) * self.us[e]) * s_x
+            ys.append(_qlinear(self.act_fn(g) * u, self.dq[e], self.ds[e]))
+        y_all = torch.stack(ys, dim=1)                                 # [M, E, H]
+        out = []
+        for r in range(M):
+            y = 0
+            for k in range(self.k):
+                y = y + w[r:r + 1, k:k + 1] * torch.index_select(y_all[r], 0, ids[r, k:k + 1])
+            out.append(y)
+        return torch.cat(out)
+
     def forward(self, hidden_states):
         shape = hidden_states.shape
         rows = hidden_states.reshape(-1, shape[-1])
+        M, I = rows.shape[0], self.gq.shape[1]
+        form = MOE_PREFILL if MOE_PREFILL != "auto" else ("all" if M * I <= MOE_ALL_MAX else "rows")
+        if M > 1 and form == "all" and "act" not in SA_FP32:     # (act: _qlinear's fp32 form)
+            return self._all(rows).reshape(shape)
         out = [self._row(rows[r:r + 1]) for r in range(rows.shape[0])]
         return (out[0] if len(out) == 1 else torch.cat(out)).reshape(shape)
 

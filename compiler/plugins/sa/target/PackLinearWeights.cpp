@@ -204,10 +204,33 @@ static LogicalResult rewriteExpertGather(RewriterBase &rewriter, linalg::Generic
   return success();
 }
 
-// W = extract_slice T[id, 0, 0] [1, N, K] (rank-reduced) of a constant int8
-// table T [E, N, K]: (T, the offsets); null otherwise.
+// A collapse_shape [A, B, C] -> [A * B, C] (reassociation {0, 1}, {2}): its source; null otherwise.
+static Value collapsedFirstTwo(Value w) {
+  auto cs = w.getDefiningOp<tensor::CollapseShapeOp>();
+  if (!cs) return {};
+  auto r = cs.getReassociationIndices();
+  if (r.size() != 2 || r[0] != ReassociationIndices{0, 1} || r[1] != ReassociationIndices{2}) return {};
+  return cs.getSrc();
+}
+
+// W = extract_slice T[id, 0, 0] [1, N, K] (rank-reduced, or [1, N, K] collapsed to
+// [N, K]: a static expert, T[e] of MoE prefill's per-expert down projections,
+// docs/moe_prefill_design.md §4.1) of a constant int8 table T [E, N, K]: (T,
+// the offsets); null otherwise.
 static std::pair<Value, SmallVector<OpFoldResult>> expertSlice(Value w) {
   auto sl = w.getDefiningOp<tensor::ExtractSliceOp>();
+  if (Value src = collapsedFirstTwo(w)) {
+    sl = src.getDefiningOp<tensor::ExtractSliceOp>();
+    auto st = sl ? dyn_cast<RankedTensorType>(sl.getType()) : RankedTensorType();
+    auto tt = sl ? dyn_cast<RankedTensorType>(sl.getSource().getType()) : RankedTensorType();
+    if (!st || !tt || st.getRank() != 3 || tt.getRank() != 3 || st.getDimSize(0) != 1 ||
+        st.getShape().drop_front() != tt.getShape().drop_front() || !sl.hasUnitStride() ||
+        !isConstantWeight(sl.getSource()))
+      return {};
+    auto offs = sl.getMixedOffsets();
+    if (!isConstantIntValue(offs[1], 0) || !isConstantIntValue(offs[2], 0)) return {};
+    return {sl.getSource(), SmallVector<OpFoldResult>(offs)};
+  }
   if (!sl) return {};
   auto tType = dyn_cast<RankedTensorType>(sl.getSource().getType());
   auto wType = cast<RankedTensorType>(w.getType());
@@ -221,9 +244,29 @@ static std::pair<Value, SmallVector<OpFoldResult>> expertSlice(Value w) {
   return {sl.getSource(), SmallVector<OpFoldResult>(offs)};
 }
 
-// The packed weights of a linear layer over W: pack(W), or for an expert slice
-// of T, the same slice of pack(T) along N: Tp[id, 0, 0, 0] [1, N/D, K, D].
+// W = a constant int8 table T [E, N, K] seen whole as [E * N, K] (MoE prefill's
+// gate / up over all experts, docs/moe_prefill_design.md §4.1), N a multiple of
+// D: T; null otherwise.
+static Value wholeTable(Value w, int64_t d) {
+  Value t = collapsedFirstTwo(w);
+  auto tt = t ? dyn_cast<RankedTensorType>(t.getType()) : RankedTensorType();
+  if (!tt || !tt.hasStaticShape() || tt.getRank() != 3 || tt.getDimSize(1) % d || !isConstantWeight(t)) return {};
+  return t;
+}
+
+// The packed weights of a linear layer over W: pack(W); for an expert slice of
+// T, the same slice of pack(T) along N: Tp[id, 0, 0, 0] [1, N/D, K, D]; for the
+// whole table T seen as [E * N, K], pack(T) [E, N/D, K, D] seen as [E * N/D, K, D]
+// (the same bytes: N a multiple of D). The expert forms share T's packed copy
+// with decode's slices of it.
 static Value packedWeights(RewriterBase &rewriter, Value w, int64_t d, llvm::MapVector<Value, Value> &packs) {
+  if (Value t = wholeTable(w, d)) {
+    Value tp = packOf(rewriter, t, d, packs, /*dim=*/1);
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointAfter(tp.getDefiningOp());
+    SmallVector<ReassociationIndices> r = {{0, 1}, {2}, {3}};
+    return tensor::CollapseShapeOp::create(rewriter, w.getLoc(), tp, r).getResult();
+  }
   auto [table, offs] = expertSlice(w);
   if (!table) return packOf(rewriter, w, d, packs);
   Value tp = packOf(rewriter, table, d, packs, /*dim=*/1);
@@ -341,7 +384,8 @@ static LogicalResult rewriteMatmul(RewriterBase &rewriter, linalg::MatmulOp mm, 
   auto wType = dyn_cast<RankedTensorType>(w.getType());
   auto outType = dyn_cast<RankedTensorType>(init.getType());
   if (!wType || !outType || !wType.hasStaticShape() || !outType.hasStaticShape() ||
-      !wType.getElementType().isInteger(8) || !(isConstantWeight(w) || expertSlice(w).first) || !isZeroFill(init))
+      !wType.getElementType().isInteger(8) || !(isConstantWeight(w) || expertSlice(w).first || wholeTable(w, d)) ||
+      !isZeroFill(init))
     return failure();
   if (auto xe = x.getDefiningOp<linalg::GenericOp>(); xe && isExtsiGeneric(xe))
     x = xe.getDpsInputs()[0];

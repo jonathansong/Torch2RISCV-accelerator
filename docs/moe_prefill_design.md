@@ -1,7 +1,7 @@
 # MoE prefill: a chunk's rows grouped by expert
 
-Status (2026-12-31): design; G0 done (§9: passes, on the condition that a pair's
-per-row VE work goes in one command per two rows). Supersedes the M6 section of
+Status (2027-01-01): design; G0 done (§9: passes, on the condition that a pair's
+per-row VE work goes in one command per two rows); G1 done (§10). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
 it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
@@ -134,16 +134,21 @@ This design changes no hardware, but the numbers say where MoE prefill is bound.
 
 ### 4.1 The export: all experts, then a gather
 
-For M > 1 rows (prefill), `QMixtralMoe.forward` computes:
+For M > 1 rows (prefill), `QMixtralMoe.forward` computes (`QMixtralMoe._all`,
+`hf_generic.MOE_PREFILL`, `SA_MOE_PREFILL`: `all`, `rows` for the earlier
+row-by-row form, or `auto`, the default, which takes `all` when M · I ≤ 8192,
+§10.1):
 
 ```
-xq, xs  = quant(x)                       # [M, H] int8, [M] f32: once, shared with the router
-ids, w  = route(xq, xs)                  # [M, k], per row as decode
-g_all   = qlinear(xq, gq, gs)            # [E, M, I]: the whole table [E, I, H], no index_select
-u_all   = qlinear(xq, uq, us)            # [E, M, I]
-h_all   = quant(act(g_all) * u_all)      # per (e, row): amax over I, int8
-y_all   = qlinear(h_all, dq, ds)         # [E, M, H]
-y[r]    = sum_j w[r, j] * y_all[ids[r, j], r]   # in rank order j = 0 .. k-1, from 0, as decode
+ids, w  = route(x[r]) for each row r     # [M, k]: one row at a time, as decode (§10.1)
+xq, xs  = quant(x)                       # [M, H] int8, [M] f32
+acc_g   = xq @ gq[E·I, H]^T              # [M, E·I] int32: the whole table [E, I, H] seen as [E·I, H]
+acc_u   = xq @ uq[E·I, H]^T
+for e:                                   # per expert, [M, I] (§10.1)
+  g_e   = (acc_g[:, e] * gs[e]) * xs     # qlinear's scalings
+  u_e   = (acc_u[:, e] * us[e]) * xs
+  y_e   = qlinear(act(g_e) * u_e, dq[e], ds[e])   # h quantized per row (amax over I), [M, H]
+y[r]    = sum_j w[r, j] * y_all[r, ids[r, j]]     # in rank order j = 0 .. k-1, from 0, as decode
 ```
 
 - **Bit-exact with decode.**
@@ -161,7 +166,7 @@ y[r]    = sum_j w[r, j] * y_all[ids[r, j], r]   # in rank order j = 0 .. k-1, fr
   K1–K3 and golden stay as they are.
 - **The fallback is correct.** A compiler that does not recognize the form
   computes every expert for every row: 3.1M cycles per layer on the array (§3.2),
-  slower but bit-exact.
+  slower but bit-exact (§10.2).
 
 ### 4.2 The compiler: recognize and rewrite (Flow)
 
@@ -310,7 +315,7 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 | Stage | Content | Acceptance |
 |---|---|---|
 | **G0** (done, §9) | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
-| **G1** | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
+| **G1** (done, §10) | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
 | **G2** | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
 | **G3** | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
 | **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
@@ -423,4 +428,80 @@ $SA_PY compiler/tests/moe_prefill_whatif.py routing --model build/llm_cache/gran
 $SA_PY compiler/tests/moe_prefill_whatif.py stats build/moe/prefill_g0/routes_fp32.npz --per-layer --first
 $SA_PY compiler/tests/moe_prefill_whatif.py model --trace build/perfmodel/granite_l2_fused.trace \
     --cal build/perfmodel/qwen3g_cal.json --routes build/moe/prefill_g0/routes_fp32.npz
+```
+
+## 10. G1: the export's all-experts form (2027-01-01)
+
+### 10.1 The form
+
+`QMixtralMoe._all` (`hf_generic.py`) as §4.1 now shows it. Two changes from the
+first sketch, each forced by the fallback's compilation:
+- **The routing row by row.** A Top-k over the [16, 32] scores of all rows is a
+  sort the device does not take (its Top-k code takes one row). It ran on the host,
+  and so did the softmax of the k values after it, with the host's exact exp and
+  division: B differed. Row by row, each row's Top-k and softmax are decode's.
+  The M-row Top-k remains G2's.
+- **The scalings, the gating and h per expert.** IREE fused the dequantization
+  of acc_u, the SiLU and the product with u into one [16, 16384] element-wise
+  dispatch: it does not fit the ACC (`ACC full`) and ran on the host, its exp and
+  division again the host's. Per expert, they fuse with h's amax into one
+  [16, 512] dispatch on the device.
+- **Only where an expert's gating fits.** The per-expert gating of a chunk,
+  [M, I] f32 with its temporaries, must fit the ACC (256 KB). tiny-mixtral's
+  I = 3584 does not ([16, 3584] alone is 229 KB): its gating went to the host
+  again and B differed. `auto` therefore takes `all` when M · I ≤ 8192 (Granite:
+  16 × 512) and the row-by-row form otherwise, which traces small at E = 8,
+  Top-2. G2's rewrite replaces both.
+
+### 10.2 The checks
+
+| Check | Result |
+|---|---|
+| Host, synthetic Mixtral: the all-experts form against row by row | byte-equal (`test_hf_moe.py`, `check_rows`) |
+| Host, Granite's 24 layers, on each layer's own hidden states (64 WikiText-2 tokens) and random rows | 2,304 rows byte-equal (`test_hf_moe.py --check-rows`) |
+| The 24-layer export, `--prefill 16 --max-len 2048 --kv-channel k` | traced and saved in 496 s, peak RSS 8.16 GB (whole process, the KV scales from `build/kv_scales`); `qllama.mlir` 71.6 MB (`build/moe/granite/granite24q_p16`). Row by row it exceeded 10 GB |
+| 2 layers, `compile_sa.sh --iree-sa-form-moe` | 308 executables, 1 on the host (an extension of 8 ids from i32 to i64) |
+| `dispatch_check`, T = 16 (`--dirty`), 32, 48 (`--dirty`), 64, `--pos 0` | 308 / 308 at each |
+| `test_moe_sim.py --layers 2`, prompts of 24 and 32 tokens | B (prefill ≡ decode) and C (plan A ≡ lists) byte-equal |
+| tiny-mixtral under `auto` (the row-by-row form), `test_moe_sim.py` | B and C byte-equal, 183 executables, none on the host |
+| Granite's 2-layer export under `auto` | identical to the `all` export checked above |
+| lit, golden | 41 / 41; 5,353 dispatches identical |
+
+On the sim the prefill of 24 tokens (2 chunks) takes 8.4 s, against 59.9 s with
+the gate and up products on the host; sim time, not a performance figure.
+
+### 10.3 What the compiler needed
+
+- **Each gather its own index** (`SahlLowerGeneric.cpp`). IREE fused a row's k
+  gathers into one dispatch: one generic whose body reads `y_all[r]` at k
+  different i64 inputs. The lowering read every gather's index from one scalar
+  input, the last one, and wrote wrong rows with no error. Each gather now
+  takes the scalar its indices are computed from, and indices from two scalars
+  are refused. Lit: `sahl_gather.mlir`, `@two_rows`.
+- **The expert forms of a table** (`PackLinearWeights.cpp`). A linear layer of M
+  rows over the whole table seen as [E·N, K], or over a static expert T[e] (a
+  [1, N, K] slice collapsed), was not recognized: the int32 products stayed in
+  i64 on the host. Both now read T's one packed copy `T$packed` [E, N/D, K, D],
+  collapsed to [E·N/D, K, D] or sliced at e, the copy decode's slices share: no
+  second copy (the 2-layer `sa_packed.irpa`, 157.7 MB, is 0.2 MB over the
+  row-by-row build `l2_v314`'s). Lit:
+  `sa_pack_expert_weights.mlir`, `@all_experts`.
+- **The test tools.** `oracle.py` executes `linalg.matmul` over integers (a
+  plain or a transposed B); `dispatch_check.py --ids` also fills a generic's
+  input read from ids [rows, k] when its body gathers at it.
+
+### 10.4 Left for G2
+
+- The remaining host dispatch (the ids' extension to i64).
+- The routing of the M rows as one Top-k.
+
+```
+SA_D=16 SA_GEMV_PORTS=4 $SA_PY compiler/tests/test_hf_moe.py --model build/llm_cache/granite-3.1-1b-a400m-base \
+    --layers 2 --export build/moe/granite/l2_g1
+SA_D=16 SA_GEMV_PORTS=4 SA_COMPILE_FLAGS="--iree-sa-form-moe --iree-sa-emit-riscv=build/moe/granite/l2_g1/rv_ll \
+    --iree-hal-dump-executable-binaries-to=build/moe/granite/l2_g1/sa_binaries" compiler/scripts/compile_sa.sh build/moe/granite/l2_g1
+$SA_PY compiler/tests/rv_image.py build/moe/granite/l2_g1/rv_ll --out build/moe/granite/l2_g1/rv
+SA_D=16 $SA_PY compiler/tests/test_moe_sim.py --bundle build/moe/granite/l2_g1 \
+    --model build/llm_cache/granite-3.1-1b-a400m-base --layers 2 --mb 400 --host-reported
+$SA_PY compiler/tests/test_hf_moe.py --model build/llm_cache/granite-3.1-1b-a400m-base --tokens <64 ids> --check-rows
 ```

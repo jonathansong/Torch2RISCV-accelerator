@@ -577,6 +577,20 @@ class Interp:
         acc = np.einsum("bij,bjk->bik", np.asarray(a.arr, np.int64), np.asarray(b.arr, np.int64))
         self.set(op.results[0], T(wrap(acc + np.asarray(c.arr, np.int64), c.et), c.et))
 
+    def op_linalg_matmul(self, op):
+        """C += A B over integers (wrapped to C's type): B as [K, N], or [N, K]
+        with the transposed maps (d1, d2) of a matmul with indexing_maps"""
+        a, b, c = (self.val(o) for o in op.operands)
+        text = str(op).split(" ins(")[0]
+        bt = "affine_map<(d0, d1, d2) -> (d1, d2)>" in text
+        if "indexing_maps" in text and not (bt and "affine_map<(d0, d1, d2) -> (d0, d2)>" in text):
+            raise NotImplementedError("oracle: linalg.matmul with other indexing maps")
+        if not all(isinstance(x.et, str) and x.et.startswith("i") for x in (a, b, c)):
+            raise NotImplementedError("oracle: linalg.matmul of non-integers")
+        A, B = np.asarray(a.arr, np.int64), np.asarray(b.arr, np.int64)
+        acc = A @ (B.T if bt else B)
+        self.set(op.results[0], T(wrap(acc + np.asarray(c.arr, np.int64), c.et), c.et))
+
     def op_iree_linalg_ext_scatter(self, op):
         upd, idx, orig = (self.val(o) for o in op.operands)
         out = np.array(orig.arr, copy=True)

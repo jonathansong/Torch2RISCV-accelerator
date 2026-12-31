@@ -15,7 +15,8 @@ values (util.assume.int); dynamic lengths (workload ordinals) take --t;
 fp32 data is normal(0, 1), int8 / int32 data int8-valued, i64 scalars
 (token, position, row) --t - 3 (rows partly masked), i64 vectors distinct values
 ending at --t - 3. With --ids, a binding read as indices (tensor.extract +
-index_cast: an MoE Top-2's expert ids, docs/moe_native_lowering_design.md §6)
+index_cast, or a generic's input cast to an index in its body: an MoE Top-k's
+expert ids, docs/moe_native_lowering_design.md §6)
 holds those values, repeated. An export with RISC-V code only (the MoE Top-2)
 runs its host build from --rv DIR (compiler/tests/rv_image.py's rvcode_host.so,
 the functional simulator executing its commands, loads and stores).
@@ -122,7 +123,7 @@ def binding_regions(func, interp):
         # (ops on loaded data are not run: e.g. a position read from a tensor
         # and its normalization, the packed V cache's store offset)
         if op.name not in ("iree_tensor_ext.dispatch.tensor.load", "iree_tensor_ext.dispatch.tensor.store",
-                           "linalg.generic", "linalg.fill", "linalg.batch_matmul", "tensor.empty",
+                           "linalg.generic", "linalg.fill", "linalg.batch_matmul", "linalg.matmul", "tensor.empty",
                            "iree_linalg_ext.scatter", "func.return") and all(v in interp.env for v in op.operands):
             interp.run_op(op)
         if op.name == "hal.interface.binding.subspan":
@@ -190,6 +191,19 @@ def index_subspans(func):
         if op.name == "tensor.extract" and op.operands[0] in loads and \
                 any(u.owner.name == "arith.index_cast" for u in op.results[0].uses):
             out.append(loads[op.operands[0]])
+        # (an input of a generic whose block argument, cast to an index, indexes a
+        # tensor.extract in the body, loaded from ids [rows, k] (k = len(--ids)): a
+        # row gathered at each Top-k id, MoE prefill's k outputs per row,
+        # docs/moe_prefill_design.md G1; prefill's positions [M] gather the same way)
+        if op.name == "linalg.generic" and IDS:
+            args = op.regions[0].blocks[0].arguments
+            for i, v in enumerate(op.operands):
+                m = re.search(r"tensor<(\d+)x(\d+)xi(?:32|64)>>", str(loads[v].type)) if v in loads else None
+                if m and int(m.group(2)) == len(IDS) and i < len(args) and any(
+                        u.owner.name == "arith.index_cast" and
+                        any(w.owner.name == "tensor.extract" for w in u.owner.results[0].uses)
+                        for u in args[i].uses):
+                    out.append(loads[v])
     return out
 
 

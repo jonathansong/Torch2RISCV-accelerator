@@ -321,7 +321,6 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
 
   Block &body = g.getRegion().front();
   llvm::DenseMap<Value, Val> vals;
-  int scalarArgNo = -1;
   // inputs
   for (int i = 0; i < nin; ++i) {
     Value in = g.getDpsInputs()[i];
@@ -345,7 +344,6 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
       if (mt.getRank() != 0 || !ddrRoot(in)) return fail("i64 input other than a scalar in DDR");
       v.kind = Val::ScalarArg;
       v.arg = i;
-      scalarArgNo = i;
       vals[body.getArgument(i)] = v;
       continue;
     }
@@ -457,11 +455,36 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
   // here against the iteration space this lowering uses)
   auto domain = points(ranges);
   if (domain.size() > 65536) domain.clear();          // (prefill: M rows of a table)
+  // the i64 scalar input a gather's indices are computed from: each gather its
+  // own (a fused dispatch gathers several rows, each at its own index: MoE
+  // prefill's k outputs of a row, docs/moe_prefill_design.md G1); -1 if none,
+  // -2 if more than one (gatherForm evaluates every scalar at one value)
+  auto gatherArg = [&](sahl::GatherOp ga) {
+    int arg = -1;
+    llvm::SmallPtrSet<Value, 16> seen;
+    std::function<void(Value)> walk = [&](Value v) {
+      if (!seen.insert(v).second || arg == -2) return;
+      if (auto ba = dyn_cast<BlockArgument>(v)) {
+        if (ba.getOwner() != &body) return;
+        auto it = vals.find(ba);
+        if (it == vals.end() || it->second.kind != Val::ScalarArg) return;
+        int a = it->second.arg;
+        arg = (arg == -1 || arg == a) ? a : -2;
+        return;
+      }
+      if (Operation *o = v.getDefiningOp(); o && o->getBlock() == &body)
+        for (Value x : o->getOperands()) walk(x);
+    };
+    for (Value iv : ga.getIndices()) walk(iv);
+    return arg;
+  };
   for (sahl::GatherOp ga : body.getOps<sahl::GatherOp>()) {
     Value t = ga.getSource();
     auto mt = cast<MemRefType>(t.getType());
     SmallVector<SmallVector<int64_t>> dom = nloops ? domain : SmallVector<SmallVector<int64_t>>{{}};
-    GatherForm gf = gatherForm(ga, dom, nloops, scalarArgNo >= 0, d, g.getNumLoops());
+    const int argNo = gatherArg(ga);
+    if (argNo == -2) return fail("gather indices from more than one i64 scalar");
+    GatherForm gf = gatherForm(ga, dom, nloops, argNo >= 0, d, g.getNumLoops());
     if (gf.kind.empty()) return fail(gf.why);
     if (gf.kind != ga.getKind()) return fail("gather: sa-to-sahl chose " + ga.getKind().str() + ", the lowering " + gf.kind);
     Type et = mt.getElementType();
@@ -470,7 +493,7 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
     if (!vt) return fail("gather element type");
     Val e;
     if (gf.kind == "packed") {
-      auto pe = packedRowGather(g, ga, int64_t(dom.size()), scalarArgNo);
+      auto pe = packedRowGather(g, ga, int64_t(dom.size()), argNo);
       if (!pe) return false;
       vals[ga.getResult()] = *pe;
       skip.push_back(ga);
@@ -478,7 +501,7 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
     }
     if (gf.kind == "row" || gf.kind == "scalar") {
       const int64_t C = gf.rowElems;
-      auto sym = ddrOf(g.getDpsInputs()[scalarArgNo]);
+      auto sym = ddrOf(g.getDpsInputs()[argNo]);
       auto src = ddrOf(t);
       if (!sym || !src) return fail("gather through buffers not in DDR");
       Value p = privateParam();

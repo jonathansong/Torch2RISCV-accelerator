@@ -4,14 +4,18 @@
 
   synthetic (default): a random 2-layer Mixtral (E=4, H=64, I=128):
     - block: Top-2 ids equal to HF's where the routing is clear (2nd vs 3rd
-      logit apart), output within the W8A8 error, rows (prefill) = row by row;
+      logit apart), output within the W8A8 error; rows (prefill): the
+      all-experts form byte-equal with row by row (check_rows);
     - export (hf_generic.export, decode + a 16-token prefill): no softmax op,
       the Top-2 over the padded [1, 16] scores (no sliced scores);
   --model DIR: a Mixtral-style checkpoint (build/llm_cache/TitanML-tiny-mixtral;
     Granite MoE: --layers 2 of build/llm_cache/granite-3.1-1b-a400m-base):
     decode of --tokens on the host, the W8A8 model (SaDecoder: int8 KV cache,
     sa attention, QLinear, QMixtralMoe) against HF fp32: the top token, and
-    every layer's expert ids where HF's routing is clear (check_model).
+    every layer's expert ids where HF's routing is clear (check_model);
+    --check-rows: each layer's prefill form (all experts, then the gather)
+    byte-equal with row by row, on the layer's own hidden states (HF fp32 on
+    --tokens) and on random rows (docs/moe_prefill_design.md G1).
 
   --model DIR --export OUT: also export that W8A8 model (decode + a 16-token
     prefill) to OUT for compile_sa.sh, the KV scales calibrated on --tokens.
@@ -100,13 +104,60 @@ def check_block():
                 agree += sorted(ids[0].tolist()) == sorted(want.tolist())
                 y, ref = q(xr[None]), block(xr[None])
                 errs.append(float((y - ref).norm() / ref.norm()))
-        rows = x[:4].reshape(1, 4, -1)
-        by_row = torch.cat([q(x[r][None]) for r in range(4)], dim=1)
-        assert torch.equal(q(rows), by_row), "rows not computed one at a time"
+        check_rows(q, x[:, 0], "synthetic block 0")
     print(f"block: ids agree with HF on {agree}/{clear} clearly routed rows, "
           f"output rel L2 vs HF fp32 mean {np.mean(errs):.4f} max {np.max(errs):.4f}")
     assert clear >= 32 and agree == clear, "Top-2 ids differ from HF's"
     assert np.max(errs) < 0.08, "W8A8 output error beyond 8%"
+
+
+def rows_forms(q, x):
+    """(all experts then the gather, row by row) of rows x [M, H]"""
+    saved = hg.MOE_PREFILL
+    try:
+        out = []
+        for form in ("all", "rows"):
+            hg.MOE_PREFILL = form
+            out.append(q(x[None])[0])
+        return out
+    finally:
+        hg.MOE_PREFILL = saved
+
+
+def check_rows(q, x, what, chunk=16):
+    """The prefill form against row by row, byte for byte, on chunks of rows of x [N, H]."""
+    n = 0
+    for c in range(0, x.shape[0] - 1, chunk):
+        a, b = rows_forms(q, x[c:c + chunk])
+        assert a.dtype == b.dtype == torch.float32 and a.shape == b.shape
+        if not np.array_equal(a.numpy().view(np.int32), b.numpy().view(np.int32)):
+            bad = int((a.numpy().view(np.int32) != b.numpy().view(np.int32)).sum())
+            raise AssertionError(f"{what}: rows {c}..: the all-experts form differs from row by row in {bad} values")
+        n += a.shape[0]
+    return n
+
+
+def check_model_rows(model_dir, tokens, layers=None, chunk=16, seed=0):
+    """--check-rows: each MoE layer's QMixtralMoe, prefill form against row by row
+    (byte-equal), on its own inputs from HF fp32 on the tokens, and on random rows
+    of the same RMS."""
+    m = hg.hf_model(model_dir, layers)
+    blocks = [moe_block(layer) for layer in m.model.layers]
+    seen = {}
+    hooks = [b.register_forward_pre_hook(lambda mod, a, i=i: seen.__setitem__(i, a[0].detach().reshape(-1, a[0].shape[-1])))
+             for i, b in enumerate(blocks)]
+    m(torch.tensor([tokens]))
+    for h in hooks:
+        h.remove()
+    torch.manual_seed(seed)
+    total = 0
+    for i, b in enumerate(blocks):
+        q = hg.QMixtralMoe(b)
+        x = seen[i].float()
+        total += check_rows(q, x, f"layer {i}", chunk)
+        r = torch.randn(2 * chunk, x.shape[1]) * x.pow(2).mean().sqrt()
+        total += check_rows(q, r, f"layer {i} (random)", chunk)
+    print(f"rows: {len(blocks)} layers, {total} rows in chunks of {chunk}: the all-experts form byte-equal with row by row")
 
 
 def check_export(out):
@@ -122,7 +173,8 @@ def check_export(out):
     shapes = sorted({re.search(r": !torch\.vtensor<\[([0-9,]+)\],f32>", line).group(1) for line in sorts})
     print(f"export: {mlir}: softmax ops {softmax}, Top-2 ops {len(sorts)} over f32 {shapes}")
     assert softmax == 0, "a softmax op left (linalg.softmax: host)"
-    # decode: 2 layers x 1 row; prefill / prefill_kv: 2 layers x 16 rows each
+    # decode: 2 layers x 1 row; prefill / prefill_kv: 2 layers x 16 rows each (the
+    # routing row by row in both prefill forms)
     assert len(sorts) == 2 * (1 + 16 + 16), f"expected one Top-2 per layer and row, got {len(sorts)}"
     assert shapes == [f"1,{hg.ROUTER_PAD}"], f"Top-2 not over the padded scores: {shapes}"
 
@@ -222,10 +274,14 @@ def main():
     ap.add_argument("--hf-reported", action="store_true", help="--model: report the top tokens and expert ids "
                     "against HF fp32, do not check them (a trained model's W8A8 error, e.g. Granite's 24 layers)")
     ap.add_argument("--export", help="the export's directory (synthetic: default a temporary one)")
+    ap.add_argument("--check-rows", action="store_true", help="--model: only the prefill form against row by row")
     args = ap.parse_args()
     torch.set_grad_enabled(False)
     if args.model:
         tokens = [int(t) for t in args.tokens.split(",")]
+        if args.check_rows:
+            check_model_rows(args.model, tokens, layers=args.layers)
+            return
         if not args.export_only:
             check_model(args.model, tokens, layers=args.layers, hf_reported=args.hf_reported)
             gc.collect()           # (the check's fp32 models before the export's)
