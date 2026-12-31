@@ -1,6 +1,7 @@
 # MoE prefill: a chunk's rows grouped by expert
 
-Status (2026-12-31): design. Supersedes the M6 section of
+Status (2026-12-31): design; G0 done (§9: passes, on the condition that a pair's
+per-row VE work goes in one command per two rows). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
 it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
@@ -94,8 +95,8 @@ weight stream per layer comes to:
   today's per-row GEMVs.
 - Grouping on the GEMV unit halves the stream: each expert's rows go in pairs. An
   odd group costs half a pair more, and the 32 experts add 8 pairs on average.
-- Real routing is skewed. Fewer, larger groups make fewer odd groups, which helps;
-  G0 measures it (§6).
+- Real routing is skewed: fewer experts per chunk, but as many odd groups. Granite's
+  own routing gives P = 71.3 at M = 16, against 72.0 uniform (§9.1).
 
 ### 3.3 The estimate
 
@@ -308,10 +309,10 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 
 | Stage | Content | Acceptance |
 |---|---|---|
-| **G0** | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
+| **G0** (done, §9) | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
 | **G1** | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
 | **G2** | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
-| **G3** | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs, combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
+| **G3** | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
 | **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
 | **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
 
@@ -320,10 +321,10 @@ before any compiler work. Effort: 2–3 weeks.
 
 ## 7. Risks and open questions
 
-- **The pair's VE work.** With two rows, `decode2`'s Linear epilogues took 2.2× the
-  VE time (`multirow_gemv_design.md`), and LD and VE together set the time. If a
-  pair is VE-bound, it costs more than 21k cycles. G0 models it; the epilogue's
-  VE commands for both rows as one is the known remedy.
+- **The pair's VE work.** Measured in G0 (§9.2): with each VE command issued once
+  per row, a pair costs 23.6k cycles and the MoE 0.62× the per-row form, over the
+  0.6× bound; with one command over both rows, 19.8k and 0.53×. The row-merged
+  epilogue is therefore part of G3, not an option.
 - **The Top-k on the core.** 16 rows at about 8.5k cycles each is about 0.14M per
   layer, 10% of the grouped MoE. Device Top-k (`future_work.md` §5) would remove it.
 - **The skipped tail** (§4.5): the stub and the zeroed record must make the dead
@@ -353,4 +354,73 @@ compiler/scripts/moe_granite_l2_trace.sh     # build/moe/granite/l2_v314, build/
 ```
 
 The routing statistics of §3.2 are uniform draws (numpy, seed 0, 4,000 chunks);
-G0 replaces them with Granite's own routing.
+§9 replaces them with Granite's own routing.
+
+## 9. G0: the routing and the pair schedule (2026-12-31)
+
+`compiler/tests/moe_prefill_whatif.py`: `routing` records each layer's Top-8 per
+position (`quality_eval.py`'s variants, teacher-forced on WikiText-2 test, windows
+of 256), `stats` counts the pairs per chunk, `model` rebuilds K2's fused decode
+layer as pairs in the performance model.
+
+### 9.1 Granite's routing
+
+fp32, 16,384 tokens (64 windows × 24 layers × 16 chunks = 24,576 layer-chunks of
+16 rows). W8A8 on 4,096 tokens gives the same numbers to 0.1 (97.8% of its experts
+in common with fp32's).
+
+| Chunk M | P mean | p10 / p50 / p90 | min / max | Experts touched | Odd groups | Uniform P | Floor M·k / 2 |
+|---:|---:|---|---|---:|---:|---:|---:|
+| 16 | **71.3** | 69 / 71 / 73 | 65 / 77 | 27.4 | 14.5 | 72.0 | 64 |
+| 32 | 135.6 | 134 / 136 / 137 | 130 / 141 | 29.8 | 15.3 | 136.0 | 128 |
+| 64 | 263.8 | 262 / 264 / 266 | 258 / 269 | 31.0 | 15.6 | 264.0 | 256 |
+| 128 | 519.9 | 518 / 520 / 522 | 515 / 525 | 31.6 | 15.7 | 520.0 | 512 |
+
+- **Skew does not help the pairs.** A chunk touches 27.4 experts instead of 31.7,
+  but the odd groups stay at about E / 2, and they are what P adds over the floor.
+- **Uniform across layers.** Per layer, P is 70.2 (layer 1) to 71.8 (layer 0), and
+  the first chunk of a prompt (71.6) is like the others (71.2).
+- **P_max = 80** (§4.4) covers every chunk observed (max 77).
+
+### 9.2 A pair in the model
+
+From `build/perfmodel/granite_l2_fused.trace` (K2), with `qwen3g_cal.json` and 8
+ports. The fused layer's 8 experts are rebuilt as 8 pairs: the GEMV commands with
+MR = 2, x and the per-row scalars loaded for two rows, the VE work for two rows; the
+weight-scale loads stay once.
+
+| One fused layer's dispatch | Cycles | Per expert or pair | LD busy | VE busy |
+|---|---:|---:|---:|---:|
+| K2, one row | 139,843 | 17.5k | 133.3k | 63.2k |
+| pairs, VE once per row (each command twice) | 188,771 | 23.6k | 138.6k | 126.4k |
+| **pairs, one VE command over both rows** | **158,681** | **19.8k** | 138.6k | 94.7k |
+
+Half of the layer's VE time is the fixed cost of its 1,113 commands (31.8k of
+63.2k cycles; each covers 1 to 16 groups). Issued per row, the VE work nearly fills
+the LD engine's time; merged, it stays hidden. The VE's operand modes already have
+what the merged form needs, with the two rows' outputs contiguous in the ACC (the
+GEMV's row pitch, `multirow_gemv_design.md` §4.7):
+- a per-channel vector repeated per row (`mo = 1`, the period);
+- a per-row scalar (`mo = 2`);
+- a per-row reduction (`rowlen`, the amax).
+
+### 9.3 Per layer and chunk of 16
+
+With P = 71.3 and the overheads of §3.3 (the core's Top-k of 16 rows and the
+grouping 0.156M, the gather and the combine about 0.02M):
+
+| Form | Grouped MoE per layer | Against the per-row 3.01M | 24 layers with the rest | tok/s |
+|---|---:|---:|---:|---:|
+| VE once per row | 1.86M (p90 1.90M) | 0.62× | 64.3M | 24.9 |
+| **One VE command over both rows** | **1.59M** (p90 1.63M) | **0.53×** | **57.9M** | **27.7** |
+
+The bound of §6 (0.6×) is met by the row-merged form only; break-even is 22.8k
+cycles per pair. G1 follows; G3 includes the merged epilogue.
+
+```
+$SA_PY compiler/tests/moe_prefill_whatif.py routing --model build/llm_cache/granite-3.1-1b-a400m-base \
+    --variant fp32 --tokens 16384 --window 256 --out build/moe/prefill_g0/routes_fp32.npz   # 2 min (w8a8, 4096: 62 min)
+$SA_PY compiler/tests/moe_prefill_whatif.py stats build/moe/prefill_g0/routes_fp32.npz --per-layer --first
+$SA_PY compiler/tests/moe_prefill_whatif.py model --trace build/perfmodel/granite_l2_fused.trace \
+    --cal build/perfmodel/qwen3g_cal.json --routes build/moe/prefill_g0/routes_fp32.npz
+```
