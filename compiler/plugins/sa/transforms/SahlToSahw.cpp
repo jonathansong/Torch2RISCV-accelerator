@@ -219,6 +219,14 @@ static bool rawTopkIds64(linalg::GenericOp g) {
                       [&](sahl::TopkOp t) { return t.getIndices() == g.getDpsInputs()[0]; });
 }
 
+// The grouping after an M-row Top-k (sa.moe.group, docs/moe_prefill_design.md
+// §4.3) on a sahl.topk's indices: its table written by the core.
+static bool rawTopkGroup(linalg::GenericOp g) {
+  if (!g->hasAttr("sa.moe.group") || g.getNumDpsInputs() != 1 || g.getNumDpsInits() != 1) return false;
+  return llvm::any_of(g->getBlock()->getOps<sahl::TopkOp>(),
+                      [&](sahl::TopkOp t) { return t.getIndices() == g.getDpsInputs()[0]; });
+}
+
 bool Lowerer::lowerBlock(Block &block) {
   for (Operation &opRef : block) {
     Operation *op = &opRef;
@@ -418,7 +426,7 @@ bool Lowerer::lowerBlock(Block &block) {
       for (auto topk : block.getOps<sahl::TopkOp>())
         rawTopkOutput |= topk.getValues() == s.getSrc() || topk.getIndices() == s.getSrc();
       for (auto g : block.getOps<linalg::GenericOp>())
-        rawTopkOutput |= rawTopkIds64(g) && g.getDpsInits()[0] == s.getSrc();
+        rawTopkOutput |= (rawTopkIds64(g) || rawTopkGroup(g)) && g.getDpsInits()[0] == s.getSrc();
       if (rawTopkOutput) continue;
       if (!store(s)) return false;
       continue;
@@ -447,7 +455,9 @@ bool Lowerer::lowerBlock(Block &block) {
       fills[fl.getDpsInits()[0]] = *c;
       continue;
     }
-    if (auto g = dyn_cast<linalg::GenericOp>(op); g && rawTopkIds64(g)) continue;   // (written by the Top-k)
+    if (auto g = dyn_cast<linalg::GenericOp>(op); g && (rawTopkIds64(g) || rawTopkGroup(g)))
+      continue;   // (written by the Top-k's code)
+    if (op->hasAttr("sa.moe.group")) return fail("an MoE grouping (sa.moe.group) not on a Top-k's ids");
     if (auto g = dyn_cast<linalg::GenericOp>(op)) {
       // an expanded kernel's epilogue: its temps next to its accumulator (that ACC bank first)
       auto pb = g->getAttrOfType<IntegerAttr>("sa.prefer_bank");
@@ -525,7 +535,16 @@ bool Lowerer::lowerBlock(Block &block) {
           indicesDdr = g.getDpsInits()[0];
           ids64 = true;
         }
-      unsigned scoreLoads = 0, valueStores = 0, indexStores = 0;
+      // the grouping of the M rows' ids (docs/moe_prefill_design.md §4.3): its table after the ids
+      linalg::GenericOp group;
+      Value tableDdr;
+      for (auto g : block.getOps<linalg::GenericOp>())
+        if (rawTopkGroup(g) && g.getDpsInputs()[0] == topk.getIndices()) {
+          if (group) return fail("Top-k ids grouped twice");
+          group = g;
+          tableDdr = g.getDpsInits()[0];
+        }
+      unsigned scoreLoads = 0, valueStores = 0, indexStores = 0, tableStores = 0;
       for (auto l : block.getOps<sahl::LoadOp>()) {
         if (l.getDst() == topk.getScores()) {
           scoreDdr = l.getSrc();
@@ -543,9 +562,17 @@ bool Lowerer::lowerBlock(Block &block) {
           ++indexStores;
         }
       }
-      if (scoreLoads > 1 || valueStores > 1 || indexStores > 1)
+      if (group)
+        for (auto s : block.getOps<sahl::StoreOp>())
+          if (s.getSrc() == tableDdr) {
+            tableDdr = s.getDst();
+            ++tableStores;
+          }
+      if (scoreLoads > 1 || valueStores > 1 || indexStores > 1 || tableStores > 1)
         return fail("Top-k requires one input load and at most one store per output");
-      for (Value v : {scoreDdr, valuesDdr, indicesDdr}) {
+      SmallVector<Value> buffers = {scoreDdr, valuesDdr, indicesDdr};
+      if (group) buffers.push_back(tableDdr);
+      for (Value v : buffers) {
         auto r = ddrOf(v);
         if (!r || r->dyn || r->dynRows || r->dynMid || r->pitch) return fail("Top-k requires contiguous DDR buffers");
         auto base = r->base.getDefiningOp<sahw::BaseOp>();
@@ -563,6 +590,13 @@ bool Lowerer::lowerBlock(Block &block) {
         return fail("Top-k with rows of other shapes");
       templ->setAttr("sa.moe.rows", bb.getI64IntegerAttr(rows));
       if (ids64) templ->setAttr("sa.moe.ids64", bb.getUnitAttr());
+      if (group) {
+        auto a = group->getAttrOfType<DenseI64ArrayAttr>("sa.moe.group");
+        if (!a || a.size() != 4 || a[0] != rows || a[1] != topk.getK() || a[2] != topk.getExperts() ||
+            cast<MemRefType>(tableDdr.getType()).getNumElements() != 1 + 3 * a[3] + rows * topk.getK())
+          return fail("an MoE grouping of another shape than its Top-k");
+        templ->setAttr("sa.moe.group", a);
+      }
       templ->setAttr("sa.moe.raw_topk", bb.getI64IntegerAttr(topk.getExperts()));
       templ->setAttr("sa.moe.top_k", bb.getI64IntegerAttr(topk.getK()));
       templ->setAttr("sa.moe.addresses", bb.getDenseI64ArrayAttr(addresses));

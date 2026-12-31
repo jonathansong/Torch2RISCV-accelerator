@@ -409,6 +409,7 @@ struct SASession final
     sa::registerCloneCheapProducersPass();
     sa::registerFormFfnRegionsPass();
     sa::registerFormMoeRegionsPass();
+    sa::registerGroupMoeRowsPass();
     sa::registerIsolateMoeExpertsPass();
     sa::registerDropMoeIsolationPass();
     sa::registerFuseMoeExpertsPass();
@@ -424,7 +425,10 @@ struct SASession final
   void extendPreprocessingPassPipeline(OpPassManager &passManager) override {
     passManager.addPass(sa::createPackLinearWeightsPass(options.d));
     passManager.addPass(sa::createCloneCheapProducersPass());
-    if (options.formMoe) passManager.addPass(sa::createFormMoeRegionsPass(true));
+    if (options.formMoe) {
+      passManager.addPass(sa::createFormMoeRegionsPass(true));
+      passManager.addPass(sa::createGroupMoeRowsPass());
+    }
     if (options.fuseFfn) {
       // unit dimensions folded first, as GlobalOptimization would (it skips ops
       // already in a dispatch region): the region then holds the forms the backend knows

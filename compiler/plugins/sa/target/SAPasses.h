@@ -29,6 +29,10 @@ void registerFormFfnRegionsPass();
 // MoE: a router's Top-2 in a dispatch region of its own (docs/moe_native_lowering_design.md §5.2).
 std::unique_ptr<Pass> createFormMoeRegionsPass(bool enabled);
 void registerFormMoeRegionsPass();
+// A prefill chunk's MoE rows grouped by expert: the grouping on the core after
+// its M-row Top-k (FormMoeRegions.cpp, docs/moe_prefill_design.md §4.2, G2).
+std::unique_ptr<Pass> createGroupMoeRowsPass();
+void registerGroupMoeRowsPass();
 // Each MoE expert's down-projection epilogue kept in its own dispatch with k > 2
 // (FormMoeRegions.cpp, docs/moe_native_lowering_design.md §23).
 std::unique_ptr<Pass> createIsolateMoeExpertsPass();

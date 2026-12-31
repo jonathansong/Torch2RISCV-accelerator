@@ -112,7 +112,7 @@ PicoRV32 control core). Start with `README.md`, then
   the sampler (`pytest integrations/vllm_sa/test_sampling.py`); the board scripts
   `board_llm_engine.sh`, `board_remote.sh`, `board_llama_sa.sh`, `board_vllm_sa.sh`.
 - Design records: `docs/fusion_design.md` (fusion, closed), `docs/moe_native_lowering_design.md`
-  (MoE), `docs/moe_small_items_design.md` (MoE decode: T1, K0–K3 done, Granite 61.3 ms per step; T2 optional), `docs/moe_prefill_design.md` (MoE prefill, rows grouped by expert; G0, G1 done, G2 in progress: the M-row Top-k done), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
+  (MoE), `docs/moe_small_items_design.md` (MoE decode: T1, K0–K3 done, Granite 61.3 ms per step; T2 optional), `docs/moe_prefill_design.md` (MoE prefill, rows grouped by expert; G0–G2 done, G3 next: the grouped dispatch), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
 - MoE on the sim needs `SA_RV=<dir with rvcode_host.so> SA_RV_ONLY=rv_only` (the Top-k is
   embedded RISC-V code, run whatever `SA_RV` says on the board).
 - Two sequences in serving: done (P1–P5, `docs/two_sequence_serving_design.md` §8; board

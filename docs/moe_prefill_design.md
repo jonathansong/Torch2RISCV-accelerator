@@ -1,7 +1,7 @@
 # MoE prefill: a chunk's rows grouped by expert
 
 Status (2027-01-01): design; G0 done (§9: passes, on the condition that a pair's
-per-row VE work goes in one command per two rows); G1 done (§10); G2 in progress (§11: the M-row Top-k done). Supersedes the M6 section of
+per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
 it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
@@ -317,7 +317,7 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 |---|---|---|
 | **G0** (done, §9) | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
 | **G1** (done, §10) | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
-| **G2** | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
+| **G2** (done, §11) | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
 | **G3** | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
 | **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
 | **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
@@ -507,9 +507,9 @@ SA_D=16 $SA_PY compiler/tests/test_moe_sim.py --bundle build/moe/granite/l2_g1 \
 $SA_PY compiler/tests/test_hf_moe.py --model build/llm_cache/granite-3.1-1b-a400m-base --tokens <64 ids> --check-rows
 ```
 
-## 11. G2: the M-row Top-k and the grouping (2027-01-01, in progress)
+## 11. G2: the M-row Top-k and the grouping (2027-01-01)
 
-### 11.1 The routing of a chunk as one Top-k (done)
+### 11.1 The routing of a chunk as one Top-k
 
 G1 routed the M rows one at a time: per layer and chunk, 16 router projections,
 16 Top-k exports on the core and 16 softmaxes. Now:
@@ -540,8 +540,93 @@ row), and a chunk's MoE routing is one export on the core in place of 16.
 | `test_moe_sim.py --layers 2`, prompts of 24 and 32 tokens | B and C byte-equal |
 | lit, golden | 42 / 42 (`sa_form_moe_regions.mlir` `@torch_sort_prefix_rows`, `sahw_moe_topk_rows.mlir`); 5,353 dispatches identical |
 
-### 11.2 Next: the grouping
+### 11.2 The grouping on the core
 
-The grouping kernel of §4.3 after the Top-k in the same export, and the
-recognition of §4.1's form (`iree-sa-group-moe-rows`), checked against a Python
-grouping before G3 consumes its tables.
+**In Flow.** `iree-sa-group-moe-rows` runs after `iree-sa-form-moe-regions`. It
+matches an M-row router Top-k region (M > 1) whose i64 ids are read only by the
+gathers of §4.1's form: each id is sliced out alone, cast to an index in a
+generic's body, and extracted at that index from an [E, ...] tensor, and every
+(r, j) is read exactly once. The match does not yet look at the experts' chain or
+the weights; G3's rewrite will.
+
+The rewrite adds the grouping to the Top-k's region: a `linalg.generic` tagged
+`sa.moe.group = [M, k, E, P_max]` on the i32 ids [M, k]. Its body is a
+placeholder, because the op has a meaning only on the core. `SaCodegen` rejects a
+dispatch holding it rather than run it on the host, even with
+`--iree-sa-host-fallback`.
+
+Its result is the table, i32, 1 + 3·P_max + M·k words (369 at M = 16):
+
+| Words | Content |
+|---|---|
+| [0] | S = P_max − P, the first pair position used |
+| [1 + p] | pair p's expert (p in [S, P_max); 0 below S) |
+| [1 + P_max + 2p + s] | the row of slot 2p + s. An odd group's last pair repeats its first row in the second slot (0 below 2S) |
+| [1 + 3·P_max + r·k + j] | the slot of (r, j) |
+
+- Each expert's slots are in increasing (r, j) order, two per pair, and the
+  experts are in increasing order from position S.
+- P_max = (M·k + o) / 2, where o is the largest number of odd groups:
+  min(E, M·k), adjusted to M·k's parity.
+- The table holds indices, not byte offsets. Scaling them is left to G3's LDPARAMs
+  (`mem32[addr] · mul + add`, a 16-bit `mul`), so the record layout is not fixed
+  here.
+- One stride does not fit that `mul`: the expert weight offset e·I·H (512 KB per
+  expert for Granite). G3 adds that column to the table, the core computing the
+  product as §4.3 planned.
+
+In G2 nothing reads the table, so canonicalization drops it with the op. The
+compiled model is unchanged: the 2-layer build's binaries (309 executables) are
+byte-identical, with all 4 prefill Top-k regions matched.
+
+**On the backend.**
+- `sahl-to-sahw` takes a `sa.moe.group` generic on a `sahl.topk`'s indices as
+  written by the core. The table's address goes in as a fourth buffer of
+  `sa.moe.addresses`, and the attribute is copied onto the template. A grouping
+  of another shape than its Top-k is an error.
+- `buildRawTopk` keeps every row's ids as bytes in the stack (M·k bytes), then
+  runs the grouping (`buildGrouping`):
+  - the counts per expert, the pairs and S, and each expert's first pair;
+  - zeros for the words below S;
+  - one pass over the ids in (r, j) order. The f-th slot of expert e goes to
+    slot 2·(base[e] + f/2) + f mod 2. An even f also writes the pair's expert, and
+    the row into the next slot: that is the dummy of an odd group, overwritten if
+    the expert has another slot. The stores happen in program order.
+- It uses integer operations only. The stack holds 2E words and M·k bytes: 384
+  bytes at Granite's M = 16, within the 5.5 KB the core's firmware leaves.
+- The function is marked `no-builtins`: LLVM made the zeroing loops a `memset`
+  call, and this code is taken without linking.
+
+**The check.** `compiler/tests/test_moe_group.py` builds a small module per case:
+a router projection, its M-row Top-k, and a grouping given on the ids. The pass
+moves that grouping into the region. The script compiles the module for the sa
+target, builds the RISC-V code for the host, and runs `dispatch_check --rv` on the
+Top-k's dispatch. The oracle runs `oracle.group_rows`. `--scores` sets the router
+scores:
+
+| M, k, E (P_max) | Scores | P | Result |
+|---|---|---|---|
+| 16, 8, 32 (80) | uniform | 72 | equal |
+| | same (every row on the same 8 experts) | 64 (fewest) | equal |
+| | distinct (row r on experts 8r … 8r + 7 mod 32) | 64 | equal |
+| | odd (16 experts with 5 rows, 16 with 3) | 80 (P_max) | equal |
+| 4, 8, 32 (32) | distinct (one row per expert) | 32 | equal |
+| | uniform | 21 | equal |
+| 5, 3, 8 (11) | uniform, odd, same | 9, 11, 9 | equal |
+
+The values, the i64 ids and the table are compared byte for byte. A wrong dummy
+in the oracle makes it fail (32 words differ). The other checks:
+- lit 44 / 44, with `sa_group_moe_rows.mlir` (the match: gathered, ids read
+  elsewhere, a row missing, an id twice; a given grouping moved in) and
+  `sahw_moe_group.mlir` (the template, a mismatched shape);
+- golden: 5,353 dispatches identical.
+
+The grouping's cycles on the core are not measured: the functional simulator does
+not count the core. §4.3 estimates 10–20k; G5 measures on the board.
+
+### 11.3 Left for G3
+
+- The rewrite of §4.2: the grouped dispatch consumes the table (§4.4, §4.5), and
+  the match covers the experts' chain and the weights.
+- The weight-offset column (above). When G3 fixes the record layout, it also
+  zeroes the record of position S − 1 (§4.5).

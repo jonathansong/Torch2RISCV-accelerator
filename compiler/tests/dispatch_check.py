@@ -19,7 +19,8 @@ index_cast, or a generic's input cast to an index in its body: an MoE Top-k's
 expert ids, docs/moe_native_lowering_design.md §6)
 holds those values, repeated. An export with RISC-V code only (the MoE Top-2)
 runs its host build from --rv DIR (compiler/tests/rv_image.py's rvcode_host.so,
-the functional simulator executing its commands, loads and stores).
+the functional simulator executing its commands, loads and stores). With
+--scores, a Top-k's scores follow a pattern (an MoE grouping's cases).
 
     python3 compiler/tests/dispatch_check.py <sources dir> <binaries dir> [--d D] [--t 16] [numbers...]
 
@@ -140,6 +141,48 @@ FULL_I8 = False
 POS = None                                  # --pos
 IDS = None                                  # --ids
 RV = None                                   # --rv
+SCORES = None                               # --scores
+
+
+def topk_scores(pattern, rows, experts, k, rng):
+    """Router scores [rows, experts] for an MoE Top-k's grouping (--scores,
+    docs/moe_prefill_design.md G2): uniform (normal), same (every row the same:
+    the same k experts), distinct (row r's experts r k .. r k + k - 1 mod E: one
+    row per expert when M k = E), odd (as many experts as possible with an odd
+    number of rows)."""
+    if pattern == "uniform":
+        return rng.standard_normal((rows, experts)).astype(np.float32)
+    if pattern == "same":
+        return np.tile(rng.standard_normal(experts).astype(np.float32), (rows, 1))
+    if pattern == "distinct":
+        pick = [[(r * k + j) % experts for j in range(k)] for r in range(rows)]
+    elif pattern == "odd":
+        # target counts: 1 each, the rest in pairs round robin (at most rows each), then
+        # each row the k experts with the most rows left (ties by id)
+        slots = rows * k
+        n = min(experts, slots) - (min(experts, slots) - slots) % 2
+        count = np.array([1] * n + [0] * (experts - n))
+        left, e = slots - n, 0
+        while left > 0:
+            if count[e] + 2 <= rows:
+                count[e] += 2
+                left -= 2
+            e = (e + 1) % experts
+        pick = []
+        for r in range(rows):
+            order = sorted(range(experts), key=lambda x: (-count[x], x))[:k]
+            for x in order:
+                count[x] -= 1
+            pick.append(order)
+        assert not count.any(), "odd: no assignment"
+    else:
+        raise SystemExit(f"--scores {pattern}: uniform, same, distinct or odd")
+    s = rng.standard_normal((rows, experts)).astype(np.float32) - 20
+    for r, row in enumerate(pick):
+        assert len(set(row)) == k
+        for j, x in enumerate(row):
+            s[r, x] = 10 - j
+    return s
 
 
 def run_rv(sim, name, phys, consts, scratch):
@@ -232,12 +275,25 @@ def check(src, blob, d, t, seed=1, verbose=False, site=0):
     regions = binding_regions(func, probe)
     rng = np.random.default_rng(seed)
     idx_bindings = {probe.val(v)[1] for v in index_subspans(func)} if IDS else set()
+    # --scores: a Top-k's input binding (the router scores) by a pattern
+    score_bindings, topk_shape = set(), None
+    if SCORES:
+        loads = {}
+        for op in ops_of(func):
+            if op.name == "iree_tensor_ext.dispatch.tensor.load":
+                loads[op.results[0]] = op.operands[0]
+            if op.name == "iree_linalg_ext.topk" and op.operands[0] in loads:
+                score_bindings.add(probe.val(loads[op.operands[0]])[1])
+                st = ir.RankedTensorType(op.operands[0].type).shape
+                topk_shape = (st[0], st[1], ir.RankedTensorType(op.results[1].type).shape[1])
     bufs = {}
     for b, regs in regions.items():
         size = max(o + n for o, n, _, _ in regs)
         buf = bytearray(-(-size // 64) * 64 + 64)
         for o, n, et, w in regs:
-            if b in idx_bindings and not w and et in ("i32", "i64"):
+            if b in score_bindings and not w and et == "f32" and n == 4 * topk_shape[0] * topk_shape[1]:
+                buf[o:o + n] = topk_scores(SCORES, *topk_shape, rng).tobytes()
+            elif b in idx_bindings and not w and et in ("i32", "i64"):
                 buf[o:o + n] = np.resize(np.array(IDS, O.NP[et]), n // ELEM_BYTES[et]).tobytes()
             else:
                 buf[o:o + n] = fill(rng, et, n // ELEM_BYTES[et], t)
@@ -339,11 +395,14 @@ def main():
                     "the range of the frontend's own quantization)")
     ap.add_argument("--ids", help="comma-separated values of the bindings read as indices (MoE expert ids)")
     ap.add_argument("--rv", help="a directory with rvcode_host.so (rv_image.py): exports with RISC-V code only")
+    ap.add_argument("--scores", help="a Top-k's scores: uniform, same, distinct or odd (MoE grouping)")
     ap.add_argument("numbers", nargs="*")
     args = ap.parse_args()
     global FULL_I8, POS, IDS, RV
     IDS = [int(v) for v in args.ids.split(",")] if args.ids else None
     RV = args.rv
+    global SCORES
+    SCORES = args.scores
     POS = args.pos
     FULL_I8 = args.full_i8
     global SKEW, DIRTY

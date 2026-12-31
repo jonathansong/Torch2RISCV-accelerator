@@ -113,6 +113,11 @@ struct SaCodegenPass : public PassWrapper<SaCodegenPass, OperationPass<IREE::HAL
         for (StringRef p : pats) forced |= exportOp.getSymName().contains(p);
         if (forced) why = "--iree-sa-host-dispatches";
       }
+      // an op with a meaning on the device only (an MoE grouping, sa.moe.group,
+      // docs/moe_prefill_design.md §4.3: its body a placeholder): never on the host
+      bool deviceOnly = false;
+      func->walk([&](Operation *op) { deviceOnly |= op->hasAttr("sa.moe.group"); });
+      if (deviceOnly) forced = false;
       bool ok = !forced && compile(inner, func, cfg, bindings, constants, why);
       // ACC full: sahl-tile's estimate was too optimistic (a buffer never spans
       // the two ACC banks, ...): again with smaller pieces. Dispatches that
@@ -129,6 +134,11 @@ struct SaCodegenPass : public PassWrapper<SaCodegenPass, OperationPass<IREE::HAL
         continue;
       }
       if (report) reportLine(exportOp.getSymName(), "failed (" + why + ")");
+      if (deviceOnly) {
+        func.emitError() << "sa target: dispatch '" << exportOp.getSymName()
+                         << "' has an op only the device implements (sa.moe.group): " << why;
+        return signalPassFailure();
+      }
       if (hostFallback) {
         // the runtime takes the host (VMVX) variant: this one's condition is false
         if (!variant.getConditionOp()) {

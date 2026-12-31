@@ -23,6 +23,7 @@
 // target triple or data layout (i32 / i64 values and the two pointers only):
 // the same file compiles for riscv32 and for the host's checks.
 #include <cstring>
+#include <functional>
 
 #include "SahwPasses.h"
 #include <map>
@@ -419,11 +420,116 @@ namespace {
 // increasing order with a strict comparison keeps the lower id first on equal
 // scores, the topk's order. A NaN score is never selected (the topk's ordered > never
 // prefers it).
+// for (i = from; i < to; ++i) body(i), the bounds i32 values (no pass if from >= to)
+void emitLoop(RvEmitter &e, const char *name, llvm::Value *from, llvm::Value *to,
+              const std::function<void(llvm::Value *)> &body) {
+  auto &b = e.b;
+  llvm::AllocaInst *slot = e.newSlot(name);
+  b.CreateStore(from, slot);
+  auto *head = llvm::BasicBlock::Create(e.ctx, std::string(name) + ".head", e.fn);
+  auto *in = llvm::BasicBlock::Create(e.ctx, std::string(name) + ".body", e.fn);
+  auto *out = llvm::BasicBlock::Create(e.ctx, std::string(name) + ".end", e.fn);
+  b.CreateBr(head);
+  b.SetInsertPoint(head);
+  llvm::Value *i = b.CreateLoad(e.i32, slot);
+  b.CreateCondBr(b.CreateICmpULT(i, to), in, out);
+  b.SetInsertPoint(in);
+  body(i);
+  b.CreateStore(b.CreateAdd(b.CreateLoad(e.i32, slot), e.c32(1)), slot);
+  b.CreateBr(head);
+  b.SetInsertPoint(out);
+}
+
+// The grouping of a prefill chunk's M rows by expert (docs/moe_prefill_design.md
+// §4.3; the table's layout: FormMoeRegions.cpp, iree-sa-group-moe-rows), from the
+// M k ids the Top-k left in the stack:
+// - count[e] over the ids; P = sum ceil(count[e] / 2), S = P_max - P; base[e] =
+//   S + the pairs of the experts before e;
+// - the words below S's pairs and slots 0, then S;
+// - the ids in (r, j) order: the f-th slot of expert e (f counted per expert) is
+//   slot 2 (base[e] + f / 2) + f % 2, its row r; an even f also writes the pair's
+//   expert, and r into the next slot too (an odd group's dummy: a later slot of
+//   the expert overwrites it, the stores in program order); the slot of (r, j).
+// Integer operations only; stack: 2 E words and the M k id bytes.
+void buildGrouping(RvEmitter &e, int64_t rows, int64_t k, int64_t experts, int64_t pmax, llvm::ArrayType *allArr,
+                   llvm::Value *allIds, llvm::Value *table) {
+  auto &b = e.b;
+  // (no memset for the zeroing loops: the code is taken without linking)
+  e.fn->addFnAttr("no-builtins");
+  auto *i8 = llvm::Type::getInt8Ty(e.ctx);
+  auto *earr = llvm::ArrayType::get(e.i32, uint64_t(experts));
+  llvm::Value *base, *fill;
+  {
+    llvm::IRBuilder<> eb(e.entry, e.entry->begin());
+    base = eb.CreateAlloca(earr, nullptr, "group.base");
+    fill = eb.CreateAlloca(earr, nullptr, "group.fill");
+  }
+  auto at = [&](llvm::Value *a, llvm::Value *j) { return b.CreateInBoundsGEP(earr, a, {e.c32(0), j}); };
+  auto idAt = [&](llvm::Value *n) {
+    return b.CreateZExt(b.CreateLoad(i8, b.CreateInBoundsGEP(allArr, allIds, {e.c32(0), n})), e.i32);
+  };
+  auto word = [&](llvm::Value *index) { return b.CreateAdd(table, b.CreateShl(index, e.c32(2))); };
+  const uint32_t slotsAt = uint32_t(1 + pmax), combineAt = uint32_t(1 + 3 * pmax);
+  llvm::Value *E = e.c32(uint32_t(experts)), *MK = e.c32(uint32_t(rows * k)), *zero = e.c32(0);
+  emitLoop(e, "group.zero", zero, E, [&](llvm::Value *x) {
+    b.CreateStore(zero, at(base, x));
+    b.CreateStore(zero, at(fill, x));
+  });
+  emitLoop(e, "group.count", zero, MK, [&](llvm::Value *n) {
+    llvm::Value *p = at(base, idAt(n));
+    b.CreateStore(b.CreateAdd(b.CreateLoad(e.i32, p), e.c32(1)), p);
+  });
+  // the pairs: P, then each expert's first pair from S
+  llvm::AllocaInst *pSlot = e.newSlot("group.p");
+  b.CreateStore(zero, pSlot);
+  emitLoop(e, "group.pairs", zero, E, [&](llvm::Value *x) {
+    llvm::Value *c = b.CreateLoad(e.i32, at(base, x));
+    llvm::Value *p = b.CreateLoad(e.i32, pSlot);
+    b.CreateStore(p, at(base, x));
+    b.CreateStore(b.CreateAdd(p, b.CreateLShr(b.CreateAdd(c, e.c32(1)), e.c32(1))), pSlot);
+  });
+  llvm::Value *S = b.CreateSub(e.c32(uint32_t(pmax)), b.CreateLoad(e.i32, pSlot));
+  llvm::AllocaInst *sSlot = e.newSlot("group.s");
+  b.CreateStore(S, sSlot);
+  emitLoop(e, "group.base", zero, E, [&](llvm::Value *x) {
+    b.CreateStore(b.CreateAdd(b.CreateLoad(e.i32, at(base, x)), b.CreateLoad(e.i32, sSlot)), at(base, x));
+  });
+  e.store32(word(zero), b.CreateLoad(e.i32, sSlot));
+  emitLoop(e, "group.unused", zero, b.CreateLoad(e.i32, sSlot), [&](llvm::Value *p) {
+    e.store32(word(b.CreateAdd(p, e.c32(1))), zero);
+    llvm::Value *sl = b.CreateAdd(b.CreateShl(p, e.c32(1)), e.c32(slotsAt));
+    e.store32(word(sl), zero);
+    e.store32(word(b.CreateAdd(sl, e.c32(1))), zero);
+  });
+  emitLoop(e, "group.place", zero, MK, [&](llvm::Value *n) {
+    llvm::Value *x = idAt(n);
+    llvm::Value *f = b.CreateLoad(e.i32, at(fill, x));
+    b.CreateStore(b.CreateAdd(f, e.c32(1)), at(fill, x));
+    llvm::Value *p = b.CreateAdd(b.CreateLoad(e.i32, at(base, x)), b.CreateLShr(f, e.c32(1)));
+    llvm::Value *slot = b.CreateOr(b.CreateShl(p, e.c32(1)), b.CreateAnd(f, e.c32(1)));
+    llvm::Value *r = b.CreateUDiv(n, e.c32(uint32_t(k)));
+    llvm::Value *slotWord = b.CreateAdd(slot, e.c32(slotsAt));
+    e.store32(word(slotWord), r);
+    auto *first = llvm::BasicBlock::Create(e.ctx, "group.first", e.fn);
+    auto *join = llvm::BasicBlock::Create(e.ctx, "group.placed", e.fn);
+    b.CreateCondBr(b.CreateICmpEQ(b.CreateAnd(f, e.c32(1)), zero), first, join);
+    b.SetInsertPoint(first);
+    e.store32(word(b.CreateAdd(p, e.c32(1))), x);
+    e.store32(word(b.CreateAdd(slotWord, e.c32(1))), r);
+    b.CreateBr(join);
+    b.SetInsertPoint(join);
+    e.store32(word(b.CreateAdd(n, e.c32(combineAt))), slot);
+  });
+}
+
 LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   auto expertsAttr = t->getAttrOfType<IntegerAttr>("sa.moe.raw_topk");
   auto kAttr = t->getAttrOfType<IntegerAttr>("sa.moe.top_k");
   auto addresses = t->getAttrOfType<DenseI64ArrayAttr>("sa.moe.addresses");
-  if (!expertsAttr || !kAttr || !addresses || addresses.size() != 18)
+  // the grouping after the Top-k (docs/moe_prefill_design.md §4.3): [M, k, E, P_max], its table a 4th buffer
+  auto groupAttr = t->getAttrOfType<DenseI64ArrayAttr>("sa.moe.group");
+  const int nbuf = groupAttr ? 4 : 3;
+  if (!expertsAttr || !kAttr || !addresses || addresses.size() != size_t(6 * nbuf))
     return t.emitError("sa riscv: invalid raw Top-k metadata");
   int64_t experts = expertsAttr.getInt(), k = kAttr.getInt();
   auto rowsAttr = t->getAttrOfType<IntegerAttr>("sa.moe.rows");
@@ -438,8 +544,18 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   // the three buffers' DDR addresses (i32); the words read through sa_rv_ldparam
   // and written through sa_rv_store32, so the portable IR runs on the host's
   // sim transport too (docs/moe_native_lowering_design.md §16)
-  llvm::Value *addrs[3];
-  for (int i = 0; i < 3; ++i) {
+  int64_t pmax = 0;
+  if (groupAttr) {
+    auto g = groupAttr.asArrayRef();
+    pmax = g.size() == 4 ? g[3] : 0;
+    int64_t slots = rows * k, odd = std::min(experts, slots);
+    if ((odd - slots) % 2) --odd;
+    if (g.size() != 4 || g[0] != rows || g[1] != k || g[2] != experts || pmax != (slots + odd) / 2 ||
+        experts > 255 || slots > 1024)
+      return t.emitError("sa riscv: an MoE grouping not supported (rows ") << rows << ", Top-" << k << ")";
+  }
+  llvm::Value *addrs[4] = {};
+  for (int i = 0; i < nbuf; ++i) {
     auto a = fields.slice(6 * i, 6);
     if (a[0] < 0 || a[0] >= t.getBindings() || a[3] < 0 || a[3] > 63 || a[5] < 0)
       return t.emitError("sa riscv: invalid raw Top-k binding or offset");
@@ -448,12 +564,15 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   }
   auto &b = e.b;
   auto *arr = llvm::ArrayType::get(e.i32, uint64_t(k));
-  llvm::Value *keys, *vals, *ids;
+  llvm::Value *keys, *vals, *ids, *allIds = nullptr;
+  // (the grouping: every row's ids, one byte each, in the stack: M k bytes)
+  auto *allArr = llvm::ArrayType::get(llvm::Type::getInt8Ty(e.ctx), uint64_t(rows * k));
   {
     llvm::IRBuilder<> eb(e.entry, e.entry->begin());
     keys = eb.CreateAlloca(arr, nullptr, "topk.keys");
     vals = eb.CreateAlloca(arr, nullptr, "topk.values");
     ids = eb.CreateAlloca(arr, nullptr, "topk.ids");
+    if (groupAttr) allIds = eb.CreateAlloca(allArr, nullptr, "group.ids");
   }
   auto at = [&](llvm::Value *a, llvm::Value *j) { return b.CreateInBoundsGEP(arr, a, {e.c32(0), j}); };
   // the rows one after the other (a prefill chunk's M, docs/moe_prefill_design.md
@@ -533,6 +652,11 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
     e.store32(b.CreateAdd(addrs[1], e.c32(uint32_t(4 * jj))), b.CreateLoad(e.i32, at(vals, e.c32(jj))));
     e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj))), b.CreateLoad(e.i32, at(ids, e.c32(jj))));
     if (ids64) e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj + 4))), e.c32(0));
+    if (groupAttr) {
+      llvm::Value *n = b.CreateAdd(b.CreateMul(b.CreateLoad(e.i32, rSlot), e.c32(uint32_t(k))), e.c32(uint32_t(jj)));
+      b.CreateStore(b.CreateTrunc(b.CreateLoad(e.i32, at(ids, e.c32(jj))), llvm::Type::getInt8Ty(e.ctx)),
+                    b.CreateInBoundsGEP(allArr, allIds, {e.c32(0), n}));
+    }
   }
   if (rows > 1) {
     auto *allDone = llvm::BasicBlock::Create(e.ctx, "topk.rows_done", e.fn);
@@ -541,6 +665,7 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
     b.CreateCondBr(b.CreateICmpULT(r1, e.c32(uint64_t(rows))), rowLoop, allDone);
     b.SetInsertPoint(allDone);
   }
+  if (groupAttr) buildGrouping(e, rows, k, experts, pmax, allArr, allIds, addrs[3]);
   return success();
 }
 

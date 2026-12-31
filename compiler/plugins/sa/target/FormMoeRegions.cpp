@@ -27,6 +27,7 @@
 #include "iree/compiler/Dialect/Util/IR/UtilDialect.h"
 #include "iree/compiler/Dialect/Util/IR/UtilOps.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -646,5 +647,226 @@ void registerFuseMoeExpertsPass() { PassRegistration<FuseMoeExpertsPass>(); }
 
 std::unique_ptr<Pass> createDropMoeIsolationPass() { return std::make_unique<DropMoeIsolationPass>(); }
 void registerDropMoeIsolationPass() { PassRegistration<DropMoeIsolationPass>(); }
+
+
+// iree-sa-group-moe-rows (after iree-sa-form-moe-regions; docs/moe_prefill_design.md
+// §4.2, §4.3, G2): a prefill chunk's MoE in the all-experts form (§4.1) gets its
+// rows grouped by expert on the core. It matches an M-row router Top-k (M > 1, the
+// region of iree-sa-form-moe-regions) whose i64 ids are read only by the gathers
+// at (ids[r, j], r): each id, sliced out alone, cast to an index in a generic's
+// body and extracted at it from an [E, ...] tensor, every (r, j) once. The rewrite
+// adds the grouping to the Top-k's region: a linalg.generic tagged
+// sa.moe.group = [M, k, E, P_max] on the i32 ids [M, k], its result the table
+// (i32, 1 + 3 * P_max + M * k words):
+//   [0]                     S = P_max - P, the first pair position used;
+//   [1 + p]                 pair p's expert (p in [S, P_max); 0 below S);
+//   [1 + P_max + 2p + s]    slot 2p + s's row (an odd group's last pair: its
+//                           second slot repeats the first row; 0 below 2S);
+//   [1 + 3 P_max + r k + j] the slot of (r, j).
+// Each expert's slots in increasing (r, j) order, two per pair, the experts in
+// increasing order from S. P_max = (M k + o) / 2, o the most odd groups (min(E, M k)
+// of M k's parity). The body is a placeholder: the op has its meaning only on
+// the core (SahlToSahw, SahwToRiscv buildRawTopk), and the backend rejects the
+// dispatch rather than run it on the host. A sa.moe.group generic already on the
+// ids (a test's input) is moved into the region instead.
+// G2 adds the table and nothing reads it yet: G3's grouped dispatch will.
+namespace {
+
+int64_t groupPmax(int64_t rows, int64_t k, int64_t experts) {
+  int64_t slots = rows * k, odd = std::min(experts, slots);
+  if ((odd - slots) % 2) --odd;
+  return (slots + odd) / 2;
+}
+
+// The coordinates in |root| of the one element of |v| (a size-1 view of |root|
+// through extract_slice, collapse_shape, expand_shape); empty if not such a view.
+SmallVector<int64_t> elementOf(Value v, Value root, unsigned depth = 0) {
+  auto type = dyn_cast<RankedTensorType>(v.getType());
+  if (!type || !type.hasStaticShape() || type.getNumElements() != 1 || depth > 8) return {};
+  SmallVector<int64_t> at(type.getRank(), 0);
+  while (v != root) {
+    Operation *d = v.getDefiningOp();
+    if (!d) return {};
+    if (auto sl = dyn_cast<tensor::ExtractSliceOp>(d)) {
+      if (sl.getStaticStrides().size() != sl.getStaticOffsets().size() ||
+          llvm::any_of(sl.getStaticStrides(), [](int64_t s) { return s != 1; }) ||
+          llvm::any_of(sl.getStaticOffsets(), ShapedType::isDynamic))
+        return {};
+      // (a rank-reducing slice: the dropped unit dimensions at 0)
+      auto srcRank = sl.getSourceType().getRank();
+      SmallVector<int64_t> src;
+      llvm::SmallBitVector dropped = sl.getDroppedDims();
+      for (int64_t i = 0, r = 0; i < srcRank; ++i)
+        src.push_back(sl.getStaticOffsets()[i] + (dropped.test(i) ? 0 : at[r++]));
+      at = src;
+      v = sl.getSource();
+    } else if (auto cs = dyn_cast<tensor::CollapseShapeOp>(d)) {
+      auto srcShape = cs.getSrcType().getShape();
+      SmallVector<int64_t> src;
+      for (auto [i, group] : llvm::enumerate(cs.getReassociationIndices())) {
+        int64_t lin = at[i];
+        SmallVector<int64_t> part(group.size());
+        for (int64_t g = int64_t(group.size()) - 1; g >= 0; --g) {
+          part[g] = lin % srcShape[group[g]];
+          lin /= srcShape[group[g]];
+        }
+        src.append(part);
+      }
+      at = src;
+      v = cs.getSrc();
+    } else if (auto es = dyn_cast<tensor::ExpandShapeOp>(d)) {
+      auto dstShape = es.getResultType().getShape();
+      SmallVector<int64_t> src;
+      for (auto group : es.getReassociationIndices()) {
+        int64_t lin = 0;
+        for (int64_t g : group) lin = lin * dstShape[g] + at[g];
+        src.push_back(lin);
+      }
+      at = src;
+      v = es.getSrc();
+    } else {
+      return {};
+    }
+  }
+  return at;
+}
+
+// |operand| (an input of |g|) is read in the body only as an index into
+// tensor.extract's first coordinate of an [experts, ...] tensor
+bool gatheredAt(linalg::GenericOp g, OpOperand &operand, int64_t experts) {
+  BlockArgument arg = g.getMatchingBlockArgument(&operand);
+  if (arg.use_empty()) return false;
+  for (Operation *u : arg.getUsers()) {
+    auto c = dyn_cast<arith::IndexCastOp>(u);
+    if (!c || c->use_empty()) return false;
+    for (OpOperand &cu : c->getUses()) {
+      auto ex = dyn_cast<tensor::ExtractOp>(cu.getOwner());
+      if (!ex || cu.getOperandNumber() != 1 || ex.getTensor().getType().getDimSize(0) != experts) return false;
+    }
+  }
+  return true;
+}
+
+// The region's i64 ids are read only by the gathers, every (r, j) once
+bool idsOnlyGathered(Value ids64, int64_t rows, int64_t k, int64_t experts) {
+  llvm::DenseSet<int64_t> seen;
+  SmallVector<Value> work = {ids64};
+  for (unsigned i = 0; i < work.size(); ++i) {
+    if (work.size() > 4096) return false;
+    for (OpOperand &use : work[i].getUses()) {
+      Operation *u = use.getOwner();
+      if (isa<tensor::ExtractSliceOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp>(u)) {
+        work.push_back(u->getResult(0));
+        continue;
+      }
+      auto g = dyn_cast<linalg::GenericOp>(u);
+      if (!g || !g.isDpsInput(&use) || !gatheredAt(g, use, experts)) return false;
+      SmallVector<int64_t> at = elementOf(work[i], ids64);
+      if (at.size() != 2 || !seen.insert(at[0] * k + at[1]).second) return false;
+    }
+  }
+  return int64_t(seen.size()) == rows * k;
+}
+
+struct GroupMoeRowsPass : public PassWrapper<GroupMoeRowsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(GroupMoeRowsPass)
+  GroupMoeRowsPass() = default;
+  GroupMoeRowsPass(const GroupMoeRowsPass &other) : PassWrapper(other) {}
+  StringRef getArgument() const override { return "iree-sa-group-moe-rows"; }
+  StringRef getDescription() const override {
+    return "Groups a prefill chunk's MoE rows by expert: the grouping on the core after its M-row Top-k";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<IREE::Flow::FlowDialect>();
+  }
+
+  void runOnOperation() override {
+    if (!force && !targetsSA(getOperation())) return;
+    IRRewriter rw(&getContext());
+    SmallVector<IREE::Flow::DispatchRegionOp> regions;
+    getOperation()->walk([&](IREE::Flow::DispatchRegionOp r) {
+      auto kind = r->getAttrOfType<StringAttr>("sa.moe.kind");
+      if (kind && kind.getValue() == "topk") regions.push_back(r);
+    });
+    unsigned grouped = 0, moved = 0;
+    for (auto region : regions) {
+      IREE::LinalgExt::TopkOp topk;
+      for (Operation &op : region.getBody().front())
+        if (auto t = dyn_cast<IREE::LinalgExt::TopkOp>(op)) topk = t;
+      if (!topk) continue;
+      auto idsType = cast<RankedTensorType>(topk.getResult(1).getType());
+      int64_t rows = idsType.getDimSize(0), k = idsType.getDimSize(1);
+      int64_t experts = cast<RankedTensorType>(topk.getValues().getType()).getDimSize(1);
+      if (rows < 2) continue;
+      auto ret = cast<IREE::Flow::ReturnOp>(region.getBody().front().getTerminator());
+      Value ids32, ids64;
+      for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
+        if (v == topk.getResult(1)) ids32 = region->getResult(i);
+        if (auto ext = v.getDefiningOp<arith::ExtSIOp>(); ext && ext.getIn() == topk.getResult(1))
+          ids64 = region->getResult(i);
+      }
+      // (each move replaces the region op: its attributes set again after)
+      auto attrs = region->getDiscardableAttrDictionary();
+      // a grouping already on the ids (a test's input): into the region
+      linalg::GenericOp given;
+      if (ids32)
+        for (Operation *u : ids32.getUsers())
+          if (auto g = dyn_cast<linalg::GenericOp>(u); g && g->hasAttr("sa.moe.group")) given = g;
+      linalg::GenericOp group = given;
+      if (!group) {
+        if (!ids64 || !idsOnlyGathered(ids64, rows, k, experts)) continue;
+        if (!ids32) continue;   // (the i32 ids are a result while only the extension reads them)
+        int64_t pmax = groupPmax(rows, k, experts);
+        auto loc = topk.getLoc();
+        rw.setInsertionPointAfter(region);
+        auto i32 = rw.getI32Type();
+        Value init = tensor::EmptyOp::create(rw, loc, ArrayRef<int64_t>{1 + 3 * pmax + rows * k}, i32);
+        MLIRContext *ctx = &getContext();
+        AffineExpr d0, d1, d2;
+        bindDims(ctx, d0, d1, d2);
+        SmallVector<AffineMap> maps = {AffineMap::get(3, 0, {d1, d2}, ctx), AffineMap::get(3, 0, {d0}, ctx)};
+        SmallVector<utils::IteratorType> iters = {utils::IteratorType::parallel, utils::IteratorType::reduction,
+                                                  utils::IteratorType::reduction};
+        group = linalg::GenericOp::create(rw, loc, TypeRange{init.getType()}, ValueRange{ids32}, ValueRange{init},
+                                          maps, iters, [](OpBuilder &b, Location l, ValueRange args) {
+                                            linalg::YieldOp::create(b, l, args[0]);   // (a placeholder)
+                                          });
+        group->setAttr("sa.moe.group", rw.getDenseI64ArrayAttr({rows, k, experts, pmax}));
+        auto r = IREE::Flow::moveFollowingOpIntoDispatchRegion(rw, init.getDefiningOp(), region);
+        if (failed(r)) return signalPassFailure();
+        region = *r;
+      }
+      if (given) {
+        auto a = given->getAttrOfType<DenseI64ArrayAttr>("sa.moe.group");
+        if (!a || a.size() != 4 || a[0] != rows || a[1] != k || a[2] != experts ||
+            a[3] != groupPmax(rows, k, experts)) {
+          given.emitError("sa.moe.group's [M, k, E, P_max] does not match its Top-k");
+          return signalPassFailure();
+        }
+        if (Operation *init = given.getDpsInits()[0].getDefiningOp();
+            init && init->getBlock() == given->getBlock() && region->isBeforeInBlock(init)) {
+          auto r = IREE::Flow::moveFollowingOpIntoDispatchRegion(rw, init, region);
+          if (failed(r)) return signalPassFailure();
+          region = *r;
+        }
+      }
+      auto r = IREE::Flow::moveFollowingOpIntoDispatchRegion(rw, group, region);
+      if (failed(r)) return signalPassFailure();
+      (*r)->setDiscardableAttrs(attrs);
+      (*r)->setAttr("sa.moe.grouped", rw.getUnitAttr());
+      ++(given ? moved : grouped);
+    }
+    if (report)
+      llvm::errs() << "sa group-moe-rows: " << grouped << " chunk MoE layers grouped (" << moved
+                   << " groupings given)\n";
+  }
+
+  Option<bool> force{*this, "force", llvm::cl::desc("Run without an sa device target (tests)"), llvm::cl::init(false)};
+  Option<bool> report{*this, "report", llvm::cl::desc("Print the grouped layer count"), llvm::cl::init(false)};
+};
+} // namespace
+
+std::unique_ptr<Pass> createGroupMoeRowsPass() { return std::make_unique<GroupMoeRowsPass>(); }
+void registerGroupMoeRowsPass() { PassRegistration<GroupMoeRowsPass>(); }
 
 } // namespace mlir::iree_compiler::sa

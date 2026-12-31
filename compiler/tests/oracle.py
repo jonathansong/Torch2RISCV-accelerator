@@ -78,6 +78,32 @@ def f32_val(bits):
     return np.asarray(bits, np.uint32).view(np.float32)
 
 
+def group_rows(ids, experts, pmax):
+    """A prefill chunk's MoE grouping (docs/moe_prefill_design.md §4.3; the table's
+    layout: FormMoeRegions.cpp, iree-sa-group-moe-rows) from the Top-k ids [M, k]:
+    i32 words [S, pair experts [P_max], slot rows [2 P_max], slot of (r, j) [M k]]."""
+    ids = np.asarray(ids, np.int64)
+    rows, k = ids.shape
+    count = np.bincount(ids.ravel(), minlength=experts)[:experts]
+    pairs = (count + 1) // 2
+    s = pmax - int(pairs.sum())
+    base = s + np.concatenate([[0], np.cumsum(pairs)[:-1]])
+    expert, slot_row = np.zeros(pmax, np.int64), np.zeros(2 * pmax, np.int64)
+    combine, fill = np.zeros(rows * k, np.int64), np.zeros(experts, np.int64)
+    for r in range(rows):
+        for j in range(k):
+            e = int(ids[r, j])
+            f = int(fill[e])
+            fill[e] += 1
+            p = int(base[e]) + f // 2
+            slot_row[2 * p + f % 2] = r
+            if f % 2 == 0:
+                expert[p] = e
+                slot_row[2 * p + 1] = r          # (an odd group's dummy: repeats the first row)
+            combine[r * k + j] = 2 * p + f % 2
+    return np.concatenate([[s], expert, slot_row, combine])
+
+
 # --------------------------------------------------------------------------- buffers
 NP = {"f32": np.float32, "i8": np.int8, "i32": np.int32, "i64": np.int64, "i16": np.int16, "i1": np.uint8}
 
@@ -453,6 +479,18 @@ class Interp:
     GRID_LIMIT = 1 << 22
 
     def op_linalg_generic(self, op):
+        if "sa.moe.group" in op.attributes:          # (the body a placeholder: its meaning on the core)
+            m, k, e, pmax = list(ir.DenseI64ArrayAttr(op.attributes["sa.moe.group"]))
+            ids = self.val(op.operands[0])
+            if tuple(ids.arr.shape) != (m, k):
+                raise NotImplementedError("oracle: sa.moe.group of other ids")
+            table = group_rows(ids.arr, e, pmax)
+            if len(op.results):
+                self.set(op.results[0], T(table, "i32"))
+            else:
+                out = self.val(op.operands[1])
+                out.arr[...] = table.reshape(out.arr.shape)
+            return
         maps = [ir.AffineMapAttr(m).value for m in ir.ArrayAttr(op.attributes["indexing_maps"])]
         iters = [str(i) for i in ir.ArrayAttr(op.attributes["iterator_types"])]
         seg = list(ir.DenseI32ArrayAttr(op.attributes["operandSegmentSizes"]))
