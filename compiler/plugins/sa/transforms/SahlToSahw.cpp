@@ -151,31 +151,90 @@ bool Lowerer::applyExpertBases() {
   // before its offset's first use, so that sahw-assign-registers reuses the
   // registers over the experts; a product through the scratch then has a slot
   // of its own (8 bytes a key), its LD / VE / ST still in the prologue.
+  // (with a computed entry, placeEntryJump's sahw.entry: late, an offset is
+  // loaded again in each position that uses it, as a position may be entered
+  // directly; seg: the position, -1 before the first)
   using Key = std::tuple<const void *, int64_t, int64_t>;
-  std::map<Key, Operation *> firstUse;
+  using SegKey = std::pair<Key, int64_t>;
+  llvm::DenseMap<Operation *, int64_t> segOf;
+  {
+    int64_t seg = -1;
+    for (Operation &o : blk) {
+      if (isa<sahw::EntryOp>(o)) ++seg;
+      segOf[&o] = seg;
+    }
+  }
+  const bool entries = segOf.size() && segOf[&blk.back()] >= 0;
+  std::map<SegKey, Operation *> firstUse;
   std::map<Key, int64_t> slotOf;
+  std::set<Key> keys;
   for (auto &[tagged, eb] : expertBases) {
     if (eb.pcOff) continue;
     Key key = std::make_tuple(eb.idBase.getAsOpaquePointer(), eb.idOff, eb.stride);
-    Operation *&fu = firstUse[key];
+    keys.insert(key);
     for (Operation *u : tagged.getUsers())
-      if (Operation *a = blk.findAncestorOpInBlock(*u); a && (!fu || a->isBeforeInBlock(fu))) fu = a;
+      if (Operation *a = blk.findAncestorOpInBlock(*u)) {
+        Operation *&fu = firstUse[{key, entries ? segOf[a] : 0}];
+        if (!fu || a->isBeforeInBlock(fu)) fu = a;
+      }
     if (eb.stride > 0xFFFF && !slotOf.count(key)) slotOf[key] = int64_t(slotOf.size());
   }
   int64_t regs = 0;
   for (Operation &o : *regB.getBlock()) regs += isa<sahw::ParamOp, sahw::PrivateOp>(o);
-  const bool late = regs + int64_t(firstUse.size()) > 8;
+  const bool late = regs + int64_t(keys.size()) > 8;
+  if (late && entries && !slotOf.empty())
+    return fail("expert slice: a computed entry with offsets beyond LDPARAM's factor");
   if (late && !slotOf.empty() && (!scratch || scratch->n * int64_t(esize(scratch->et)) < 8 * int64_t(slotOf.size())))
     return fail("expert slice: the scratch binding too small for the experts' byte offsets");
+  std::map<SegKey, Value> pOfSeg;
   for (auto &[tagged, eb] : expertBases) {
     auto key = std::make_tuple(eb.idBase.getAsOpaquePointer(), eb.idOff, eb.stride);
     Value pcP = eb.pcOff ? paramFor(*eb.pcOff) : Value();
+    // (late with entries: each position's own PARAM, at its first use there)
+    if (!eb.pcOff && late && entries) {
+      for (OpOperand &use : llvm::make_early_inc_range(tagged.getUses())) {
+        Operation *op = use.getOwner();
+        Operation *a = blk.findAncestorOpInBlock(*op);
+        SegKey sk{key, segOf[a]};
+        Value &p = pOfSeg[sk];
+        if (!p) {
+          if (eb.stride <= 0 || eb.maxId * eb.stride >= (int64_t(1) << 31))
+            return fail("expert slice: the table's byte offsets beyond 32 bits");
+          p = privateParam();
+          OpBuilder lb(firstUse[sk]);
+          sahw::LdParamOp::create(lb, loc, eb.idBase, p, eb.idOff, eb.stride, 0, ValueRange{});
+        }
+        use.set(eb.real);
+        auto addP = [&](auto o, int32_t field) -> bool {
+          SmallVector<int32_t> fields(o.getDynFields());
+          SmallVector<bool> adds(o.getDynAdd());
+          if (fields.size() >= 2) return fail("expert slice: a DMA with no dynamic slot left");
+          for (auto [fl, ad] : llvm::zip(fields, adds))
+            if (fl == field && !ad) return fail("expert slice: a DMA whose address a PARAM replaces");
+          fields.push_back(field);
+          adds.push_back(true);
+          o.getDynMutable().append(p);
+          o.setDynFields(fields);
+          o.setDynAdd(adds);
+          return true;
+        };
+        bool ok;
+        if (auto o = dyn_cast<sahw::LdOp>(op)) ok = addP(o, ::sa::DYN_DMA_DDR);
+        else if (auto o = dyn_cast<sahw::StOp>(op)) ok = addP(o, ::sa::DYN_DMA_DDR);
+        else if (auto o = dyn_cast<sahw::LdParamOp>(op)) ok = addP(o, ::sa::DYN_LDPARAM_ADDR);
+        else ok = fail("expert slice read by " + op->getName().getStringRef().str());
+        if (!ok) return false;
+      }
+      tagged.getDefiningOp()->erase();
+      continue;
+    }
     Value &p = eb.pcOff ? pcP : pOf[key];
     if (!p) {
       if (eb.stride <= 0 || eb.maxId * eb.stride >= (int64_t(1) << 31))
         return fail("expert slice: the table's byte offsets beyond 32 bits");
       p = privateParam();
-      OpBuilder lb = late && firstUse[key] ? OpBuilder(firstUse[key]) : pb;   // (where the LDPARAM goes)
+      Operation *fu = firstUse[{key, 0}];
+      OpBuilder lb = late && fu ? OpBuilder(fu) : pb;   // (where the LDPARAM goes)
       if (eb.stride <= 0xFFFF) {
         sahw::LdParamOp::create(lb, loc, eb.idBase, p, eb.idOff, eb.stride, 0, ValueRange{});
       } else if (late) {
@@ -468,6 +527,7 @@ bool Lowerer::lowerBlock(Block &block) {
     // a clamp of a dynamic length that never takes effect (linOf: read through it by its users)
     if (isa<arith::MinUIOp, arith::MinSIOp>(op) && linOf(op->getResult(0))) continue;
     if (auto l = dyn_cast<sahl::LoadOp>(op)) {
+      invalidateBcast(l.getDst());
       bool rawTopkInput = false;
       for (auto topk : block.getOps<sahl::TopkOp>())
         rawTopkInput |= topk.getScores() == l.getDst();
@@ -486,6 +546,7 @@ bool Lowerer::lowerBlock(Block &block) {
       continue;
     }
     if (auto fl = dyn_cast<linalg::FillOp>(op)) {
+      for (Value init : fl.getDpsInits()) invalidateBcast(init);
       // The RISC-V-only raw Top-k kernel starts from these exact sentinels in
       // registers. The tensor fills were fused into its dispatch; emitting a
       // separate descriptor fill would be redundant (and i32 fills are not
@@ -549,6 +610,7 @@ bool Lowerer::lowerBlock(Block &block) {
         locals = std::move(kept);
         bcastOf = std::move(savedBcast);
       }
+      for (Value init : g.getDpsInits()) invalidateBcast(init);   // (written: its broadcast copies are stale)
       continue;
     }
     if (auto sc = dyn_cast<sahl::ScatterOp>(op)) {
@@ -556,6 +618,7 @@ bool Lowerer::lowerBlock(Block &block) {
       continue;
     }
     if (auto cp = dyn_cast<memref::CopyOp>(op)) {
+      invalidateBcast(cp.getTarget());
       // local -> local (an expanded kernel's step): one VE copy, exact (the
       // integer VE for int32; sa.advance: the destination moving on with the loop, ACC words)
       auto s = bufOf(cp.getSource()), t = bufOf(cp.getTarget());
@@ -1595,6 +1658,21 @@ std::optional<LocalBuf> Lowerer::materialize(Value t) {
   sahw::LdOp::create(bb, loc, r->base, r->off, int64_t(l.la), 1, int64_t(bytes), int64_t(bytes), 0, ValueRange{});
   locals[t] = l;
   return l;
+}
+
+void Lowerer::invalidateBcast(Value written) {
+  auto root = [](Value v) {
+    while (Operation *d = v.getDefiningOp()) {
+      if (!isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp>(d)) break;
+      v = d->getOperand(0);
+    }
+    return v;
+  };
+  Value r = root(written);
+  SmallVector<Value> stale;
+  for (auto &kv : bcastOf)
+    if (root(kv.first) == r) stale.push_back(kv.first);
+  for (Value v : stale) bcastOf.erase(v);
 }
 
 std::optional<LocalBuf> Lowerer::scalarBcast(Value v, const LocalBuf &l) {

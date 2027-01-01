@@ -12,6 +12,7 @@
 #include <functional>
 #include <cstring>
 #include <map>
+#include <set>
 #include <memory>
 
 #include "../target/DescList.h"
@@ -286,6 +287,8 @@ private:
 
   // one word with the scalar (element 0 of l) in every lane
   std::optional<LocalBuf> scalarBcast(Value v, const LocalBuf &l);
+  // a buffer written: its broadcast copies (scalarBcast, perElementBcast) are stale
+  void invalidateBcast(Value written);
   // one word per element (n values, packed) : replicate each word D times, D x D transposes
   std::optional<LocalBuf> perElementBcast(Value v, const LocalBuf &l, int64_t n);
   // broadcast words (one per element) -> packed: a D x D TRANSPOSE of each

@@ -3620,6 +3620,251 @@ bool expandAttnChunkBlocked(sahl::KernelOp k, AttnChunkPlan c, const ::sa::Layou
 // up to its store, in a scope of their own (its local memory released after
 // it). Operations another pair also uses (constants, views, the ids' reads)
 // stay outside. False (nothing changed) if the pairs do not split so.
+// The pairs across each other (docs/moe_prefill_design.md G4, K2's order for
+// experts): pair p's operations in three parts, its gate / up chunks G_p (up to
+// the tail's marker, after the FFN kernel), its tail T_p (the amax and the int8 h, up to the down's
+// marker) and its down D_p (the GEMVs, the epilogue, the record's store).
+// Position p's scope holds G_p, D_{p-1}, T_p: a pair's down follows the next
+// pair's weight stream. The last pair's down follows in a scope of its own.
+// Entered at position S (sahw.entry), D_{S-1} runs on whatever its inputs hold:
+// it writes only record S - 1, of rows below 2 S, which nothing reads, and it
+// loads its own PARAMs (the entry's caches). What links D_p to T_p, a scope
+// apart: the buffers defined before the pairs (the row scales, h_q), reserved
+// once before the first pair; a pair's own buffer, the same one every other
+// pair; a view used by both, placed before the first pair. Anything else: not
+// interleaved (false, nothing changed). On the current hardware (an in-order
+// front end, a scoreboard by bank) the order gains little; with H2's dispatch
+// it reaches the weight stream's bound (design §15).
+// SA_MOE_INTERLEAVE=0 keeps one scope a pair, =2 a pair's parts in one scope.
+
+// (whether o is one of the pairs' own operations)
+static bool partOf0(Operation *o, ArrayRef<std::pair<SmallVector<Operation *>, Operation *>> plan) {
+  for (auto &pl : plan)
+    if (llvm::is_contained(pl.first, o)) return true;
+  return false;
+}
+
+static bool interleavePairs(func::FuncOp f,
+                            ArrayRef<std::pair<SmallVector<Operation *>, Operation *>> plan) {
+  const char *mode = getenv("SA_MOE_INTERLEAVE");
+  if (mode && std::string(mode) == "0") return false;
+  const bool ownOrder = mode && std::string(mode) == "2";   // (debugging: G_p T_p D_p, the parts' own order)
+  const bool stats = getenv("SA_EXPAND_STATS");
+  Block &blk = f.getBody().front();
+  // (cross: the pair's own buffers used in both scopes; crossRes their reserves)
+  struct Parts { SmallVector<Operation *> g, t, d, hoisted, cross, crossRes; };
+  std::vector<Parts> parts;
+  auto why = [&](const char *m) {
+    if (stats) llvm::errs() << "sa-expand: pairs not interleaved: " << m << "\n";
+    return false;
+  };
+  auto isView = [](Operation *o) {
+    return isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp>(o);
+  };
+  auto root = [&](Value v) {
+    while (Operation *d = v.getDefiningOp()) {
+      if (!isView(d)) break;
+      v = d->getOperand(0);
+    }
+    return v;
+  };
+  for (auto &pl : plan) {
+    ArrayRef<Operation *> mv = pl.first;
+    int64_t dAt = -1, tAt = -1;
+    for (int64_t i = 0; i < int64_t(mv.size()); ++i) {
+      if (mv[i]->hasAttr("sa.moe.down_start")) dAt = i;
+      if (mv[i]->hasAttr("sa.moe.tail_start")) tAt = i;
+    }
+    if (dAt < 0 || tAt < 0 || tAt > dAt) return why("no tail or down marker");
+    Parts pp;
+    llvm::DenseMap<Operation *, int> partOf;
+    for (int64_t i = 0; i < int64_t(mv.size()); ++i)
+      if (i != dAt) partOf[mv[i]] = i < tAt ? 0 : i < dAt ? 1 : 2;
+    // (an allocation, a view or a constant whose users are all in one later part:
+    // in that part, e.g. the down's accumulator allocated before its marker)
+    for (int64_t i = int64_t(mv.size()) - 1; i >= 0; --i) {
+      Operation *o = mv[i];
+      if (i == dAt || !(isa<memref::AllocOp, arith::ConstantOp>(o) || isView(o))) continue;
+      int users = -1;
+      bool one = true;
+      for (Value r : o->getResults())
+        for (Operation *u : r.getUsers()) {
+          Operation *t = blk.findAncestorOpInBlock(*u);
+          int q = t && partOf.count(t) ? partOf[t] : -2;
+          if (users == -1) users = q;
+          else if (users != q) one = false;
+        }
+      if (one && users > partOf[o]) partOf[o] = users;
+    }
+    // what two parts in different scopes use: a pure view or constant of what is
+    // defined outside the pair goes before the first pair. G_p and T_p are in
+    // position p's scope, D_p in the next one (SA_MOE_INTERLEAVE=2: all in one)
+    auto scopeOf = [&](int q) { return ownOrder ? 0 : q == 2 ? 1 : 0; };
+    // the pair's own buffers used in both scopes: pair p's those of pair p - 2
+    // (two copies, reserved before the first pair for the dispatch)
+    llvm::DenseMap<Operation *, unsigned> groups;
+    for (Operation *o : mv)
+      if (o != mv[dAt])
+        o->walk([&](Operation *x) {
+          for (Value w : x->getOperands())
+            if (auto a = root(w).getDefiningOp<memref::AllocOp>(); a && partOf.count(a))
+              groups[a] |= 1u << scopeOf(partOf[o]);
+        });
+    llvm::DenseSet<Operation *> crossers;
+    for (Operation *o : mv)
+      if (isa<memref::AllocOp>(o) && groups.lookup(o) == 3u) {
+        crossers.insert(o);
+        pp.cross.push_back(o);
+      }
+    llvm::DenseSet<Operation *> moved;
+    for (Operation *o : mv) {
+      if (o == mv[dAt] || crossers.contains(o)) continue;
+      if (auto rs = dyn_cast<sahl::ReserveOp>(o); rs && crossers.contains(rs.getBuffer().getDefiningOp())) {
+        pp.crossRes.push_back(o);
+        moved.insert(o);
+        continue;
+      }
+      bool cross = false;
+      for (Value r : o->getResults())
+        for (Operation *u : r.getUsers()) {
+          Operation *t = blk.findAncestorOpInBlock(*u);
+          if (t && partOf.count(t) && scopeOf(partOf[t]) != scopeOf(partOf[o])) cross = true;
+        }
+      if (!cross) continue;
+      if (!isView(o) && !isa<arith::ConstantOp>(o)) {
+        if (stats) llvm::errs() << "sa-expand: used by two parts: " << *o << "\n";
+        return why("a local buffer or value used by two parts of a pair");
+      }
+      for (Value v : o->getOperands())
+        if (Operation *d = v.getDefiningOp(); d && partOf.count(blk.findAncestorOpInBlock(*d)) &&
+                                              !moved.contains(blk.findAncestorOpInBlock(*d)) && !crossers.contains(d)) {
+          if (stats) llvm::errs() << "sa-expand: used by two parts: " << *o << "\n";
+          return why("a view of a pair's own buffer used by two parts");
+        }
+      moved.insert(o);
+      pp.hoisted.push_back(o);
+    }
+    for (int64_t i = 0; i < int64_t(mv.size()); ++i)
+      if (i != dAt && !moved.contains(mv[i]) && !crossers.contains(mv[i])) {
+        int q = partOf[mv[i]];
+        (q == 0 ? pp.g : q == 1 ? pp.t : pp.d).push_back(mv[i]);
+      }
+    if (pp.g.empty() || pp.t.empty() || pp.d.empty()) return why("an empty part");
+    parts.push_back(std::move(pp));
+  }
+  // the buffers defined before the pairs that D reads (T's results: the row
+  // scales, h_q): reserved once, before the first pair, for the dispatch (T_{p+1}
+  // writes them after D_p, in the same scope); their reserves in the pairs dropped
+  auto shared = [&](Value v) -> memref::AllocOp {
+    auto a = v.getDefiningOp<memref::AllocOp>();
+    return a && a->getBlock() == &blk && a->hasAttr("sa.mem") && !partOf0(a, plan) ? a : memref::AllocOp();
+  };
+  llvm::DenseSet<Value> usedLate;                   // (by D)
+  for (auto &pp : parts)
+    for (auto *v : {&pp.g, &pp.t, &pp.d})
+      for (Operation *o : *v)
+        o->walk([&](Operation *x) {
+          for (Value w : x->getOperands())
+            if (Value r = root(w); shared(r) && (v == &pp.d || ownOrder)) usedLate.insert(r);
+        });
+  SmallVector<memref::AllocOp> bufs;                // (in the order they are defined)
+  for (Value v : usedLate) bufs.push_back(shared(v));
+  llvm::sort(bufs, [](memref::AllocOp x, memref::AllocOp y) { return x->isBeforeInBlock(y); });
+  // (one of those kept as the model of the new one)
+  llvm::DenseMap<Value, Operation *> model;
+  SmallVector<Operation *> dropReserve;
+  for (auto &pp : parts)
+    for (auto *v : {&pp.g, &pp.t, &pp.d})
+      llvm::erase_if(*v, [&](Operation *o) {
+        auto rs = dyn_cast<sahl::ReserveOp>(o);
+        if (!rs || !usedLate.contains(rs.getBuffer())) return false;
+        model.try_emplace(rs.getBuffer(), o);
+        dropReserve.push_back(o);
+        return true;
+      });
+  // (nothing fails from here; where the scopes go, before anything is erased; a
+  // placeholder before the first pair: what goes there, in order, before it)
+  Operation *at = plan.back().first.back()->getNextNode();
+  for (auto &pl : plan)
+    for (Operation *o : pl.first)
+      if (o->hasAttr("sa.moe.down_start") && o == at) at = at->getNextNode();
+  OpBuilder ab0(plan.front().first.front());
+  Operation *anchor = arith::ConstantIndexOp::create(ab0, f.getLoc(), 0);
+  // (a pair's buffers across the scopes: one of the same kind from the pool of
+  // its parity, or placed before the first pair and added to it)
+  SmallVector<Operation *> pool[2];
+  for (size_t p = 0; p < parts.size(); ++p) {
+    SmallVector<Operation *> &pl = pool[p & 1];
+    SmallVector<bool> taken(pl.size(), false);
+    for (Operation *c : parts[p].cross) {
+      SmallVector<Operation *> res;
+      for (Operation *r : parts[p].crossRes)
+        if (cast<sahl::ReserveOp>(r).getBuffer().getDefiningOp() == c) res.push_back(r);
+      size_t j = 0;
+      while (j < pl.size() && (taken[j] || pl[j]->getResult(0).getType() != c->getResult(0).getType() ||
+                               pl[j]->getAttrs() != c->getAttrs()))
+        ++j;
+      if (j < pl.size()) {
+        taken[j] = true;
+        for (Operation *r : res) r->erase();
+        c->replaceAllUsesWith(pl[j]);
+        c->erase();
+        continue;
+      }
+      c->moveBefore(anchor);
+      for (Operation *r : res) r->moveBefore(anchor);
+      pl.push_back(c);
+      taken.push_back(true);
+    }
+  }
+  for (auto &pp : parts)
+    for (Operation *o : pp.hoisted) o->moveBefore(anchor);
+  OpBuilder rb(anchor);
+  for (memref::AllocOp a : bufs) {
+    // h_q (int8, D's x) in SPAD_A bank 1: G_{p+1}'s x, in bank 0, then loads
+    // without waiting on T_p's writes to it (the scoreboard tracks a bank)
+    auto m = a->getAttrOfType<StringAttr>("sa.mem");
+    if (m && m.getValue() == "spad_a" && cast<MemRefType>(a.getType()).getElementType().isInteger(8))
+      a->setAttr("sa.spad_high", UnitAttr::get(f.getContext()));
+    if (Operation *m = model.lookup(a.getResult())) {
+      rb.clone(*m);
+      continue;
+    }
+    auto l = a->getAttrOfType<StringAttr>("sa.layout");
+    sahl::ReserveOp::create(rb, a.getLoc(), a.getResult(), l && l.getValue() == "bcast");
+  }
+  for (Operation *o : dropReserve) o->erase();
+  anchor->erase();
+  OpBuilder b(at);
+  auto scope = [&](std::optional<int64_t> index) {
+    auto sc = sahl::ScopeOp::create(b, f.getLoc(), /*keep=*/true, IntegerAttr());
+    if (index) sc->setAttr("sa.moe.pair", b.getI64IntegerAttr(*index));
+    return &sc.getBody().emplaceBlock();
+  };
+  auto into = [](Block *sb, ArrayRef<Operation *> v) {
+    for (Operation *o : v) o->moveBefore(sb, sb->end());
+  };
+  const int64_t n = int64_t(parts.size());
+  if (ownOrder) {
+    for (int64_t p = 0; p < n; ++p) {
+      Block *sb = scope(p);
+      into(sb, parts[p].g), into(sb, parts[p].t), into(sb, parts[p].d);
+    }
+  } else {
+    // position p: G_p, D_{p-1}, T_p (K2's order for the experts): D_{p-1} after
+    // G_p's weight stream, T_p after it
+    for (int64_t p = 0; p < n; ++p) {
+      Block *sb = scope(p);
+      into(sb, parts[p].g);
+      if (p) into(sb, parts[p - 1].d);
+      into(sb, parts[p].t);
+    }
+    into(scope(std::nullopt), parts[n - 1].d);
+  }
+  if (stats) llvm::errs() << "sa-expand: " << n << " pairs interleaved\n";
+  return true;
+}
+
 static bool scopePairs(func::FuncOp f) {
   Block &blk = f.getBody().front();
   // each store of a pair's y right after the last operation using y (the
@@ -3654,6 +3899,9 @@ static bool scopePairs(func::FuncOp f) {
   }
   auto done = [&](bool r) {
     for (Operation *m : marks) m->erase();
+    f.walk([](Operation *o) {
+      if (o->hasAttr("sa.moe.down_start") || o->hasAttr("sa.moe.tail_start")) o->erase();
+    });
     return r;
   };
   if (segs.size() < 2) return done(false);
@@ -3694,6 +3942,7 @@ static bool scopePairs(func::FuncOp f) {
   Operation *anchor = plan.front().first.front();   // (pair 0's first operation)
   for (Operation *o : outside)
     if (anchor->isBeforeInBlock(o)) o->moveBefore(anchor);
+  if (interleavePairs(f, plan)) return done(true);
   int64_t index = 0;
   for (auto &pl : plan) {
     SmallVector<Operation *> &mv = pl.first;
@@ -3797,6 +4046,9 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
         continue;
       }
       if (k.getKind() == "gemv_acc") {
+        if (moePairs)                            // (a pair's down: scopePairs interleaves from here)
+          OpBuilder(k).create<arith::ConstantIndexOp>(k.getLoc(), 0)->setAttr("sa.moe.down_start",
+                                                                              UnitAttr::get(f.getContext()));
         for (Operation &o : k.getBody().front()) {
           auto g = dyn_cast<linalg::GenericOp>(&o);
           if (!g || !o.hasAttr("sahl.anchor")) continue;
@@ -3822,9 +4074,13 @@ struct SahlExpandKernelsPass : public PassWrapper<SahlExpandKernelsPass, Operati
         continue;
       }
       if (k.getKind() == "ffn") {
-        if (moePairs)
+        if (moePairs) {
           OpBuilder(k).create<arith::ConstantIndexOp>(k.getLoc(), 0)->setAttr("sa.moe.pair_start",
                                                                               UnitAttr::get(f.getContext()));
+          // (after the kernel: its chunks end, its tail (the amax, the int8 h) follows)
+          OpBuilder ab(k->getBlock(), std::next(k->getIterator()));
+          ab.create<arith::ConstantIndexOp>(k.getLoc(), 0)->setAttr("sa.moe.tail_start", UnitAttr::get(f.getContext()));
+        }
         for (Operation &o : k.getBody().front()) {
           auto g = dyn_cast<linalg::GenericOp>(&o);
           if (!g || !o.hasAttr("sahl.anchor")) continue;

@@ -1,7 +1,7 @@
 # MoE prefill: a chunk's rows grouped by expert
 
 Status (2027-01-01): design; G0 done (§9: passes, on the condition that a pair's
-per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11). Supersedes the M6 section of
+per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11); G3 done (§12–§14); G4 done (§15). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
 it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
@@ -321,7 +321,7 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 | **G1** (done, §10) | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
 | **G2** (done, §11) | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
 | **G3** (done, §12–§14) | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
-| **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
+| **G4** (done, §15) | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
 | **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
 
 G1 is useful alone: Granite gets a correct prefill, bit-exact through the fallback,
@@ -844,3 +844,74 @@ the pairs' boundaries (not yet broken down): each pair's tail (amax, int8 h,
 down) waits on its own gating, and the next pair's stream waits on that tail. That is G4's schedule across pairs
 (K2's order G_p, G_{p+1}, D_p).
 
+
+## 15. G4: the schedule across the pairs (2027-01-01)
+
+### 15.1 The form
+
+`interleavePairs` (`SahlExpandKernels.cpp`, after scopePairs has hoisted what
+the pairs share) cuts each pair at two markers that the expansion now leaves:
+`sa.moe.tail_start` after the FFN kernel and `sa.moe.down_start` before the
+down projection. That gives three parts:
+- G_p, the gate / up chunks;
+- T_p, the tail (the amax and the int8 h);
+- D_p, the down GEMVs, the epilogue and the record's store.
+
+Position p's scope holds G_p, D_{p-1}, T_p (K2's order for experts), and a last
+scope holds D_{P-1}. Entered at S, the position's D_{S-1} runs on whatever its
+inputs hold. It writes only record S - 1, whose rows (below 2 S) nothing reads.
+What the split needed:
+- **Lifetimes across a scope.** T_p's results (the row scales, h_q) are function-level
+  buffers reserved inside T_p, so their local memory ended with position p's scope,
+  before D_p read them in the next one. They are now reserved once, before the
+  first pair. A pair's own buffer used in both scopes takes the same buffer as
+  pair p - 2 (none in Granite's pairs).
+- **h_q in SPAD_A bank 1** (`sa.spad_high`), away from the next pair's x in bank 0.
+- **The expert offsets per position.** `applyExpertBases` loads a late offset again
+  in each position that uses it, since D_{S-1} may be the first thing that runs.
+- **A lowering bug.** `scalarBcast` / `perElementBcast` cached a scalar's broadcast
+  word across a later write of the scalar, which is what the interleaving exposed:
+  D_p read T_{p-1}'s row scale. The cache is now dropped when its buffer is written
+  (a generic, a load, a fill, a copy). No other dispatch of the corpus changed.
+
+`SA_MOE_INTERLEAVE=0` keeps one scope per pair, `=2` puts a pair's three parts in
+one scope (for debugging).
+
+### 15.2 The checks
+
+| Check | Result |
+|---|---|
+| 2 layers at MR = 2 (`l2_g3_mr2`, recompiled) | 215 executables, none on the host; the pairs dispatch 856,128 bytes (stride 166, was 156) |
+| `dispatch_check`: T = 64 `--dirty` with scores distinct and odd; T = 80 `--pos 0`; the pairs at S = 0, 1, 16 | 215 / 215 at each; OK |
+| MR = 1 (`l2_g3`), the pairs dispatch at S = 0, 1, 16 | OK (stride 207, was 197) |
+| `test_moe_sim.py --layers 2`, prompts of 24 and 32 tokens | B and C byte-equal; the host agreement unchanged |
+| lit, golden | 45 / 45; only the two pairs dispatches changed (re-recorded) |
+
+### 15.3 The model: the order needs the dispatch of H2
+
+The pairs dispatch at S = 8 (72 pairs), `qwen3g_cal.json`. H2 is `run_list_ooo`:
+a command waits only for earlier commands whose address ranges conflict.
+
+| Pairs dispatch | In order, 4 ports | In order, 8 ports | H2, 8 ports | LD busy (8) |
+|---|---:|---:|---:|---:|
+| G3, one scope per pair | 2.371M | 1.486M | 1.467M | 1.178M |
+| **G4, G_p D_{p-1} T_p** | 2.368M | **1.480M** | **1.201M** | 1.183M |
+| T_{p-1} after G_p's first chunk (h in two copies) | — | 1.744M | — | 1.193M |
+| T_{p-1} spread over G_p's bank-1 chunks | — | 1.552M | 1.298M | 1.183M |
+
+- **On the current hardware, G4 gains 0.4%.** The front end issues in order. D_{p-1}'s
+  epilogue waits for D's last GEMV, and T_p's commands wait on each other across
+  the VE and the transposes. While they wait, nothing after them issues, so G_{p+1}'s
+  weight stream does not start. The LD idles 0.15M before each pair's first
+  loads (`pm_gaps.py`: 0.21M before the down GEMVs in G3).
+- **With H2 the same order reaches the weight stream's bound**: 1.201M against
+  1.183M of LD busy. That is 16.7k cycles per pair, 18% below G3 (20.6k) and below
+  G0's 19.8k. G3 itself gains only 1% from H2. The schedule and the dispatch pay off
+  only together: a co-design result for the H2 item.
+- **Moving the tail does not help either.** T_{p-1} placed under G_p's stream
+  conflicts with it in the ACC, because the scoreboard tracks a bank. T reads h in
+  bank 0, and half of G's chunks write bank 0. Placed only under the chunks of bank 1,
+  it still does not fit: the gating keeps the VE about 80% busy there (935 of 1,186
+  cycles per chunk). Both variants are slower (above) and were removed.
+- **Acceptance.** G3's 20.6k per pair was already within 10% of G0's 19.8k (+4%).
+  G4 keeps that (20.6k) and makes the dispatch ready for H2.
