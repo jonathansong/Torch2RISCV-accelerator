@@ -626,6 +626,21 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   auto at = [&](llvm::Value *a, llvm::Value *j) { return b.CreateInBoundsGEP(arr, a, {e.c32(0), j}); };
   // the rows one after the other (a prefill chunk's M, docs/moe_prefill_design.md
   // G2): the three addresses advance by a row of each buffer
+  // SA_RV_STAMPS=1 (a measurement, the board's form only): a grouped Top-k adds
+  // its cycles and instructions (rdcycle, rdinstret) to mailbox words 0xE0..0xF0:
+  // the Top-k's cycles, the grouping's, the Top-k's instructions, the grouping's, the calls
+  const bool stamps = groupAttr && e.insn && getenv("SA_RV_STAMPS");
+  auto counter = [&](const char *which) {
+    auto *fty = llvm::FunctionType::get(e.i32, false);
+    return b.CreateCall(llvm::InlineAsm::get(fty, std::string(which) + " $0", "=r", /*hasSideEffects=*/true));
+  };
+  auto accumulate = [&](uint32_t off, llvm::Value *v) {
+    llvm::Value *a = b.CreateIntToPtr(e.c32(0xC0001F00u + off), e.ptr);
+    auto *old = b.CreateLoad(e.i32, a);
+    old->setVolatile(true);
+    b.CreateStore(b.CreateAdd(old, v), a)->setVolatile(true);
+  };
+  llvm::Value *c0 = stamps ? counter("rdcycle") : nullptr, *n0 = stamps ? counter("rdinstret") : nullptr;
   llvm::AllocaInst *rSlot = e.newSlot("topk.row");
   b.CreateStore(e.c32(0), rSlot);
   auto *rowLoop = llvm::BasicBlock::Create(e.ctx, "topk.row", e.fn);
@@ -716,7 +731,16 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
     b.CreateCondBr(b.CreateICmpULT(r1, e.c32(uint64_t(rows))), rowLoop, allDone);
     b.SetInsertPoint(allDone);
   }
+  llvm::Value *c1 = stamps ? counter("rdcycle") : nullptr, *n1 = stamps ? counter("rdinstret") : nullptr;
   if (groupAttr) buildGrouping(e, rows, k, experts, pmax, wstride, allArr, allIds, addrs[3]);
+  if (stamps) {
+    llvm::Value *c2 = counter("rdcycle"), *n2 = counter("rdinstret");
+    accumulate(0xE0, b.CreateSub(c1, c0));
+    accumulate(0xE4, b.CreateSub(c2, c1));
+    accumulate(0xE8, b.CreateSub(n1, n0));
+    accumulate(0xEC, b.CreateSub(n2, n1));
+    accumulate(0xF0, e.c32(1));
+  }
   return success();
 }
 

@@ -968,3 +968,37 @@ part, but only with H2's dispatch (§15.3).
 Decode also improves with the bundle (57.6 against 62.3 ms per step), because it is
 compiled at MR = 2: the decode MoE layer's GEMVs take two rows a command, and the
 FENCEs per step drop from 293 to 63–84.
+
+### 16.4 Where the router export's time goes (2027-01-01)
+
+The router export of a prefill layer (`reduction_449x16x8`: the Top-k of the 16
+rows, then the grouping, as RISC-V code on the core) was measured two ways.
+- **An A/B of the code's place.** `SA_RV_LMEM_SKIP` defaults to `prefill`, so the
+  loader keeps prefill's exports out of the core's local memory (T1: "a prompt's
+  run once"). This export runs once per chunk and layer, so it executes from DDR,
+  one AXI fetch per instruction. `board_profile --batch SA_RV_LMEM_SKIP=` places it.
+- **Cycle stamps.** Compiled with `SA_RV_STAMPS=1` (board form only), a grouped
+  Top-k adds `rdcycle` / `rdinstret` deltas to mailbox words 0xE0–0xF0: the
+  Top-k's cycles, the grouping's, their instructions, the calls. A script reads
+  them after the run (`build/moe/granite/g5_stamps`, the same export).
+
+Per call (one layer, one chunk of 16), the prompt of 32 tokens, 48 calls:
+
+| Code in | Top-k | Grouping | Sum | Chunk (24 layers) | Prefill of 32 tokens |
+|---|---:|---:|---:|---:|---:|
+| DDR (the default) | 535k cycles, CPI 25.4 | 156k, CPI 29.8 | 692k | 71.0M | 1,471 ms |
+| the core's local memory | **130k**, CPI 6.15 | **40k**, CPI 7.56 | 170k | **58.3M** | **1,216 ms** (26.3 tok/s) |
+
+Both parts execute the same instructions in either place: 21,079 for the Top-k
+(1,317 a row) and 5,250 for the grouping.
+- **The place of the code is 75% of the time.** In local memory, the chunk is
+  within 1% of §9.3's prediction (57.9M).
+- **The Top-k is three quarters of what is left.** Each row reads its 32 scores
+  one `ldparam` at a time: a PCPI fence and an uncached DDR load, 512 a call.
+  The grouping's stores go to the table in DDR. The core's own work takes about
+  4 CPI.
+- **Next.** Placing the router exports in local memory is a change of the
+  loader's default: skip `prefill` except `rv_only` exports. Then the Top-k's reads
+  can be cut: one fence per row, not per score, and the scores read as a burst (or
+  a DMA into local memory). The grouping's table can be built in local memory and
+  stored once.
