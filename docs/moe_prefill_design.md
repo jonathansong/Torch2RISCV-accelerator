@@ -1022,3 +1022,31 @@ same.
 The time to first token is now 1.63× (32 tokens) and 1.62× (128 tokens) faster
 than decoding the prompt (about 1,990 and 7,950 ms at 62.1–62.3 ms per step), and
 the chunk is within 2% of §9.3's prediction.
+
+### 16.6 The Top-k's reads (2027-01-02)
+
+The Top-k (decode's and the router's, `buildRawTopk`) fenced before each score,
+because it read the scores through `ldparam`. It now fences once per call and then
+loads each score directly (`ldword`). The scores were stored by an earlier dispatch,
+and the Top-k issues no command. `SA_RV_TOPK_FENCE=1` restores the old form. The
+host's form is unchanged, so the sim's results are too. In the corpus, the MoE
+models' Top-k dispatches change (9).
+
+| On the board, prompt of 32 | Before | One fence per call |
+|---|---:|---:|
+| Top-k per call (stamps) | 129.7k cycles, 21,079 instructions | 125.8k, 20,567 |
+| The router export, 24 layers of a chunk | 4.11M | 4.01M |
+| `llm` | bit-exact 5 / 5 | bit-exact 5 / 5 |
+| Prefill of 32 / 128 tokens | 1,220 / 4,903 ms | 1,214 / 4,896 ms |
+
+**The reads are not what the Top-k's time is.** The fences cost about 8 cycles each.
+`SA_RV_OBJ=<file>` writes the board's object for `llvm-objdump`. In it, the
+insertion is fully unrolled and the 8 keys stay in registers. A score that does
+not enter the top 8 takes about 14 instructions, one of them the DDR load. Each of
+the about 19 insertions per row (8 of 32) shifts about 4 places of the values and
+ids arrays in the stack, about 60 instructions. An insertion therefore costs about
+four scores. At about 4.5 CPI for the other instructions, the 512 DDR loads are a
+quarter to a third of the Top-k's 126k cycles (an estimate, not measured apart).
+The router is now 6.9% of a chunk. An unsorted top 8 with a running minimum, sorted
+once per row, would save perhaps a third of the Top-k's instructions, under 2% of
+a chunk. The remaining prefill gap is elsewhere (§15.3: H2's dispatch).

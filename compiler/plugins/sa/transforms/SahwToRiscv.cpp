@@ -214,6 +214,14 @@ struct RvEmitter {
     ld->setVolatile(true);
     return ld;
   }
+  // a word at a DDR address, no fence (after one: the Top-k's scores, which its own
+  // stores do not touch); the host's form is ldparam's
+  llvm::Value *ldword(llvm::Value *addr) {
+    if (!insn) return ldparam(addr);
+    auto *ld = b.CreateLoad(i32, b.CreateIntToPtr(addr, ptr));
+    ld->setVolatile(true);
+    return ld;
+  }
   // a 32-bit word stored at a DDR address (a scalar kernel's result: the MoE Top-2)
   void store32(llvm::Value *addr, llvm::Value *v) {
     if (!insn) {
@@ -641,6 +649,11 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
     b.CreateStore(b.CreateAdd(old, v), a)->setVolatile(true);
   };
   llvm::Value *c0 = stamps ? counter("rdcycle") : nullptr, *n0 = stamps ? counter("rdinstret") : nullptr;
+  // one fence for the call: the scores were stored by an earlier dispatch, and
+  // nothing here issues a command (a fence per score was 512 a prefill chunk's
+  // call, docs/moe_prefill_design.md §16.4); SA_RV_TOPK_FENCE=1: as before
+  const bool fenceEach = getenv("SA_RV_TOPK_FENCE") != nullptr;
+  if (e.insn && !fenceEach) e.fenceInsn(e.c32(0));
   llvm::AllocaInst *rSlot = e.newSlot("topk.row");
   b.CreateStore(e.c32(0), rSlot);
   auto *rowLoop = llvm::BasicBlock::Create(e.ctx, "topk.row", e.fn);
@@ -671,7 +684,8 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
 
   b.SetInsertPoint(loop);
   llvm::Value *i = b.CreateLoad(e.i32, iSlot);
-  llvm::Value *x = e.ldparam(b.CreateAdd(addrs[0], b.CreateShl(i, e.c32(2))));
+  llvm::Value *sAddr = b.CreateAdd(addrs[0], b.CreateShl(i, e.c32(2)));
+  llvm::Value *x = fenceEach ? e.ldparam(sAddr) : e.ldword(sAddr);
   llvm::Value *xc = b.CreateSelect(b.CreateICmpEQ(b.CreateAnd(x, e.c32(0x7FFFFFFF)), e.c32(0)), e.c32(0), x);
   llvm::Value *key = b.CreateXor(xc, b.CreateOr(b.CreateAShr(xc, e.c32(31)), e.c32(0x80000000)));
   // NaN: key 0, never above the k-th (the topk's ordered > never takes it)
@@ -879,6 +893,11 @@ LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const Seriali
     if (tm->addPassesToEmitFile(pm, os, nullptr, llvm::CodeGenFileType::ObjectFile))
       return where->emitError("sa riscv: cannot emit an object");
     pm.run(mod);
+  }
+  if (const char *path = getenv("SA_RV_OBJ")) {    // (the object, for llvm-objdump)
+    std::error_code ec;
+    llvm::raw_fd_ostream os(path, ec);
+    if (!ec) os.write(obj.data(), obj.size());
   }
   auto file = llvm::object::ObjectFile::createObjectFile(
       llvm::MemoryBufferRef(llvm::StringRef(obj.data(), obj.size()), "sa_riscv.o"));
