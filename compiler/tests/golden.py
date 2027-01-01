@@ -70,6 +70,10 @@ CASES = [
     # one dispatch per decode MoE layer (docs/moe_small_items_design.md K1, --iree-sa-moe-fuse-experts): the
     # k experts' FFNs, their downs as GEMVs of a local x, the terms summed one at a time; Granite, 2 layers
     ("moe_granite_fused", "build/moe/granite/l2_fused/sa_sources", ["--iree-sa-max-dynamic=64"]),
+    # MoE prefill grouped by expert (docs/moe_prefill_design.md G3): the chunk's Top-k with the grouping
+    # and its weight column, the gather of the slots' rows, every pair's FFN and down over 2 rows
+    # (expert slices at the table's offsets, one scope a pair), the combine reading the records; Granite, 2 layers
+    ("moe_granite_g3", "build/moe/granite/l2_g3/sa_sources", ["--iree-sa-max-dynamic=64"]),
     # the packed K cache (SA_K_PACKED, docs/long_context_attention.md §6): q . K^T on the GEMV unit,
     # the chunk kernel's K blocks without a transpose, the group write; 2 layers, D = 16, 4 ports, MR = 2,
     # row pitch; Qwen3 (G = 2, head_dim 128), SmolLM2 (G = 3, head_dim 64) and Gemma (one KV head:

@@ -78,10 +78,11 @@ def f32_val(bits):
     return np.asarray(bits, np.uint32).view(np.float32)
 
 
-def group_rows(ids, experts, pmax):
+def group_rows(ids, experts, pmax, wstride=0):
     """A prefill chunk's MoE grouping (docs/moe_prefill_design.md §4.3; the table's
     layout: FormMoeRegions.cpp, iree-sa-group-moe-rows) from the Top-k ids [M, k]:
-    i32 words [S, pair experts [P_max], slot rows [2 P_max], slot of (r, j) [M k]]."""
+    i32 words [S, pair experts [P_max], slot rows [2 P_max], slot of (r, j) [M k]],
+    and with a weight stride, the pairs' expert * wstride [P_max] (0 below S)."""
     ids = np.asarray(ids, np.int64)
     rows, k = ids.shape
     count = np.bincount(ids.ravel(), minlength=experts)[:experts]
@@ -101,17 +102,22 @@ def group_rows(ids, experts, pmax):
                 expert[p] = e
                 slot_row[2 * p + 1] = r          # (an odd group's dummy: repeats the first row)
             combine[r * k + j] = 2 * p + f % 2
-    return np.concatenate([[s], expert, slot_row, combine])
+    words = [[s], expert, slot_row, combine] + ([expert * wstride] if wstride else [])
+    return np.concatenate(words)
 
 
 # --------------------------------------------------------------------------- buffers
 NP = {"f32": np.float32, "i8": np.int8, "i32": np.int32, "i64": np.int64, "i16": np.int16, "i1": np.uint8}
 
 
-def read_tensor(buf, offset, shape, et):
+def read_tensor(buf, offset, shape, et, sl=None):
+    """The tensor at offset (or its slice sl, taken before the conversion: a
+    slice of a large table does not keep the whole converted table alive)."""
     dt = np.dtype(NP[et])
     n = int(np.prod(shape)) if shape else 1
-    raw = np.frombuffer(bytes(buf[offset:offset + n * dt.itemsize]), dt).reshape(shape)
+    raw = np.frombuffer(memoryview(buf)[offset:offset + n * dt.itemsize], dt).reshape(shape)
+    if sl is not None and shape:
+        raw = raw[sl]
     if et == "f32":
         return T(raw.view(np.uint32).copy(), et)
     return T(raw.astype(np.int64), et)
@@ -372,9 +378,8 @@ class Interp:
         binding, offset, dims, et = self._full((sub[0], sub[1], sub[2], list(sub[3])), src)
         first = seg[0] + seg[1]
         offs, sizes, strides = self._slice_args(op, first)
-        full = read_tensor(self.buffers[binding], offset, dims, et)
         sl = tuple(slice(o, o + s * st, st) for o, s, st in zip(offs, sizes, strides))
-        arr = full.arr[sl] if dims else full.arr
+        arr = read_tensor(self.buffers[binding], offset, dims, et, sl).arr
         rt = ir.RankedTensorType(op.results[0].type)
         dims = list(np.asarray(arr).shape)
         while len(dims) > rt.rank:                    # rank-reducing load: drop unit dimensions
@@ -480,11 +485,11 @@ class Interp:
 
     def op_linalg_generic(self, op):
         if "sa.moe.group" in op.attributes:          # (the body a placeholder: its meaning on the core)
-            m, k, e, pmax = list(ir.DenseI64ArrayAttr(op.attributes["sa.moe.group"]))
+            m, k, e, pmax, *ws = list(ir.DenseI64ArrayAttr(op.attributes["sa.moe.group"]))
             ids = self.val(op.operands[0])
             if tuple(ids.arr.shape) != (m, k):
                 raise NotImplementedError("oracle: sa.moe.group of other ids")
-            table = group_rows(ids.arr, e, pmax)
+            table = group_rows(ids.arr, e, pmax, ws[0] if ws else 0)
             if len(op.results):
                 self.set(op.results[0], T(table, "i32"))
             else:
@@ -527,7 +532,22 @@ class Interp:
 
     def _generic(self, op, maps, ins, outs, ranges, red, sl):
         """The generic over `ranges`, or over the slice sl = (loop, start, length):
-        (results, the result axis of that loop)."""
+        (results, the result axis of that loop). The body's values are dropped
+        after it (a dispatch of many generics over large grids: an MoE prefill
+        chunk's pairs, docs/moe_prefill_design.md G3)."""
+        try:
+            return self._generic_body(op, maps, ins, outs, ranges, red, sl)
+        finally:
+            block = op.regions[0].blocks[0]
+            for a in block.arguments:
+                self.env.pop(a, None)
+            for o in block.operations:
+                for r in o.results:
+                    self.env.pop(r, None)
+            self.yielded = None
+            self.index_vals = None
+
+    def _generic_body(self, op, maps, ins, outs, ranges, red, sl):
         nloops = len(ranges)
         rng = list(ranges)
         if sl:

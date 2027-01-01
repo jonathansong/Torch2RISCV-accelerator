@@ -37,6 +37,16 @@ Value ddrRoot(Value v) {
   return {};
 }
 
+// An i32 scalar input read only as an index (a slot of the MoE grouping's table,
+// docs/moe_prefill_design.md G3): like an i64 position, it stays in DDR and the
+// lowering reads it through LDPARAM.
+bool indexScalarI32(linalg::GenericOp g, OpOperand *in) {
+  auto mt = dyn_cast<MemRefType>(in->get().getType());
+  if (!mt || mt.getRank() != 0 || !mt.getElementType().isInteger(32) || !g.isDpsInput(in)) return false;
+  BlockArgument a = g.getMatchingBlockArgument(in);
+  return !a.use_empty() && llvm::all_of(a.getUsers(), [](Operation *u) { return isa<arith::IndexCastOp>(u); });
+}
+
 namespace {
 
 bool isIdentityCopy(linalg::GenericOp g) {
@@ -668,8 +678,10 @@ void replaceGathers(func::FuncOp f, const TargetConfig &cfg) {
     int nloops = 0;
     auto dom = gatherDomain(g, cfg, nloops);
     bool hasScalar = false;
-    for (Value in : g.getDpsInputs())
-      if (auto mt = dyn_cast<MemRefType>(in.getType()); mt && mt.getElementType().isInteger(64)) hasScalar = true;
+    for (OpOperand *in : g.getDpsInputOperands())
+      if (auto mt = dyn_cast<MemRefType>(in->get().getType());
+          mt && (mt.getElementType().isInteger(64) || indexScalarI32(g, in)))
+        hasScalar = true;
     for (memref::LoadOp ld : lds) {
       OpBuilder b(ld);
       auto ga = sahl::GatherOp::create(b, ld.getLoc(), ld.getType(), ld.getMemRef(), ld.getIndices(), "none");
@@ -856,6 +868,7 @@ struct SaToSahlPass : public PassWrapper<SaToSahlPass, OperationPass<func::FuncO
         if (!isa<MemRefType>(v.getType()) || !ddrRoot(v)) continue;
         // i64 scalars (positions) stay in DDR: the lowering reads them through LDPARAM
         if (cast<MemRefType>(v.getType()).getElementType().isInteger(64)) continue;
+        if (auto lg = dyn_cast<linalg::GenericOp>(op); lg && indexScalarI32(lg, in)) continue;
         Value l = loaded.lookup(v);
         if (!l) {
           l = localFor(b, op->getLoc(), v);

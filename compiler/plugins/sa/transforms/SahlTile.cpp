@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "llvm/ADT/SetVector.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/IRMapping.h"
 
@@ -483,6 +484,76 @@ void rowPieces(func::FuncOp f, int64_t R, ArrayRef<int64_t> T, int64_t rn, bool 
   for (Operation *op : llvm::reverse(work)) op->erase();
 }
 
+// Independent copies (a sahl.load into a local buffer, copied, a sahl.store of
+// the copy), each in a scope of its own, when the function's
+// local buffers together exceed the local memory: their buffers are then
+// released after each (a gather of rows, docs/moe_prefill_design.md G3, copies
+// each row through the SPAD). Only loads of bindings no store writes move.
+bool scopeCopies(func::FuncOp f, int64_t spadBytes, int64_t accBytes) {
+  Block &blk = f.getBody().front();
+  int64_t spad = 0, acc = 0;
+  for (auto a : blk.getOps<memref::AllocOp>()) {
+    auto mt = a.getType();
+    if (!mt.hasStaticShape()) return false;
+    int64_t bytes = mt.getNumElements() * std::max<int64_t>(mt.getElementTypeBitWidth() / 8, 1);
+    (mt.getElementType().isInteger(8) ? spad : acc) += bytes;
+  }
+  if (spad <= spadBytes && acc <= accBytes) return false;
+  llvm::DenseSet<Value> written;
+  for (auto st : blk.getOps<sahl::StoreOp>())
+    if (Value r = ddrRoot(st.getDst())) written.insert(r);
+  llvm::DenseSet<Operation *> taken;
+  SmallVector<SmallVector<Operation *>> groups;
+  for (auto st : blk.getOps<sahl::StoreOp>()) {
+    auto a0 = st.getSrc().getDefiningOp<memref::AllocOp>();
+    if (!a0) continue;
+    llvm::SetVector<Operation *> g;
+    g.insert(st);
+    SmallVector<memref::AllocOp> work = {a0};
+    llvm::DenseSet<Operation *> seen;
+    bool ok = true;
+    while (ok && !work.empty()) {
+      memref::AllocOp a = work.pop_back_val();
+      if (!seen.insert(a).second) continue;
+      g.insert(a);
+      for (Operation *u : a->getUsers()) {
+        if (u->getBlock() != &blk || taken.contains(u)) ok = false;
+        else if (auto l = dyn_cast<sahl::LoadOp>(u)) {
+          Value r = ddrRoot(l.getSrc());
+          ok &= l.getDst() == a.getResult() && r && !written.contains(r);
+        } else if (auto ge = dyn_cast<linalg::GenericOp>(u)) {
+          // (copies only: the body yields its one input; element-wise work is flatPieces')
+          auto y = cast<linalg::YieldOp>(ge.getRegion().front().getTerminator());
+          ok &= ge.getNumLoops() == ge.getNumParallelLoops() && ge.getNumDpsInputs() == 1 &&
+                ge.getNumDpsInits() == 1 && y.getNumOperands() == 1 &&
+                y.getOperand(0) == ge.getRegion().front().getArgument(0);
+          for (Value in : ge.getDpsInputs())
+            if (auto ia = in.getDefiningOp<memref::AllocOp>()) work.push_back(ia);
+            else if (!ddrRoot(in) || written.contains(ddrRoot(in))) ok = false;
+        } else if (auto fl = dyn_cast<linalg::FillOp>(u)) {
+          (void)fl;
+        } else if (u != st.getOperation()) {
+          ok = false;
+        }
+        if (ok) g.insert(u);
+      }
+    }
+    if (!ok) continue;
+    SmallVector<Operation *> ops(g.begin(), g.end());
+    llvm::sort(ops, [](Operation *x, Operation *y) { return x->isBeforeInBlock(y); });
+    for (Operation *o : ops) taken.insert(o);
+    groups.push_back(ops);
+  }
+  if (groups.size() < 2) return false;
+  for (auto &ops : groups) {
+    OpBuilder b(ops.back());
+    auto sc = sahl::ScopeOp::create(b, f.getLoc(), /*keep=*/false, /*spad_from=*/IntegerAttr());
+    Block *sb = &sc.getBody().emplaceBlock();
+    for (Operation *o : ops) o->moveBefore(sb, sb->end());
+  }
+  return true;
+}
+
 struct SahlTilePass : public PassWrapper<SahlTilePass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SahlTilePass)
   SahlTilePass() = default;
@@ -506,6 +577,7 @@ struct SahlTilePass : public PassWrapper<SahlTilePass, OperationPass<func::FuncO
     }
     func::FuncOp f = getOperation();
     if (!f.getBody().front().getOps<sahl::KernelOp>().empty()) return;   // (kernels tile themselves)
+    if (scopeCopies(f, cfg.spadBytes, cfg.accBytes)) return;
     ::sa::Layout lay(uint32_t(cfg.d), uint32_t(cfg.spadBytes), uint32_t(cfg.accBytes));
     // (tileShrink: SaCodegen's retry after ACC full, the estimate being too optimistic)
     const int64_t capAll = (2 * (lay.cbank - lay.scr)) >> cfg.tileShrink, d = cfg.d;

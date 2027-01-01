@@ -339,7 +339,13 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
       auto a = r.getDefiningOp<memref::AllocOp>();
       return a && (a->hasAttr("sa.word") || a->hasAttr("sa.accumulator"));
     };
-    if (mt.getElementType().isInteger(64) && !placedAcc()) {
+    // (an i32 scalar read only as an index: a slot of the grouping's table, MoE
+    // prefill's combine, docs/moe_prefill_design.md G3; LDPARAM reads the word)
+    auto i32Index = [&] {
+      return mt.getElementType().isInteger(32) && mt.getRank() == 0 && !body.getArgument(i).use_empty() &&
+             llvm::all_of(body.getArgument(i).getUsers(), [](Operation *u) { return isa<arith::IndexCastOp>(u); });
+    };
+    if ((mt.getElementType().isInteger(64) && !placedAcc()) || i32Index()) {
       // i64 scalars: positions / indices (masks, gathers), read through LDPARAM
       if (mt.getRank() != 0 || !ddrRoot(in)) return fail("i64 input other than a scalar in DDR");
       v.kind = Val::ScalarArg;

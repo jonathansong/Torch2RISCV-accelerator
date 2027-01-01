@@ -449,10 +449,12 @@ void emitLoop(RvEmitter &e, const char *name, llvm::Value *from, llvm::Value *to
 // - the ids in (r, j) order: the f-th slot of expert e (f counted per expert) is
 //   slot 2 (base[e] + f / 2) + f % 2, its row r; an even f also writes the pair's
 //   expert, and r into the next slot too (an odd group's dummy: a later slot of
-//   the expert overwrites it, the stores in program order); the slot of (r, j).
+//   the expert overwrites it, the stores in program order); the slot of (r, j);
+// - with a weight stride (G3), an even f also the pair's expert * wstride, the
+//   byte offset of its slice of a packed table (0 below S).
 // Integer operations only; stack: 2 E words and the M k id bytes.
-void buildGrouping(RvEmitter &e, int64_t rows, int64_t k, int64_t experts, int64_t pmax, llvm::ArrayType *allArr,
-                   llvm::Value *allIds, llvm::Value *table) {
+void buildGrouping(RvEmitter &e, int64_t rows, int64_t k, int64_t experts, int64_t pmax, int64_t wstride,
+                   llvm::ArrayType *allArr, llvm::Value *allIds, llvm::Value *table) {
   auto &b = e.b;
   // (no memset for the zeroing loops: the code is taken without linking)
   e.fn->addFnAttr("no-builtins");
@@ -469,7 +471,8 @@ void buildGrouping(RvEmitter &e, int64_t rows, int64_t k, int64_t experts, int64
     return b.CreateZExt(b.CreateLoad(i8, b.CreateInBoundsGEP(allArr, allIds, {e.c32(0), n})), e.i32);
   };
   auto word = [&](llvm::Value *index) { return b.CreateAdd(table, b.CreateShl(index, e.c32(2))); };
-  const uint32_t slotsAt = uint32_t(1 + pmax), combineAt = uint32_t(1 + 3 * pmax);
+  const uint32_t slotsAt = uint32_t(1 + pmax), combineAt = uint32_t(1 + 3 * pmax),
+                 wAt = uint32_t(1 + 3 * pmax + rows * k);
   llvm::Value *E = e.c32(uint32_t(experts)), *MK = e.c32(uint32_t(rows * k)), *zero = e.c32(0);
   emitLoop(e, "group.zero", zero, E, [&](llvm::Value *x) {
     b.CreateStore(zero, at(base, x));
@@ -500,6 +503,7 @@ void buildGrouping(RvEmitter &e, int64_t rows, int64_t k, int64_t experts, int64
     llvm::Value *sl = b.CreateAdd(b.CreateShl(p, e.c32(1)), e.c32(slotsAt));
     e.store32(word(sl), zero);
     e.store32(word(b.CreateAdd(sl, e.c32(1))), zero);
+    if (wstride) e.store32(word(b.CreateAdd(p, e.c32(wAt))), zero);
   });
   emitLoop(e, "group.place", zero, MK, [&](llvm::Value *n) {
     llvm::Value *x = idAt(n);
@@ -516,6 +520,7 @@ void buildGrouping(RvEmitter &e, int64_t rows, int64_t k, int64_t experts, int64
     b.SetInsertPoint(first);
     e.store32(word(b.CreateAdd(p, e.c32(1))), x);
     e.store32(word(b.CreateAdd(slotWord, e.c32(1))), r);
+    if (wstride) e.store32(word(b.CreateAdd(p, e.c32(wAt))), b.CreateMul(x, e.c32(uint32_t(wstride))));
     b.CreateBr(join);
     b.SetInsertPoint(join);
     e.store32(word(b.CreateAdd(n, e.c32(combineAt))), slot);
@@ -544,19 +549,24 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   // the three buffers' DDR addresses (i32); the words read through sa_rv_ldparam
   // and written through sa_rv_store32, so the portable IR runs on the host's
   // sim transport too (docs/moe_native_lowering_design.md §16)
-  int64_t pmax = 0;
+  int64_t pmax = 0, wstride = 0;
   if (groupAttr) {
+    // [M, k, E, P_max] or with the weight stride (G3) [M, k, E, P_max, wstride]
     auto g = groupAttr.asArrayRef();
-    pmax = g.size() == 4 ? g[3] : 0;
+    pmax = g.size() >= 4 ? g[3] : 0;
+    wstride = g.size() == 5 ? g[4] : 0;
     int64_t slots = rows * k, odd = std::min(experts, slots);
     if ((odd - slots) % 2) --odd;
-    if (g.size() != 4 || g[0] != rows || g[1] != k || g[2] != experts || pmax != (slots + odd) / 2 ||
-        experts > 255 || slots > 1024)
+    if ((g.size() != 4 && g.size() != 5) || g[0] != rows || g[1] != k || g[2] != experts ||
+        pmax != (slots + odd) / 2 || experts > 255 || slots > 1024 || wstride < 0 ||
+        (experts - 1) * wstride >= (int64_t(1) << 31))
       return t.emitError("sa riscv: an MoE grouping not supported (rows ") << rows << ", Top-" << k << ")";
   }
   llvm::Value *addrs[4] = {};
   for (int i = 0; i < nbuf; ++i) {
     auto a = fields.slice(6 * i, 6);
+    // (the ids of a grouped Top-k that nothing else reads, G3: no buffer, binding -1)
+    if (i == 2 && groupAttr && a[0] == -1) continue;
     if (a[0] < 0 || a[0] >= t.getBindings() || a[3] < 0 || a[3] > 63 || a[5] < 0)
       return t.emitError("sa riscv: invalid raw Top-k binding or offset");
     auto phys = e.b.CreateLoad(e.i32, e.b.CreateConstGEP1_32(e.i32, e.bindArg, unsigned(a[0])));
@@ -586,7 +596,7 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
     llvm::Value *r = b.CreateLoad(e.i32, rSlot);
     addrs[0] = b.CreateAdd(addrs[0], b.CreateMul(r, e.c32(uint32_t(4 * experts))));
     addrs[1] = b.CreateAdd(addrs[1], b.CreateMul(r, e.c32(uint32_t(4 * k))));
-    addrs[2] = b.CreateAdd(addrs[2], b.CreateMul(r, e.c32(uint32_t(idBytes * k))));
+    if (addrs[2]) addrs[2] = b.CreateAdd(addrs[2], b.CreateMul(r, e.c32(uint32_t(idBytes * k))));
   }
   // the topk's initialization: -inf and the largest id, below every key (key 0: no f32 maps to it)
   for (int64_t j = 0; j < k; ++j) {
@@ -650,8 +660,10 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
   b.SetInsertPoint(done);
   for (int64_t jj = 0; jj < k; ++jj) {
     e.store32(b.CreateAdd(addrs[1], e.c32(uint32_t(4 * jj))), b.CreateLoad(e.i32, at(vals, e.c32(jj))));
-    e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj))), b.CreateLoad(e.i32, at(ids, e.c32(jj))));
-    if (ids64) e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj + 4))), e.c32(0));
+    if (addrs[2]) {
+      e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj))), b.CreateLoad(e.i32, at(ids, e.c32(jj))));
+      if (ids64) e.store32(b.CreateAdd(addrs[2], e.c32(uint32_t(idBytes * jj + 4))), e.c32(0));
+    }
     if (groupAttr) {
       llvm::Value *n = b.CreateAdd(b.CreateMul(b.CreateLoad(e.i32, rSlot), e.c32(uint32_t(k))), e.c32(uint32_t(jj)));
       b.CreateStore(b.CreateTrunc(b.CreateLoad(e.i32, at(ids, e.c32(jj))), llvm::Type::getInt8Ty(e.ctx)),
@@ -665,7 +677,7 @@ LogicalResult buildRawTopk(RvEmitter &e, sahw::TemplateOp t) {
     b.CreateCondBr(b.CreateICmpULT(r1, e.c32(uint64_t(rows))), rowLoop, allDone);
     b.SetInsertPoint(allDone);
   }
-  if (groupAttr) buildGrouping(e, rows, k, experts, pmax, allArr, allIds, addrs[3]);
+  if (groupAttr) buildGrouping(e, rows, k, experts, pmax, wstride, allArr, allIds, addrs[3]);
   return success();
 }
 

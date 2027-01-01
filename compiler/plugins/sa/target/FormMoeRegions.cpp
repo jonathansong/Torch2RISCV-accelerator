@@ -32,6 +32,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include <cstdint>
@@ -768,6 +769,601 @@ bool idsOnlyGathered(Value ids64, int64_t rows, int64_t k, int64_t experts) {
   return int64_t(seen.size()) == rows * k;
 }
 
+// ---------------------------------------------------------------------------
+// G3 (docs/moe_prefill_design.md §4.2, §4.4): the experts' chain behind the
+// gathers, rewritten over the grouping's pairs.
+//
+// The all-experts form (§4.1): per expert e, its chain from the slices
+// acc_g[:, e I : (e + 1) I] and acc_u[...] of the two products over the whole
+// packed tables (contractions of xq [M, H] with a table seen as [E I / D, H, D])
+// and from its static slices of the tables (gs[e], us[e], dq[e], ds[e]) to its
+// y_e [M, H], the E outputs concatenated into y_all [M, E, H] that the gathers
+// read. The rewrite, over the table of the grouping (FormMoeRegions' layout):
+// - a gather region: xg [2 P_max, H] (xq's row of each slot) and xsg
+//   [2 P_max, 16] (its scale, repeated over 16 words: DMA rows are 8-byte
+//   multiples, and an element-wise result's rows a multiple of D);
+// - a pairs region: per position p, expert 0's chain cloned over 2 rows, the
+//   rows xg[2p, 2p + 1], the products over the table slices at the pair's
+//   expert (the packed tables at its byte offset column / the slice stride,
+//   the others at its expert), y2 into the records rec[2p, 2p + 1];
+// - the gathers read rec at the slots of (r, j) instead of y_all at the ids.
+// Positions below S compute expert 0 on row 0 into records nothing reads.
+struct ExpertChains {
+  int64_t rows = 0, experts = 0, I = 0, H = 0, wstride = 0;
+  Operation *from = nullptr;                      // the Top-k's region: the chains after it
+  tensor::ConcatOp concat;
+  Value xq, xs;                                   // [M, H] i8, [M, 1] f32
+  struct Seed {
+    Operation *slice;                             // expert 0's [M, I] slice of the product
+    linalg::GenericOp con;                        // the product over the whole table
+    Value table;                                  // the packed global [E, I / D, H, D]
+  };
+  SmallVector<Seed> seeds;
+  SmallVector<Operation *> chain;                 // expert 0's ops, in block order
+  SmallVector<Operation *> tableSlices;           // expert 0's static slices of tables
+  Value y0;
+  SmallVector<Operation *> dead;                  // the old form's ops, for the cleanup
+  SmallVector<tensor::ExtractOp> reads;           // the gathers' reads of y_all's rows
+};
+
+// v through single-input element-wise generics (casts) and collapse_shape to an
+// int8 contraction over a collapsed global; the ops passed in |path|
+linalg::GenericOp productOf(Value v, SmallVectorImpl<Operation *> &path) {
+  for (unsigned depth = 0; depth < 8; ++depth) {
+    Operation *d = v.getDefiningOp();
+    if (!d) return {};
+    if (isInt8Contraction(d)) {
+      auto cs = d->getOperand(1).getDefiningOp<tensor::CollapseShapeOp>();
+      if (!cs || !cs.getSrc().getDefiningOp<IREE::Util::GlobalLoadOp>()) return {};
+      path.push_back(d);
+      path.push_back(cs);
+      return cast<linalg::GenericOp>(d);
+    }
+    path.push_back(d);
+    if (auto cs = dyn_cast<tensor::CollapseShapeOp>(d)) {
+      v = cs.getSrc();
+      continue;
+    }
+    auto g = dyn_cast<linalg::GenericOp>(d);
+    if (!g || g.getNumDpsInputs() != 1 || g.getNumLoops() != g.getNumParallelLoops()) return {};
+    v = g.getDpsInputs()[0];
+  }
+  return {};
+}
+
+// a static slice of a table at row |e| of [E, ...] (through util.global.load)
+bool tableSliceAt(Operation *op, int64_t e, int64_t experts) {
+  auto sl = dyn_cast_or_null<tensor::ExtractSliceOp>(op);
+  if (!sl || !sl.getSource().getDefiningOp<IREE::Util::GlobalLoadOp>() || !sl.getOffsets().empty() ||
+      sl.getSourceType().getDimSize(0) != experts || sl.getStaticSizes()[0] != 1 ||
+      llvm::any_of(sl.getStaticStrides(), [](int64_t s) { return s != 1; }))
+    return false;
+  auto off = sl.getStaticOffsets();
+  return off[0] == e && llvm::all_of(off.drop_front(), [](int64_t o) { return o == 0; });
+}
+
+// The chain of expert e: the ops forward from its product slices and table
+// slices (within the block, before the concat) that y_e depends on
+bool chainOf(Block *blk, ExpertChains &c, int64_t e, Value ye, SmallVectorImpl<Operation *> &chain,
+             SmallVectorImpl<Operation *> &slices, SmallVectorImpl<Operation *> &seedsOut) {
+  llvm::DenseSet<Operation *> fwd;
+  SmallVector<Operation *> work;
+  for (Operation *it = c.from->getNextNode(); it && it != c.concat.getOperation(); it = it->getNextNode()) {
+    Operation &op = *it;
+    auto sl = dyn_cast<tensor::ExtractSliceOp>(op);
+    if (!sl) continue;
+    if (tableSliceAt(sl, e, c.experts)) {
+      slices.push_back(sl);
+      fwd.insert(sl);
+      work.push_back(sl);
+      continue;
+    }
+    if (!sl.getOffsets().empty() || sl.getSourceType().getRank() != 2 || sl.getType().getRank() != 2 ||
+        sl.getStaticOffsets()[0] != 0 || sl.getStaticSizes()[0] != c.rows || sl.getStaticSizes()[1] != c.I ||
+        sl.getStaticOffsets()[1] != e * c.I)
+      continue;
+    SmallVector<Operation *> path;
+    if (!productOf(sl.getSource(), path)) continue;
+    seedsOut.push_back(sl);
+    fwd.insert(sl);
+    work.push_back(sl);
+  }
+  while (!work.empty()) {
+    Operation *o = work.pop_back_val();
+    for (Value r : o->getResults())
+      for (Operation *u : r.getUsers()) {
+        Operation *a = blk->findAncestorOpInBlock(*u);
+        if (!a || a == c.concat.getOperation() || !fwd.insert(a).second) continue;
+        if (a->isBeforeInBlock(c.concat) == false) return false;
+        work.push_back(a);
+      }
+  }
+  // what y_e depends on among them
+  llvm::DenseSet<Operation *> back;
+  work.clear();
+  if (Operation *d = ye.getDefiningOp(); d && fwd.contains(d)) {
+    back.insert(d);
+    work.push_back(d);
+  } else {
+    return false;
+  }
+  while (!work.empty()) {
+    Operation *o = work.pop_back_val();
+    for (Value v : o->getOperands())
+      if (Operation *d = v.getDefiningOp(); d && fwd.contains(d) && back.insert(d).second) work.push_back(d);
+  }
+  // (the slices themselves: the rewrite makes them anew)
+  for (Operation *o : slices) back.erase(o);
+  for (Operation *o : seedsOut) back.erase(o);
+  for (Operation &op : *blk)
+    if (back.contains(&op)) chain.push_back(&op);
+  return true;
+}
+
+// The experts' chain behind the gathers' reads |reads| of y_all's rows
+std::optional<ExpertChains> matchExpertChains(Operation *from, ArrayRef<tensor::ExtractOp> reads, int64_t rows,
+                                              std::string &why) {
+  ExpertChains c;
+  c.rows = rows;
+  c.from = from;
+  c.reads.assign(reads.begin(), reads.end());
+  for (tensor::ExtractOp ex : reads) {
+    Value v = ex.getTensor();
+    for (unsigned depth = 0; depth < 6 && v; ++depth) {
+      Operation *d = v.getDefiningOp();
+      if (auto cat = dyn_cast_or_null<tensor::ConcatOp>(d)) {
+        if (c.concat && c.concat != cat) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+        c.concat = cat;
+        break;
+      }
+      if (!isa_and_nonnull<tensor::ExtractSliceOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp>(d))
+        return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+      c.dead.push_back(d);
+      v = d->getOperand(0);
+    }
+    if (!c.concat) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  }
+  auto yt = cast<RankedTensorType>(c.concat.getType());
+  if (c.concat.getDim() != 1 || yt.getRank() != 3 || yt.getDimSize(0) != rows) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  c.experts = yt.getDimSize(1);
+  c.H = yt.getDimSize(2);
+  if (int64_t(c.concat.getInputs().size()) != c.experts || c.concat->getBlock() != from->getBlock() ||
+      !from->isBeforeInBlock(c.concat))
+    return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  SmallVector<Value> ys;
+  for (Value in : c.concat.getInputs()) {
+    auto es = in.getDefiningOp<tensor::ExpandShapeOp>();
+    if (!es || es.getSrcType().getShape() != ArrayRef<int64_t>({rows, c.H})) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+    ys.push_back(es.getSrc());
+    c.dead.push_back(es);
+  }
+  Block *blk = c.concat->getBlock();
+  // I from expert 0's product slices: [M, I] at column 0 of an [M, E I] product
+  for (Operation *it = from->getNextNode(); it != c.concat.getOperation(); it = it->getNextNode()) {
+    auto sl = dyn_cast<tensor::ExtractSliceOp>(it);
+    if (!sl || !sl.getOffsets().empty() || sl.getType().getRank() != 2 || sl.getSourceType().getRank() != 2 ||
+        sl.getStaticOffsets() != ArrayRef<int64_t>({0, 0}) || sl.getStaticSizes()[0] != rows ||
+        sl.getSourceType().getDimSize(1) != c.experts * sl.getStaticSizes()[1])
+      continue;
+    SmallVector<Operation *> path;
+    if (productOf(sl.getSource(), path)) c.I = sl.getStaticSizes()[1];
+  }
+  if (!c.I) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  SmallVector<StringRef> shape0;
+  for (int64_t e = 0; e < c.experts; ++e) {
+    SmallVector<Operation *> chain, slices, seeds;
+    if (!chainOf(blk, c, e, ys[e], chain, slices, seeds) || seeds.size() != 2 || slices.empty()) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+    SmallVector<StringRef> shape;
+    for (Operation *o : chain) shape.push_back(o->getName().getStringRef());
+    if (e == 0) {
+      shape0 = shape;
+      c.chain = chain;
+      c.tableSlices = slices;
+      c.y0 = ys[0];
+      for (Operation *s : seeds) {
+        SmallVector<Operation *> path;
+        auto con = productOf(s->getOperand(0), path);
+        auto cs = con.getDpsInputs()[1].getDefiningOp<tensor::CollapseShapeOp>();
+        c.seeds.push_back({s, con, cs.getSrc()});
+        for (Operation *o : path) c.dead.push_back(o);
+      }
+    } else if (shape != shape0) {
+      return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+    }
+    c.dead.append(chain.begin(), chain.end());
+    c.dead.append(seeds.begin(), seeds.end());
+    c.dead.append(slices.begin(), slices.end());
+  }
+  // the products: both of xq [M, H] i8, over packed tables [E, I / D, H, D]
+  c.xq = c.seeds[0].con.getDpsInputs()[0];
+  auto xt = dyn_cast<RankedTensorType>(c.xq.getType());
+  if (!xt || xt.getShape() != ArrayRef<int64_t>({rows, c.H}) || c.seeds[1].con.getDpsInputs()[0] != c.xq ||
+      c.seeds[0].con == c.seeds[1].con)
+    return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  // the packed (int8, rank-4) tables, a product's or sliced: one byte stride per expert
+  auto perExpert = [&](Value t) -> int64_t {
+    auto tt = cast<RankedTensorType>(t.getType());
+    if (tt.getRank() != 4 || !tt.getElementType().isInteger(8) || !tt.hasStaticShape()) return -1;
+    return tt.getNumElements() / tt.getDimSize(0);
+  };
+  for (auto &s : c.seeds) {
+    int64_t b = perExpert(s.table);
+    if (b <= 0 || (c.wstride && b != c.wstride)) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+    c.wstride = b;
+    auto tt = cast<RankedTensorType>(s.table.getType());
+    if (tt.getDimSize(0) != c.experts || tt.getDimSize(2) != c.H || tt.getDimSize(1) * tt.getDimSize(3) != c.I)
+      return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  }
+  for (Operation *s : c.tableSlices) {
+    Value src = cast<tensor::ExtractSliceOp>(s).getSource();
+    int64_t b = perExpert(src);
+    if (b > 0 && b != c.wstride) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  }
+  // the chain's inputs from elsewhere with M rows: tensor.empty / fill, and xs [M, 1]
+  llvm::DenseSet<Operation *> in(c.chain.begin(), c.chain.end());
+  for (auto &s : c.seeds) in.insert(s.slice);
+  for (Operation *s : c.tableSlices) in.insert(s);
+  for (Operation *o : c.chain)
+    for (Value v : o->getOperands()) {
+      if (Operation *d = v.getDefiningOp(); d && in.contains(d)) continue;
+      auto t = dyn_cast<RankedTensorType>(v.getType());
+      if (!t || t.getRank() == 0 || t.getDimSize(0) != rows) continue;
+      Operation *d = v.getDefiningOp();
+      if (isa_and_nonnull<tensor::EmptyOp>(d)) continue;
+      if (auto f = dyn_cast_or_null<linalg::FillOp>(d); f && f.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>())
+        continue;
+      if (t.getShape() != ArrayRef<int64_t>({rows, 1}) || !t.getElementType().isF32() || (c.xs && c.xs != v)) {
+        std::string s;
+        llvm::raw_string_ostream os(s);
+        os << "an input of the chain with M rows: ";
+        v.print(os);
+        return why = s, std::nullopt;
+      }
+      c.xs = v;
+    }
+  if (!c.xs) return why = "FormMoeRegions.cpp:" + std::to_string(__LINE__), std::nullopt;
+  c.dead.push_back(c.concat);
+  return c;
+}
+
+// |t| with its leading dimension |rows| replaced by |n|
+RankedTensorType reRow(Type t, int64_t rows, int64_t n) {
+  auto rt = cast<RankedTensorType>(t);
+  if (rt.getRank() == 0 || rt.getDimSize(0) != rows) return rt;
+  SmallVector<int64_t> s(rt.getShape());
+  s[0] = n;
+  return rt.clone(s);
+}
+
+// The gather and pairs regions after the grouping (the table |tbl|, i32)
+LogicalResult rewriteOverPairs(IRRewriter &rw, ExpertChains &c, Value tbl, Value ids64, int64_t k, int64_t pmax) {
+  Location loc = c.concat.getLoc();
+  MLIRContext *ctx = rw.getContext();
+  const int64_t M = c.rows, H = c.H, slots = 2 * pmax;
+  const int64_t slotsAt = 1 + pmax, combineAt = 1 + 3 * pmax, wAt = 1 + 3 * pmax + M * k;
+  rw.setInsertionPoint(c.concat);
+  auto idx = [&](int64_t v) -> OpFoldResult { return rw.getIndexAttr(v); };
+  auto word = [&](int64_t w) -> Value {
+    Value i = arith::ConstantIndexOp::create(rw, loc, w);
+    Value x = tensor::ExtractOp::create(rw, loc, tbl, ValueRange{i});
+    return arith::IndexCastOp::create(rw, loc, rw.getIndexType(), x);
+  };
+  auto f32 = rw.getF32Type();
+  // xs widened to 16 words a row: [M, 16], each word the row's scale (a broadcast)
+  constexpr int64_t W = 16;
+  Value xs8;
+  {
+    Value init = tensor::EmptyOp::create(rw, loc, ArrayRef<int64_t>{M, W}, f32);
+    AffineExpr d0, d1;
+    bindDims(ctx, d0, d1);
+    SmallVector<AffineMap> maps = {AffineMap::get(2, 0, {d0, rw.getAffineConstantExpr(0)}, ctx),
+                                   AffineMap::get(2, 0, {d0, d1}, ctx)};
+    SmallVector<utils::IteratorType> iters(2, utils::IteratorType::parallel);
+    xs8 = linalg::GenericOp::create(rw, loc, TypeRange{init.getType()}, ValueRange{c.xs}, ValueRange{init}, maps,
+                                    iters,
+                                    [](OpBuilder &b, Location l, ValueRange a) { linalg::YieldOp::create(b, l, a[0]); })
+              .getResult(0);
+  }
+  // the gather region
+  auto xgT = RankedTensorType::get({slots, H}, rw.getI8Type());
+  auto xsgT = RankedTensorType::get({slots, W}, f32);
+  auto gather = IREE::Flow::DispatchRegionOp::create(rw, loc, TypeRange{xgT, xsgT}, ValueRange{}, ValueRange{});
+  gather->setAttr("sa.moe.gather", rw.getI64IntegerAttr(slots));
+  {
+    OpBuilder::InsertionGuard g(rw);
+    rw.setInsertionPointToStart(&gather.getBody().emplaceBlock());
+    Value xg = tensor::EmptyOp::create(rw, loc, xgT.getShape(), xgT.getElementType());
+    Value xsg = tensor::EmptyOp::create(rw, loc, xsgT.getShape(), f32);
+    auto rowT = RankedTensorType::get({1, H}, rw.getI8Type());
+    auto sT = RankedTensorType::get({1, W}, f32);
+    for (int64_t s = 0; s < slots; ++s) {
+      Value r = word(slotsAt + s);
+      SmallVector<OpFoldResult> off = {r, idx(0)}, at = {idx(s), idx(0)}, one = {idx(1), idx(1)};
+      Value row = tensor::ExtractSliceOp::create(rw, loc, rowT, c.xq, off, {idx(1), idx(H)}, one);
+      xg = tensor::InsertSliceOp::create(rw, loc, row, xg, at, {idx(1), idx(H)}, one);
+      Value sc = tensor::ExtractSliceOp::create(rw, loc, sT, xs8, off, {idx(1), idx(W)}, one);
+      xsg = tensor::InsertSliceOp::create(rw, loc, sc, xsg, at, {idx(1), idx(W)}, one);
+    }
+    IREE::Flow::ReturnOp::create(rw, loc, ValueRange{xg, xsg});
+  }
+  Value xg = gather->getResult(0), xsg = gather->getResult(1);
+  // the pairs region
+  auto recT = RankedTensorType::get({slots, H}, f32);
+  auto pairs = IREE::Flow::DispatchRegionOp::create(rw, loc, TypeRange{recT}, ValueRange{}, ValueRange{});
+  pairs->setAttr("sa.moe.pairs", rw.getI64IntegerAttr(pmax));
+  {
+    OpBuilder::InsertionGuard g(rw);
+    rw.setInsertionPointToStart(&pairs.getBody().emplaceBlock());
+    Value rec = tensor::EmptyOp::create(rw, loc, recT.getShape(), f32);
+    llvm::DenseSet<Operation *> inChain(c.chain.begin(), c.chain.end());
+    for (int64_t p = 0; p < pmax; ++p) {
+      IRMapping map;
+      Value e = word(1 + p);
+      Value ew = arith::DivUIOp::create(rw, loc, word(wAt + p), arith::ConstantIndexOp::create(rw, loc, c.wstride));
+      SmallVector<OpFoldResult> one2 = {idx(1), idx(1)};
+      Value x2 = tensor::ExtractSliceOp::create(rw, loc, RankedTensorType::get({2, H}, rw.getI8Type()), xg,
+                                                SmallVector<OpFoldResult>{idx(2 * p), idx(0)},
+                                                SmallVector<OpFoldResult>{idx(2), idx(H)}, one2);
+      Value xs2 = tensor::ExtractSliceOp::create(rw, loc, RankedTensorType::get({2, 1}, f32), xsg,
+                                                 SmallVector<OpFoldResult>{idx(2 * p), idx(0)},
+                                                 SmallVector<OpFoldResult>{idx(2), idx(1)}, one2);
+      map.map(c.xs, xs2);
+      // (the generics read it as a vector [2] of the rows: the FFN kernel's per-row scalar)
+      Value xs2v = tensor::CollapseShapeOp::create(rw, loc, RankedTensorType::get({2}, f32), xs2,
+                                                   SmallVector<ReassociationIndices>{{0, 1}});
+      // the two products over the pair's slices of the tables
+      for (auto &s : c.seeds) {
+        auto tt = cast<RankedTensorType>(s.table.getType());
+        auto wT = RankedTensorType::get(tt.getShape().drop_front(), tt.getElementType());
+        SmallVector<OpFoldResult> off = {ew, idx(0), idx(0), idx(0)};
+        SmallVector<OpFoldResult> sz = {idx(1), idx(tt.getDimSize(1)), idx(tt.getDimSize(2)), idx(tt.getDimSize(3))};
+        SmallVector<OpFoldResult> st(4, idx(1));
+        Value w = tensor::ExtractSliceOp::create(rw, loc, wT, s.table, off, sz, st);
+        auto fill = s.con.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
+        if (!fill) return failure();
+        // (the product over one expert's slice: [2, I / D, D])
+        auto accT = RankedTensorType::get({2, tt.getDimSize(1), tt.getDimSize(3)},
+                                          cast<RankedTensorType>(s.con.getResult(0).getType()).getElementType());
+        Value init = tensor::EmptyOp::create(rw, loc, accT.getShape(), accT.getElementType());
+        init = linalg::FillOp::create(rw, loc, fill.getDpsInputs()[0], init).getResult(0);
+        IRMapping cm;
+        cm.map(s.con.getDpsInputs()[0], x2);
+        cm.map(s.con.getDpsInputs()[1], w);
+        cm.map(s.con.getDpsInits()[0], init);
+        Operation *con = rw.clone(*s.con, cm);
+        con->getResult(0).setType(accT);
+        // [2, I / D, D] -> [2, I], the seed's form
+        auto seedT = reRow(s.slice->getResult(0).getType(), M, 2);
+        Value seed = tensor::CollapseShapeOp::create(rw, loc, seedT, con->getResult(0),
+                                                     SmallVector<ReassociationIndices>{{0}, {1, 2}});
+        map.map(s.slice->getResult(0), seed);
+      }
+      // the table slices at the pair's expert (the packed ones at ew)
+      for (Operation *o : c.tableSlices) {
+        auto sl = cast<tensor::ExtractSliceOp>(o);
+        auto st = cast<RankedTensorType>(sl.getSourceType());
+        bool packed = st.getRank() == 4 && st.getElementType().isInteger(8);
+        SmallVector<OpFoldResult> off = sl.getMixedOffsets();
+        off[0] = packed ? ew : e;
+        Value n = tensor::ExtractSliceOp::create(rw, loc, sl.getType(), sl.getSource(), off, sl.getMixedSizes(),
+                                                 sl.getMixedStrides());
+        map.map(sl.getResult(), n);
+      }
+      // expert 0's chain over 2 rows
+      auto external = [&](Value v) -> Value {
+        if (map.contains(v)) return map.lookup(v);
+        Operation *d = v.getDefiningOp();
+        auto t = dyn_cast<RankedTensorType>(v.getType());
+        if (!d || !t || t.getRank() == 0 || t.getDimSize(0) != M) return v;
+        auto nt = reRow(t, M, 2);
+        Value r;
+        if (isa<tensor::EmptyOp>(d)) {
+          r = tensor::EmptyOp::create(rw, loc, nt.getShape(), nt.getElementType());
+        } else if (auto f = dyn_cast<linalg::FillOp>(d)) {
+          Value em = tensor::EmptyOp::create(rw, loc, nt.getShape(), nt.getElementType());
+          r = linalg::FillOp::create(rw, loc, f.getDpsInputs()[0], em).getResult(0);
+        } else {
+          return v;
+        }
+        map.map(v, r);
+        return r;
+      };
+      for (Operation *o : c.chain) {
+        for (Value v : o->getOperands())
+          if (Operation *d = v.getDefiningOp(); !d || !inChain.contains(d)) external(v);
+        if (auto es = dyn_cast<tensor::ExpandShapeOp>(o)) {
+          Value src = map.lookupOrDefault(es.getSrc());
+          auto t = src.getType() == es.getSrc().getType() ? es.getType() : reRow(es.getType(), M, 2);
+          Value n = tensor::ExpandShapeOp::create(rw, loc, t, src, es.getReassociationIndices());
+          map.map(es.getResult(), n);
+          continue;
+        }
+        if (auto cs = dyn_cast<tensor::CollapseShapeOp>(o)) {
+          Value src = map.lookupOrDefault(cs.getSrc());
+          auto t = src.getType() == cs.getSrc().getType() ? cs.getType() : reRow(cs.getType(), M, 2);
+          Value n = tensor::CollapseShapeOp::create(rw, loc, t, src, cs.getReassociationIndices());
+          map.map(cs.getResult(), n);
+          continue;
+        }
+        if (isa<tensor::ExtractSliceOp>(o) && llvm::is_contained(c.tableSlices, o)) continue;
+        auto lo = dyn_cast<linalg::LinalgOp>(o);
+        if (!lo) return o->emitError("sa group-moe-rows: an op of the experts' chain not rewritten for pairs");
+        Operation *n = rw.clone(*o, map);
+        auto nl = cast<linalg::LinalgOp>(n);
+        for (auto [i, r] : llvm::enumerate(n->getResults())) r.setType(nl.getDpsInits()[i].getType());
+        // an element-wise generic over [2, 1] (the scale's work on the amax): over [2]
+        if (auto ng = dyn_cast<linalg::GenericOp>(n);
+            ng && ng.getNumLoops() == 2 && ng.getNumParallelLoops() == 2 && llvm::all_of(ng->getOperands(), [](Value v) {
+              auto t = dyn_cast<RankedTensorType>(v.getType());
+              return t && t.getShape() == ArrayRef<int64_t>({2, 1});
+            }) && llvm::all_of(ng.getIndexingMapsArray(), [](AffineMap m) { return m.isIdentity(); })) {
+          SmallVector<Value> ins, outs;
+          auto vec = [&](Value v) -> Value {
+            if (auto es = v.getDefiningOp<tensor::ExpandShapeOp>();
+                es && cast<RankedTensorType>(es.getSrcType()).getShape() == ArrayRef<int64_t>({2}))
+              return es.getSrc();
+            auto et = cast<RankedTensorType>(v.getType()).getElementType();
+            if (v.getDefiningOp<tensor::EmptyOp>()) return tensor::EmptyOp::create(rw, loc, ArrayRef<int64_t>{2}, et);
+            return tensor::CollapseShapeOp::create(rw, loc, RankedTensorType::get({2}, et), v,
+                                                   SmallVector<ReassociationIndices>{{0, 1}});
+          };
+          rw.setInsertionPoint(ng);
+          for (Value v : ng.getDpsInputs()) ins.push_back(vec(v));
+          for (Value v : ng.getDpsInits()) outs.push_back(vec(v));
+          SmallVector<Type> rts;
+          for (Value v : outs) rts.push_back(v.getType());
+          AffineMap id1 = AffineMap::get(1, 0, {getAffineDimExpr(0, ctx)}, ctx);
+          auto g1 = linalg::GenericOp::create(rw, loc, rts, ins, outs,
+                                              SmallVector<AffineMap>(ins.size() + outs.size(), id1),
+                                              SmallVector<utils::IteratorType>{utils::IteratorType::parallel});
+          g1.getRegion().takeBody(ng.getRegion());
+          for (auto [i, r] : llvm::enumerate(ng->getResults())) {
+            Value ex = tensor::ExpandShapeOp::create(rw, loc, r.getType(), g1->getResult(i),
+                                                     SmallVector<ReassociationIndices>{{0, 1}});
+            r.replaceAllUsesWith(ex);
+            for (auto &[k2, v2] : llvm::to_vector(map.getValueMap()))
+              if (v2 == r) map.map(k2, ex);
+          }
+          ng->erase();
+          rw.setInsertionPointToEnd(rw.getInsertionBlock());
+          continue;
+        }
+        // [2, 1] operands read as (d0, 0): vectors [2] read as (d0) (the FFN kernel's
+        // per-row scalar; a reduction's result a broadcast word per row)
+        if (auto ng = dyn_cast<linalg::GenericOp>(n)) {
+          SmallVector<AffineMap> maps = ng.getIndexingMapsArray();
+          auto col0 = [](AffineMap m) {
+            if (m.getNumResults() != 2 || !isa<AffineDimExpr>(m.getResult(0))) return false;
+            auto c0 = dyn_cast<AffineConstantExpr>(m.getResult(1));
+            return c0 && c0.getValue() == 0;
+          };
+          auto is21 = [](Value v) {
+            auto t = dyn_cast<RankedTensorType>(v.getType());
+            return t && t.getShape() == ArrayRef<int64_t>({2, 1});
+          };
+          auto vecOf = [&](Value v) -> Value {
+            if (v == xs2) return xs2v;
+            if (auto es = v.getDefiningOp<tensor::ExpandShapeOp>();
+                es && cast<RankedTensorType>(es.getSrcType()).getShape() == ArrayRef<int64_t>({2}))
+              return es.getSrc();
+            if (v.getDefiningOp<tensor::EmptyOp>()) return tensor::EmptyOp::create(rw, loc, ArrayRef<int64_t>{2}, f32);
+            OpBuilder::InsertionGuard ig(rw);
+            rw.setInsertionPoint(ng);
+            return tensor::CollapseShapeOp::create(rw, loc, RankedTensorType::get({2}, f32), v,
+                                                   SmallVector<ReassociationIndices>{{0, 1}});
+          };
+          bool changed = false;
+          {
+            OpBuilder::InsertionGuard ig(rw);
+            rw.setInsertionPoint(ng);
+            for (OpOperand &op : ng->getOpOperands()) {
+              AffineMap m = maps[op.getOperandNumber()];
+              if (!is21(op.get()) || !col0(m) || !cast<RankedTensorType>(op.get().getType()).getElementType().isF32())
+                continue;
+              op.set(vecOf(op.get()));
+              maps[op.getOperandNumber()] = AffineMap::get(m.getNumDims(), 0, {m.getResult(0)}, ctx);
+              changed = true;
+            }
+          }
+          if (changed) {
+            ng.setIndexingMapsAttr(rw.getAffineMapArrayAttr(maps));
+            // the results [2]; their [2, 1] users read an expansion
+            for (auto [i, r] : llvm::enumerate(ng->getResults())) {
+              Type old = r.getType(), nt = ng.getDpsInits()[i].getType();
+              if (old == nt) continue;
+              r.setType(nt);
+              OpBuilder::InsertionGuard ig(rw);
+              rw.setInsertionPointAfter(ng);
+              Value ex = tensor::ExpandShapeOp::create(rw, loc, old, r, SmallVector<ReassociationIndices>{{0, 1}});
+              for (auto &[k2, v2] : llvm::to_vector(map.getValueMap()))
+                if (v2 == r) map.map(k2, ex);
+            }
+          }
+        }
+      }
+      Value y2 = map.lookupOrNull(c.y0);
+      if (!y2) return failure();
+      rec = tensor::InsertSliceOp::create(rw, loc, y2, rec, SmallVector<OpFoldResult>{idx(2 * p), idx(0)},
+                                          SmallVector<OpFoldResult>{idx(2), idx(H)}, one2);
+    }
+    IREE::Flow::ReturnOp::create(rw, loc, ValueRange{rec});
+  }
+  Value rec = pairs->getResult(0);
+  // the gathers: rec at the slots of (r, j), i32 (the ids' views rebuilt on them;
+  // an i64 extension would be a dispatch of its own per row)
+  rw.setInsertionPointAfter(tbl.getDefiningOp());
+  Value flat = tensor::ExtractSliceOp::create(rw, loc, RankedTensorType::get({M * k}, rw.getI32Type()), tbl,
+                                              SmallVector<OpFoldResult>{idx(combineAt)},
+                                              SmallVector<OpFoldResult>{idx(M * k)}, SmallVector<OpFoldResult>{idx(1)});
+  Value slot32 = tensor::ExpandShapeOp::create(rw, loc, RankedTensorType::get({M, k}, rw.getI32Type()), flat,
+                                               SmallVector<ReassociationIndices>{{0, 1}});
+  SmallVector<std::pair<linalg::GenericOp, unsigned>> inputs;
+  {
+    SmallVector<Value> work = {ids64};
+    for (unsigned i = 0; i < work.size(); ++i)
+      for (OpOperand &use : work[i].getUses()) {
+        Operation *u = use.getOwner();
+        if (isa<tensor::ExtractSliceOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp>(u)) {
+          work.push_back(u->getResult(0));
+          continue;
+        }
+        auto g = dyn_cast<linalg::GenericOp>(u);
+        if (!g || !g.isDpsInput(&use)) return failure();
+        inputs.push_back({g, use.getOperandNumber()});
+      }
+  }
+  for (auto [g, i] : inputs) {
+    OpBuilder b(g);
+    Value n = rebuildOnI32(b, g->getOperand(i), ids64, slot32);
+    if (!n) return failure();
+    g->setOperand(i, n);
+    g.getMatchingBlockArgument(&g->getOpOperand(i)).setType(rw.getI32Type());
+  }
+  for (tensor::ExtractOp ex : c.reads) ex.getTensorMutable().assign(rec);
+  // the old form: its asserts, then what nothing reads
+  llvm::DenseSet<Operation *> old(c.dead.begin(), c.dead.end());
+  Block *blk = c.concat->getBlock();
+  SmallVector<Operation *> asserts;
+  for (Operation &op : *blk)
+    if (auto g = dyn_cast<linalg::GenericOp>(op); g && g->getNumResults() == 0 &&
+                                                  llvm::any_of(op.getOperands(), [&](Value v) {
+                                                    Operation *d = v.getDefiningOp();
+                                                    return d && old.contains(d);
+                                                  }))
+      asserts.push_back(&op);
+  for (Operation *a : asserts) rw.eraseOp(a);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (Operation &op : llvm::make_early_inc_range(llvm::reverse(*blk)))
+      if (old.contains(&op) && op.use_empty()) {
+        old.erase(&op);
+        rw.eraseOp(&op);
+        changed = true;
+      }
+  }
+  return success();
+}
+
+// The gathers' reads at the ids (tensor.extract at index_cast of an id input)
+SmallVector<tensor::ExtractOp> gatherReads(Value ids64) {
+  SmallVector<tensor::ExtractOp> reads;
+  SmallVector<Value> work = {ids64};
+  for (unsigned i = 0; i < work.size() && work.size() < 4096; ++i)
+    for (OpOperand &use : work[i].getUses()) {
+      Operation *u = use.getOwner();
+      if (isa<tensor::ExtractSliceOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp>(u)) {
+        work.push_back(u->getResult(0));
+        continue;
+      }
+      auto g = dyn_cast<linalg::GenericOp>(u);
+      if (!g || !g.isDpsInput(&use)) continue;
+      for (Operation *cu : g.getMatchingBlockArgument(&use).getUsers())
+        for (Operation *eu : cu->getUsers())
+          if (auto ex = dyn_cast<tensor::ExtractOp>(eu)) reads.push_back(ex);
+    }
+  return reads;
+}
+
 struct GroupMoeRowsPass : public PassWrapper<GroupMoeRowsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(GroupMoeRowsPass)
   GroupMoeRowsPass() = default;
@@ -788,7 +1384,7 @@ struct GroupMoeRowsPass : public PassWrapper<GroupMoeRowsPass, OperationPass<Mod
       auto kind = r->getAttrOfType<StringAttr>("sa.moe.kind");
       if (kind && kind.getValue() == "topk") regions.push_back(r);
     });
-    unsigned grouped = 0, moved = 0;
+    unsigned grouped = 0, moved = 0, paired = 0;
     for (auto region : regions) {
       IREE::LinalgExt::TopkOp topk;
       for (Operation &op : region.getBody().front())
@@ -813,14 +1409,22 @@ struct GroupMoeRowsPass : public PassWrapper<GroupMoeRowsPass, OperationPass<Mod
         for (Operation *u : ids32.getUsers())
           if (auto g = dyn_cast<linalg::GenericOp>(u); g && g->hasAttr("sa.moe.group")) given = g;
       linalg::GenericOp group = given;
+      std::optional<ExpertChains> chains;
+      const int64_t pmax = groupPmax(rows, k, experts);
       if (!group) {
         if (!ids64 || !idsOnlyGathered(ids64, rows, k, experts)) continue;
         if (!ids32) continue;   // (the i32 ids are a result while only the extension reads them)
-        int64_t pmax = groupPmax(rows, k, experts);
+        // G3: the experts' chain behind the gathers, rewritten over the pairs
+        std::string why;
+        if (pairs) chains = matchExpertChains(region, gatherReads(ids64), rows, why);
+        if (pairs && !chains && report)
+          llvm::errs() << "sa group-moe-rows: the experts' chain not matched (" << why << ")\n";
+        const int64_t wstride = chains ? chains->wstride : 0;
         auto loc = topk.getLoc();
         rw.setInsertionPointAfter(region);
         auto i32 = rw.getI32Type();
-        Value init = tensor::EmptyOp::create(rw, loc, ArrayRef<int64_t>{1 + 3 * pmax + rows * k}, i32);
+        Value init = tensor::EmptyOp::create(rw, loc, ArrayRef<int64_t>{1 + 3 * pmax + rows * k + (wstride ? pmax : 0)},
+                                             i32);
         MLIRContext *ctx = &getContext();
         AffineExpr d0, d1, d2;
         bindDims(ctx, d0, d1, d2);
@@ -831,15 +1435,17 @@ struct GroupMoeRowsPass : public PassWrapper<GroupMoeRowsPass, OperationPass<Mod
                                           maps, iters, [](OpBuilder &b, Location l, ValueRange args) {
                                             linalg::YieldOp::create(b, l, args[0]);   // (a placeholder)
                                           });
-        group->setAttr("sa.moe.group", rw.getDenseI64ArrayAttr({rows, k, experts, pmax}));
+        if (wstride) group->setAttr("sa.moe.group", rw.getDenseI64ArrayAttr({rows, k, experts, pmax, wstride}));
+        else group->setAttr("sa.moe.group", rw.getDenseI64ArrayAttr({rows, k, experts, pmax}));
         auto r = IREE::Flow::moveFollowingOpIntoDispatchRegion(rw, init.getDefiningOp(), region);
         if (failed(r)) return signalPassFailure();
         region = *r;
       }
       if (given) {
         auto a = given->getAttrOfType<DenseI64ArrayAttr>("sa.moe.group");
-        if (!a || a.size() != 4 || a[0] != rows || a[1] != k || a[2] != experts ||
-            a[3] != groupPmax(rows, k, experts)) {
+        // (or [M, k, E, P_max, wstride]: the weight column, a byte stride > 0)
+        if (!a || (a.size() != 4 && a.size() != 5) || a[0] != rows || a[1] != k || a[2] != experts ||
+            a[3] != groupPmax(rows, k, experts) || (a.size() == 5 && a[4] <= 0)) {
           given.emitError("sa.moe.group's [M, k, E, P_max] does not match its Top-k");
           return signalPassFailure();
         }
@@ -855,14 +1461,27 @@ struct GroupMoeRowsPass : public PassWrapper<GroupMoeRowsPass, OperationPass<Mod
       (*r)->setDiscardableAttrs(attrs);
       (*r)->setAttr("sa.moe.grouped", rw.getUnitAttr());
       ++(given ? moved : grouped);
+      if (!chains) continue;
+      // the table (the last result: the grouping moved in last) and the i64 ids, of the new region
+      region = *r;
+      Value table = region->getResult(region->getNumResults() - 1), ids64n;
+      auto ret2 = cast<IREE::Flow::ReturnOp>(region.getBody().front().getTerminator());
+      for (auto [i, v] : llvm::enumerate(ret2.getOperands()))
+        if (auto ext = v.getDefiningOp<arith::ExtSIOp>();
+            ext && isa_and_nonnull<IREE::LinalgExt::TopkOp>(ext.getIn().getDefiningOp()))
+          ids64n = region->getResult(i);
+      if (!ids64n || failed(rewriteOverPairs(rw, *chains, table, ids64n, k, pmax))) return signalPassFailure();
+      ++paired;
     }
     if (report)
       llvm::errs() << "sa group-moe-rows: " << grouped << " chunk MoE layers grouped (" << moved
-                   << " groupings given)\n";
+                   << " groupings given), " << paired << " rewritten over pairs\n";
   }
 
   Option<bool> force{*this, "force", llvm::cl::desc("Run without an sa device target (tests)"), llvm::cl::init(false)};
   Option<bool> report{*this, "report", llvm::cl::desc("Print the grouped layer count"), llvm::cl::init(false)};
+  Option<bool> pairs{*this, "pairs", llvm::cl::desc("Rewrite the experts' chain over the grouping's pairs (G3)"),
+                     llvm::cl::init(true)};
 };
 } // namespace
 

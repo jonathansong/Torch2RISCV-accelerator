@@ -43,7 +43,16 @@ static memref::LoadOp expertIdLoad(Value index) {
   return ld;
 }
 
-std::optional<std::pair<Value, int64_t>> Lowerer::expertId(Value index) {
+std::optional<std::pair<Value, int64_t>> Lowerer::expertId(Value index, int64_t *div) {
+  // (divui(id, C): the grouping's weight column, e * the table's bytes per
+  // expert, docs/moe_prefill_design.md G3; the offset's stride then / C)
+  if (div) *div = 1;
+  if (auto dv = index.getDefiningOp<arith::DivUIOp>()) {
+    auto c = getConstantIntValue(dv.getRhs());
+    if (!div || !c || *c <= 0) return std::nullopt;
+    *div = *c;
+    index = dv.getLhs();
+  }
   auto ld = expertIdLoad(index);
   if (!ld) return std::nullopt;
   auto mt = cast<MemRefType>(ld.getMemref().getType());
@@ -400,7 +409,12 @@ bool Lowerer::lowerBlock(Block &block) {
     if (auto ld = dyn_cast<memref::LoadOp>(op);
         ld && llvm::all_of(ld->getUsers(), [&](Operation *u) {
           return isa<arith::IndexCastOp>(u) && expertIdLoad(u->getResult(0)) == ld &&
-                 llvm::all_of(u->getUsers(), [](Operation *v) { return isa<memref::SubViewOp>(v); });
+                 llvm::all_of(u->getUsers(), [](Operation *v) {
+                   // (or divided by a constant first: expertId's div)
+                   if (auto dv = dyn_cast<arith::DivUIOp>(v); dv && getConstantIntValue(dv.getRhs()))
+                     return llvm::all_of(dv->getUsers(), [](Operation *w) { return isa<memref::SubViewOp>(w); });
+                   return isa<memref::SubViewOp>(v);
+                 });
         }))
       continue;
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtUIOp, arith::ShLIOp, arith::OrIOp, arith::ShRUIOp,
@@ -572,7 +586,13 @@ bool Lowerer::lowerBlock(Block &block) {
         return fail("Top-k requires one input load and at most one store per output");
       SmallVector<Value> buffers = {scoreDdr, valuesDdr, indicesDdr};
       if (group) buffers.push_back(tableDdr);
-      for (Value v : buffers) {
+      for (auto [bi, v] : llvm::enumerate(buffers)) {
+        // the ids of a grouped Top-k that nothing reads (G3: the gathers read the
+        // table's slots): kept in the core's stack only, no buffer (binding -1)
+        if (bi == 2 && group && !ids64 && !indexStores && v.getDefiningOp<memref::AllocOp>()) {
+          addresses.append({-1, 0, 0, 0, 0, 0});
+          continue;
+        }
         auto r = ddrOf(v);
         if (!r || r->dyn || r->dynRows || r->dynMid || r->pitch) return fail("Top-k requires contiguous DDR buffers");
         auto base = r->base.getDefiningOp<sahw::BaseOp>();
@@ -592,8 +612,11 @@ bool Lowerer::lowerBlock(Block &block) {
       if (ids64) templ->setAttr("sa.moe.ids64", bb.getUnitAttr());
       if (group) {
         auto a = group->getAttrOfType<DenseI64ArrayAttr>("sa.moe.group");
-        if (!a || a.size() != 4 || a[0] != rows || a[1] != topk.getK() || a[2] != topk.getExperts() ||
-            cast<MemRefType>(tableDdr.getType()).getNumElements() != 1 + 3 * a[3] + rows * topk.getK())
+        // [M, k, E, P_max], or with the weight stride's column (G3) [..., wstride]
+        if (!a || (a.size() != 4 && a.size() != 5) || a[0] != rows || a[1] != topk.getK() ||
+            a[2] != topk.getExperts() ||
+            cast<MemRefType>(tableDdr.getType()).getNumElements() !=
+                1 + 3 * a[3] + rows * topk.getK() + (a.size() == 5 && a[4] ? a[3] : 0))
           return fail("an MoE grouping of another shape than its Top-k");
         templ->setAttr("sa.moe.group", a);
       }
@@ -903,7 +926,7 @@ std::optional<Lowerer::Ddr> Lowerer::ddrOf(Value v, bool allowPitch) {
   std::optional<Lin> dynElems;
   // a row of a table at an id in DDR (an MoE expert slice): (the id, the stride and rows of its dimension)
   std::optional<std::pair<Value, int64_t>> expert;
-  int64_t expertStride = 0, expertRows = 0;
+  int64_t expertStride = 0, expertRows = 0, expertDiv = 1;
   Value cur = v;
   while (true) {
     Operation *op = cur.getDefiningOp();
@@ -920,9 +943,11 @@ std::optional<Lowerer::Ddr> Lowerer::ddrOf(Value v, bool allowPitch) {
         if (o == 0) continue;                      // (row 0 of rows a dynamic stride apart: a cursor's view)
         if (ShapedType::isDynamic(str)) return fail("dynamic subview"), std::nullopt;
         if (ShapedType::isDynamic(o)) {
-          if (auto id = expertId(s.getOffsets()[di])) {
+          int64_t div = 1;
+          if (auto id = expertId(s.getOffsets()[di], &div)) {
             if (expert) return fail("DDR view at two expert ids"), std::nullopt;
             expert = id;
+            expertDiv = div;
             expertStride = str;
             expertRows = st.getDimSize(dim);
             ++di;
@@ -1008,14 +1033,18 @@ std::optional<Lowerer::Ddr> Lowerer::ddrOf(Value v, bool allowPitch) {
     }
     if (expert) {                                  // its own BASE, tagged (applyExpertBases)
       if (ShapedType::isDynamic(expertRows) || expertRows < 1) return fail("expert table rows"), std::nullopt;
-      auto key = std::make_tuple(r.base.getAsOpaquePointer(), expert->second, expertStride * int64_t(es), expertRows,
+      // (bytes per unit of the id read, the largest value it takes)
+      if (expertStride * int64_t(es) % expertDiv)
+        return fail("expert slice: the row bytes not a multiple of the id's divisor"), std::nullopt;
+      const int64_t stride = expertStride * int64_t(es) / expertDiv, maxId = (expertRows - 1) * expertDiv;
+      auto key = std::make_tuple(r.base.getAsOpaquePointer(), expert->second, stride, expertRows,
                                  expert->first.getAsOpaquePointer());
       Value &tagged = expertTagged[key];
       if (!tagged) {
         auto b = r.base.getDefiningOp<sahw::BaseOp>();
         tagged = sahw::BaseOp::create(regB, loc, regB.getType<sahw::BaseType>(), b.getBinding(), b.getConstant(),
                                       b.getMul(), b.getShift(), b.getAdd(), IntegerAttr());
-        expertBases[tagged] = {r.base, expert->first, expert->second, expertStride * int64_t(es), expertRows - 1};
+        expertBases[tagged] = {r.base, expert->first, expert->second, stride, maxId};
       }
       r.base = tagged;
     }

@@ -1,0 +1,33 @@
+hal.executable public @prefill$async_dispatch_201 {
+  hal.executable.variant public @sa_desc_v1 target(<"sa", "sa-desc-v1", {acc_bytes = 262144 : i64, bases = 16 : i64, d = 16 : i64, dyn_fields = 2 : i64, gemv_ports = 4 : i64, max_dynamic = 64 : i64, params = 8 : i64, spad_bytes = 131072 : i64}>) {
+    hal.executable.export public @prefill$async_dispatch_201_slow_memcpy ordinal(0) layout(#hal.pipeline.layout<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer>], flags = Indirect>) count(%arg0: !hal.device) -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      hal.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @prefill$async_dispatch_201_slow_memcpy() {
+        %c80_i64 = arith.constant 80 : i64
+        %c224_i64 = arith.constant 224 : i64
+        %c0_i64 = arith.constant 0 : i64
+        %c144_i64 = arith.constant 144 : i64
+        %c0 = arith.constant 0 : index
+        %c49664 = arith.constant 49664 : index
+        %0 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer>], flags = Indirect>) binding(0) alignment(64) offset(%c0) flags("ReadOnly|Indirect") : !iree_tensor_ext.dispatch.tensor<readonly:tensor<16xi64>>
+        %1 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer>], flags = Indirect>) binding(1) alignment(64) offset(%c49664) flags("ReadOnly|Indirect") : !iree_tensor_ext.dispatch.tensor<readonly:tensor<512xi8>>
+        %2 = hal.interface.binding.subspan layout(<bindings = [#hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer, "ReadOnly|Indirect">, #hal.pipeline.binding<storage_buffer>], flags = Indirect>) binding(2) alignment(64) offset(%c0) flags("None") : !iree_tensor_ext.dispatch.tensor<readwrite:tensor<144x512xi8>>
+        %3 = iree_tensor_ext.dispatch.tensor.load %1, offsets = [0], sizes = [512], strides = [1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<512xi8>> -> tensor<512xi8>
+        %4 = iree_tensor_ext.dispatch.tensor.load %0, offsets = [14], sizes = [1], strides = [1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<16xi64>> -> tensor<i64>
+        %extracted = tensor.extract %4[] : tensor<i64>
+        %5 = arith.addi %extracted, %c80_i64 : i64
+        %6 = arith.cmpi sge, %5, %c0_i64 : i64
+        %7 = arith.addi %extracted, %c224_i64 : i64
+        %8 = arith.select %6, %5, %7 : i64
+        %9 = arith.maxsi %8, %c0_i64 : i64
+        %10 = arith.minui %9, %c144_i64 : i64
+        %11 = arith.index_castui %10 : i64 to index
+        iree_tensor_ext.dispatch.tensor.store %3, %2, offsets = [%11, 0], sizes = [1, 512], strides = [1, 1] : tensor<512xi8> -> !iree_tensor_ext.dispatch.tensor<readwrite:tensor<144x512xi8>>
+        return
+      }
+    }
+  }
+}

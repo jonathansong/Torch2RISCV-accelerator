@@ -250,6 +250,37 @@ def index_subspans(func):
     return out
 
 
+def scaled_index_elems(func):
+    """Elements of an index binding read divided by a constant C
+    (arith.divui(index_cast(tensor.extract at constant indices)), the MoE
+    grouping's weight column, e * the tables' bytes per expert,
+    docs/moe_prefill_design.md G3): {(subspan, flat element): C}. --ids gives
+    those ids * C."""
+    loads, consts, out = {}, {}, {}
+    for op in ops_of(func):
+        if op.name == "arith.constant" and "value" in op.attributes:
+            try:
+                consts[op.results[0]] = int(ir.IntegerAttr(op.attributes["value"]).value)
+            except (TypeError, ValueError):
+                pass
+        if op.name == "iree_tensor_ext.dispatch.tensor.load":
+            loads[op.results[0]] = op
+        if op.name != "tensor.extract" or op.operands[0] not in loads:
+            continue
+        idx = [consts.get(v) for v in list(op.operands)[1:]]
+        ld = loads[op.operands[0]]
+        if None in idx or len(idx) != 1 or len(list(ld.operands)) != 1:
+            continue
+        for u in op.results[0].uses:
+            if u.owner.name != "arith.index_cast":
+                continue
+            for w in u.owner.results[0].uses:
+                c = consts.get(w.owner.operands[1]) if w.owner.name == "arith.divui" else None
+                if c:
+                    out[(ld.operands[0], idx[0])] = c
+    return out
+
+
 def call_sites(func):
     """Number of call sites described by the util.assume.int lists."""
     n = 1
@@ -275,6 +306,7 @@ def check(src, blob, d, t, seed=1, verbose=False, site=0):
     regions = binding_regions(func, probe)
     rng = np.random.default_rng(seed)
     idx_bindings = {probe.val(v)[1] for v in index_subspans(func)} if IDS else set()
+    scaled = scaled_index_elems(func) if IDS else {}
     # --scores: a Top-k's input binding (the router scores) by a pattern
     score_bindings, topk_shape = set(), None
     if SCORES:
@@ -294,7 +326,11 @@ def check(src, blob, d, t, seed=1, verbose=False, site=0):
             if b in score_bindings and not w and et == "f32" and n == 4 * topk_shape[0] * topk_shape[1]:
                 buf[o:o + n] = topk_scores(SCORES, *topk_shape, rng).tobytes()
             elif b in idx_bindings and not w and et in ("i32", "i64"):
-                buf[o:o + n] = np.resize(np.array(IDS, O.NP[et]), n // ELEM_BYTES[et]).tobytes()
+                vals = np.resize(np.array(IDS, O.NP[et]), n // ELEM_BYTES[et])
+                for (v, e), c in scaled.items():
+                    if probe.val(v)[1] == b and e < len(vals):
+                        vals[e] = IDS[e % len(IDS)] * c
+                buf[o:o + n] = vals.tobytes()
             else:
                 buf[o:o + n] = fill(rng, et, n // ELEM_BYTES[et], t)
         bufs[b] = buf

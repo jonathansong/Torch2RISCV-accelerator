@@ -206,7 +206,8 @@ private:
   std::map<std::tuple<const void *, int64_t, int64_t, int64_t, const void *>, Value> expertTagged;
   std::map<std::pair<const void *, Lin>, Value> pcTagged;
   // the id's DDR (base, byte offset) if |index| is index_cast(memref.load) of one
-  std::optional<std::pair<Value, int64_t>> expertId(Value index);
+  // (div: the id read divided by a constant, the offset then id / div rows)
+  std::optional<std::pair<Value, int64_t>> expertId(Value index, int64_t *div = nullptr);
   bool applyExpertBases();
 
   // rows of a dynamic length T (bytes per row = f(T)): row r at DDR offset

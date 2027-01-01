@@ -143,6 +143,8 @@ struct LinearPlan {
 // output in SPAD_A: an MoE expert's h_q, docs/moe_small_items_design.md §3.3):
 // the weight strips stream from DDR into acc [N / D, D] int32 (local), which
 // what follows reads (the generic lowering); no epilogue, no store.
+// (or M < D rows: x [M, K], acc [M, N / D, D]; a prefill chunk's MoE pair,
+// docs/moe_prefill_design.md G3)
 struct GemvAccPlan {
   linalg::GenericOp con;
   Value x;                                     // local, int8 [K] (SPAD_A, packed)

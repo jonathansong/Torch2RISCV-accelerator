@@ -223,6 +223,10 @@ struct FormFfnRegionsPass : public PassWrapper<FormFfnRegionsPass, OperationPass
     SmallVector<SmallVector<Operation *>> chains;
     llvm::DenseSet<Operation *> taken;
     module.walk([&](Block *blk) {
+      // (a region formed before, e.g. a prefill chunk's MoE pairs, docs/moe_prefill_design.md G3: its FFNs stay inlined)
+      if (Operation *p = blk->getParentOp();
+          isa<IREE::Flow::DispatchRegionOp>(p) || p->getParentOfType<IREE::Flow::DispatchRegionOp>())
+        return;
       // contractions of a vector LHS; pairs with an equivalent LHS
       SmallVector<linalg::GenericOp> cs;
       for (Operation &op : *blk)

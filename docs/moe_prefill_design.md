@@ -318,7 +318,7 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 | **G0** (done, §9) | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
 | **G1** (done, §10) | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
 | **G2** (done, §11) | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
-| **G3** | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
+| **G3** (step 1 done, §12) | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
 | **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
 | **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
 
@@ -630,3 +630,98 @@ not count the core. §4.3 estimates 10–20k; G5 measures on the board.
   the match covers the experts' chain and the weights.
 - The weight-offset column (above). When G3 fixes the record layout, it also
   zeroes the record of position S − 1 (§4.5).
+
+## 12. G3 step 1: the grouped dispatch, every pair run (2027-01-01)
+
+The first step of G3 consumes the table. A chunk's MoE layer becomes the Top-k
+with the grouping, one gather, one dispatch of all P_max pairs, and the per-row
+combines reading the pairs' records. Still to come in G3 (§12.4): the computed
+entry, MR = 2 with the row-merged epilogue, and plan A's checks over P.
+
+### 12.1 The rewrite in Flow
+
+`iree-sa-group-moe-rows` (option `pairs`, on by default) now matches the experts'
+chain between the Top-k region and the gathers (`matchExpertChains`):
+- the gathers read y_all, a `tensor.concat` of E expanded y_e;
+- each y_e's backward slice, cut at the packed tables' slices, is expert e's chain.
+  Its seeds are the two [M, I] slices of the gate / up product over the whole
+  packed table, at columns e·I;
+- all E chains have the same operations and shapes. The other values a chain
+  reads are the shared x_q (both products), empty or filled tensors, and x's
+  scale [M, 1];
+- the packed int8 tables have the same bytes per expert: wstride, 512 KB for
+  Granite.
+
+A failed match is reported with its source line, and the grouping then stays
+G2's (nothing reads the table).
+
+The rewrite:
+1. **The weight column.** The attribute becomes `sa.moe.group = [M, k, E, P_max,
+   wstride]`, and the table has P_max more words: e·wstride for pair p at
+   1 + 3·P_max + M·k + p (449 words at M = 16). The core computes the product
+   (`buildGrouping`, rv32imc has the multiply); the check (E − 1)·wstride < 2³¹
+   is at compile time. The Top-k's i64 ids are no longer stored when nothing
+   else reads them (their buffer is binding −1).
+2. **The gather region** (`sa.moe.gather`): xg [2·P_max, H] int8, row s = x_q's
+   row table[1 + P_max + s]; xsg [2·P_max, 16] f32, the row's scale repeated over
+   16 words (DMA rows are 8-byte multiples, element-wise rows a multiple of D).
+3. **The pairs region** (`sa.moe.pairs`): expert 0's chain cloned per pair over 2
+   rows. The packed tables are sliced at ew = table[wAt + p] / wstride, the f32
+   scale tables at e = table[1 + p]; x2 = xg[2p : 2p + 2], its scale a [2] vector.
+   The products are [2, I/D, D], and [2, 1] values read as (d0, 0) become [2]
+   vectors read as (d0), including the element-wise work on the amax. y2 goes into
+   the records rec [2·P_max, H] f32 at rows 2p, 2p + 1.
+4. **The combine.** The gathers' `tensor.extract` read rec; the ids' uses become
+   the table's slots [M, k] as i32 (an i64 extension would be a dispatch per row).
+   The weighted sum is unchanged: w·y in j order, as decode.
+
+The records hold the unweighted y, so the combine's multiply stays where it was
+and the layer stays bit-exact with decode.
+
+### 12.2 What the backend needed
+
+- **Expert slices at a divided id.** `expertId` takes divui(index_cast(load), C):
+  the offset's stride becomes row bytes / C (1 for the weight column, so one
+  LDPARAM with mul = 1), and the id's largest value (rows − 1)·C.
+- **`gemv_acc` over M < D rows.** A GEMV of a local x [M, K] into acc [M, N/D, D]:
+  one row per command with MR = 1, two with MR = 2 where K fits one block (and a
+  row pitch if a command covers part of the strips).
+- **One scope per pair.** `sahl-expand-kernels` marks each pair's FFN kernel. After
+  the expansion each pair's operations, up to its y store, go into a scope of
+  their own; values another pair reads (constants, views, the ids' reads, h's
+  shared buffer) stay outside. The split insert chain had put every y store at
+  the end, so that 80 y buffers were live at once: each store now follows its
+  last writer.
+- **The gather's copies.** `sahl-tile` puts each independent copy (load, identity
+  copy, store) in a scope when a dispatch's local buffers together exceed the
+  local memory: 160 rows of 1 KB no longer fill SPAD_A.
+- **The combine's slots.** An i32 scalar read only as an index stays in DDR and is
+  read through LDPARAM, as the i64 positions are.
+- **No FFN region inside a region.** `iree-sa-form-ffn-regions` skips blocks
+  inside a dispatch region (it had formed one per pair inside the pairs region).
+- **The FFN tail.** `ffnTailAnalyze` refuses an amax read through a view.
+
+### 12.3 The checks
+
+| Check | Result |
+|---|---|
+| 2 layers, `compile_sa.sh --iree-sa-form-moe` | 215 executables (G2: 309), none on the host |
+| `dispatch_check`, T = 64 `--dirty` with scores distinct and odd; T = 80 `--pos 0` with scores uniform | 215 / 215 at each |
+| `--skew 64` on the Top-k, gather, pairs and a combine | 4 / 4 (`--skew 24` fails the pairs' GEMV as it fails decode's: GEMV weights need 16-byte aligned bindings) |
+| `test_moe_sim.py --layers 2`, prompts of 24 and 32 tokens | B and C byte-equal |
+| `test_moe_group.py` with the weight column (wstride 524288 and 4096) | pass |
+| lit, golden | 44 / 44; 5,353 dispatches identical, the new case `moe_granite_g3` adds 156 |
+
+`dispatch_check --ids` now fills the elements read through divui by C with id·C,
+as the Top-k writes them. The oracle drops a generic's body values after it and
+slices a load before converting it: the pairs dispatch had needed over 18 GB.
+
+### 12.4 Left for G3
+
+- **Every pair runs.** The pairs below S compute expert 0 on rows 0 and write
+  records nothing reads. The computed entry (§4.5) skips them: test S = 0, 1, 16.
+- **MR = 2 and the row-merged epilogue** (§9.2). The pairs' GEMVs are one row a
+  command, and the amax and int8 h go through the generic lowering.
+- **The size.** The pairs dispatch is 15,541 descriptors (995 KB) and the RISC-V
+  image grew from 481 KB to 1,190 KB. Executable generalization shares the
+  dispatch across layers (§4.5); plan A's code size is checked on the board in G5.

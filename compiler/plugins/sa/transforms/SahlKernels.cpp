@@ -1156,7 +1156,7 @@ static bool gemvContraction(linalg::GenericOp con, sahl::LoadOp &lx, sahl::LoadO
   lx = loadInto(con.getDpsInputs()[0]);
   lw = loadInto(con.getDpsInputs()[1]);
   if (xLocal) *xLocal = false;
-  if (!lx && xLocal && !rows && con.getDpsInputs()[0].getDefiningOp<memref::AllocOp>()) *xLocal = true;
+  if (!lx && xLocal && con.getDpsInputs()[0].getDefiningOp<memref::AllocOp>()) *xLocal = true;
   if ((!lx && !(xLocal && *xLocal)) || !lw) return false;
   auto xt = cast<MemRefType>(lx ? lx.getSrc().getType() : con.getDpsInputs()[0].getType()),
        wt = cast<MemRefType>(lw.getSrc().getType());
@@ -1288,14 +1288,17 @@ bool KernelMatcher::matchGemvAcc(linalg::GenericOp con) {
   sahl::LoadOp lx, lw;
   Operation *fill;
   bool xLocal = false;
-  if (owned.contains(con.getOperation()) || !gemvContraction(con, lx, lw, fill, nullptr, &xLocal) || !xLocal)
+  int64_t rows = 0;                                // (M < D rows of x: [M, K], acc [M, N / D, D])
+  if (owned.contains(con.getOperation()) || !gemvContraction(con, lx, lw, fill, &rows, &xLocal) || !xLocal)
     return false;
+  if (rows >= d) return false;
   Value acc = con.getDpsInits()[0];
   auto at = cast<MemRefType>(acc.getType()), wt = cast<MemRefType>(lw.getSrc().getType());
   auto xt = cast<MemRefType>(con.getDpsInputs()[0].getType());
-  if (!acc.getDefiningOp<memref::AllocOp>() || at.getRank() != 2 || at.getDimSize(1) != d || !at.hasStaticShape() ||
-      !xt.hasStaticShape() || wt.getDimSize(2) != d || wt.getDimSize(0) != at.getDimSize(0) ||
-      wt.getDimSize(1) != xt.getDimSize(0) || wt.getDimSize(1) % d)
+  const unsigned r = rows ? 1 : 0;
+  if (!acc.getDefiningOp<memref::AllocOp>() || at.getRank() != 2 + r || at.getDimSize(1 + r) != d ||
+      !at.hasStaticShape() || !xt.hasStaticShape() || wt.getDimSize(2) != d || wt.getDimSize(0) != at.getDimSize(r) ||
+      wt.getDimSize(1) != xt.getDimSize(r) || wt.getDimSize(1) % d || (rows && at.getDimSize(0) != rows))
     return false;
   // the weights' local copy is the kernel's only (the strips stream from DDR)
   for (Operation *u : con.getDpsInputs()[1].getUsers())

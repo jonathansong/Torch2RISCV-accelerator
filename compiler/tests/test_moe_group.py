@@ -25,11 +25,15 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
-# (rows, k, experts, hidden, patterns)
+# (rows, k, experts, hidden, patterns[, wstride])
 CASES = [
     (16, 8, 32, 64, ["uniform", "same", "distinct", "odd"]),     # Granite's chunk
     (4, 8, 32, 64, ["distinct", "uniform"]),                     # M k = E: one row per expert
     (5, 3, 8, 64, ["uniform", "odd", "same"]),                   # odd M k, E < M k
+    # with the weight column (e * wstride, docs/moe_prefill_design.md G3): Granite's
+    # packed tables' bytes per expert, and a small stride
+    (16, 8, 32, 64, ["distinct", "odd"], 524288),
+    (5, 3, 8, 64, ["odd", "same"], 4096),
 ]
 
 
@@ -41,8 +45,9 @@ def pmax(rows, k, experts):
     return (slots + odd) // 2
 
 
-def module(rows, k, experts, hidden):
-    n = 1 + 3 * pmax(rows, k, experts) + rows * k
+def module(rows, k, experts, hidden, wstride=0):
+    n = 1 + 3 * pmax(rows, k, experts) + rows * k + (pmax(rows, k, experts) if wstride else 0)
+    ws = f", {wstride}" if wstride else ""
     return f"""
 func.func @main(%x: tensor<{rows}x{hidden}xf32>, %w: tensor<{hidden}x{experts}xf32>)
     -> (tensor<{rows}x{k}xf32>, tensor<{rows}x{k}xi64>, tensor<{n}xi32>) {{
@@ -68,7 +73,7 @@ func.func @main(%x: tensor<{rows}x{hidden}xf32>, %w: tensor<{hidden}x{experts}xf
   %table = linalg.generic {{indexing_maps = [affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d0)>],
                            iterator_types = ["parallel", "reduction", "reduction"]}}
       ins(%t#1 : tensor<{rows}x{k}xi32>) outs(%te : tensor<{n}xi32>)
-      attrs = {{sa.moe.group = array<i64: {rows}, {k}, {experts}, {pmax(rows, k, experts)}>}} {{
+      attrs = {{sa.moe.group = array<i64: {rows}, {k}, {experts}, {pmax(rows, k, experts)}{ws}>}} {{
   ^bb0(%in: i32, %o: i32):
     linalg.yield %in : i32
   }} -> tensor<{n}xi32>
@@ -95,14 +100,15 @@ def main():
     if not build:
         raise SystemExit("source compiler/env.sh first")
     fails = 0
-    for rows, k, experts, hidden, patterns in CASES:
-        d = os.path.join(args.out, f"m{rows}_k{k}_e{experts}")
+    for rows, k, experts, hidden, patterns, *ws in CASES:
+        wstride = ws[0] if ws else 0
+        d = os.path.join(args.out, f"m{rows}_k{k}_e{experts}" + (f"_w{wstride}" if wstride else ""))
         for sub in ("sa_sources", "sa_binaries", "rv_ll", "rv"):      # (this script's own outputs)
             shutil.rmtree(os.path.join(d, sub), ignore_errors=True)
             os.makedirs(os.path.join(d, sub))
         src = os.path.join(d, "group.mlir")
         with open(src, "w") as f:
-            f.write(module(rows, k, experts, hidden))
+            f.write(module(rows, k, experts, hidden, wstride))
         run([os.path.join(build, "tools", "iree-compile"), src, "--iree-hal-target-device=sa",
              f"--iree-sa-d={args.d}", "--iree-sa-form-moe", "--iree-sa-codegen-report",
              "--iree-sa-host-fallback", "--iree-hal-link-executables=false",
@@ -132,7 +138,7 @@ def main():
             line = (r.stdout.strip().splitlines() or ["?"])[0]
             ok = r.returncode == 0
             fails += not ok
-            print(f"M={rows:2d} k={k} E={experts} P_max={pmax(rows, k, experts):3d} {pat:8s} "
+            print(f"M={rows:2d} k={k} E={experts} P_max={pmax(rows, k, experts):3d} w={wstride:<6d} {pat:8s} "
                   f"{'PASS' if ok else 'FAIL'}  {line if not ok else ''}")
     print("PASS" if not fails else f"FAIL ({fails})")
     return 1 if fails else 0
