@@ -21,6 +21,8 @@
 namespace mlir::iree_compiler::sa {
 namespace lower {
 
+static memref::LoadOp expertIdLoad(Value index);
+
 bool Lowerer::run() {
   // the micro-kernels are written out by sahl-expand-kernels; one left has a
   // form it does not cover (the dispatch then runs on the host)
@@ -29,7 +31,39 @@ bool Lowerer::run() {
     return fail("sahl.kernel \"" + k.getKind().str() + "\" not expanded by sahl-expand-kernels" +
                 (why ? " (" + why.getValue().str() + ")" : std::string()));
   }
-  return lowerBlock(f.getBody().front()) && applyExpertBases();
+  return lowerBlock(f.getBody().front()) && applyExpertBases() && placeEntryJump();
+}
+
+// The pairs of a prefill chunk's MoE layer (sahl.scope sa.moe.pair, each a
+// sahw.entry): the grouping's table holds S, the first pair used, at word 0
+// (docs/moe_prefill_design.md §4.3). Before the first entry: PARAM = S *
+// stride (the factor set by sahw-entries once the pairs' lengths are final),
+// then a relative JUMP by that many descriptors. The table: the buffer the
+// pairs' expert ids are read from.
+bool Lowerer::placeEntryJump() {
+  Block &blk = *bb.getBlock();
+  sahw::EntryOp first;
+  for (auto e : blk.getOps<sahw::EntryOp>())
+    if (!first) first = e;
+  if (!first) return true;
+  memref::LoadOp tbl;
+  f.walk([&](memref::LoadOp ld) {
+    if (!tbl && llvm::any_of(ld->getUsers(), [&](Operation *u) {
+          return isa<arith::IndexCastOp>(u) && expertIdLoad(u->getResult(0)) == ld;
+        }))
+      tbl = ld;
+  });
+  if (!tbl) return fail("MoE pairs without the grouping's table");
+  auto r = ddrOf(tbl.getMemref());
+  if (!r || r->dyn || r->dynRows || r->dynMid || r->off % 4) return fail("MoE pairs: the table's word 0");
+  OpBuilder eb(first);
+  Value p = privateParam();
+  auto l = sahw::LdParamOp::create(eb, loc, r->base, p, r->off, 1, 0, ValueRange{});
+  l->setAttr("sa.entry_stride", eb.getUnitAttr());
+  auto j = sahw::JumpOp::create(eb, loc, int64_t(1), int64_t(0), ValueRange{p});
+  j.setDynFields(ArrayRef<int32_t>{1});
+  j.setDynAdd(ArrayRef<bool>{true});
+  return true;
 }
 
 // An id read as an index (an MoE expert slice's offset): index_cast(memref.load
@@ -244,6 +278,11 @@ bool Lowerer::lowerBlock(Block &block) {
       auto mark = mem.mark();
       if (sc.getKeep()) {                          // an expanded kernel's step: the outer buffers stay
         if (auto sf = sc.getSpadFrom()) mem.takeSpad(uint32_t(*sf));
+        // (a prefill chunk's MoE pair: an entry of the computed JUMP, placeEntryJump; what
+        // it loads lazily (scalars' PARAMs) its own, as a pair may be entered directly)
+        auto pair = sc->getAttrOfType<IntegerAttr>("sa.moe.pair");
+        if (pair) sahw::EntryOp::create(bb, loc, pair.getInt());
+        auto savedF32 = f32Params;
         auto savedLocals = locals;
         auto savedBcast = bcastOf;
         uint32_t savedBase = spadBase;
@@ -252,7 +291,8 @@ bool Lowerer::lowerBlock(Block &block) {
         const bool fresh = sc->hasAttr("sa.fresh_params");
         auto savedValid = validParams;
         if (!lowerBlock(sc.getBody().front())) return false;
-        if (fresh) validParams = std::move(savedValid);
+        if (fresh || pair) validParams = std::move(savedValid);
+        if (pair) f32Params = std::move(savedF32);
         mem.release(mark);
         locals = std::move(savedLocals);
         bcastOf = std::move(savedBcast);

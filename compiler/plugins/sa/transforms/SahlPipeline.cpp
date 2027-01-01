@@ -548,6 +548,7 @@ void buildSahlPipeline(OpPassManager &pm, const TargetConfig &config) {
   pm.nest<func::FuncOp>().addPass(createSahlExpandKernelsPass(config));
   pm.addPass(createSahlToSahwPass(config));
   pm.addPass(createSahwFuseVePass());
+  pm.addPass(createSahwEntriesPass());
 }
 
 }  // namespace mlir::iree_compiler::sa

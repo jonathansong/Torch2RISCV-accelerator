@@ -3651,6 +3651,7 @@ static bool scopePairs(func::FuncOp f) {
   };
   if (segs.size() < 2) return done(false);
   SmallVector<std::pair<SmallVector<Operation *>, Operation *>> plan;
+  SmallVector<Operation *> outside;              // (kept outside the scopes: hoisted before the first pair)
   for (auto &seg : segs) {
     llvm::DenseSet<Operation *> in(seg.begin(), seg.end());
     // operations used outside the segment stay outside (and so what they use)
@@ -3675,13 +3676,23 @@ static bool scopePairs(func::FuncOp f) {
           if (getenv("SA_EXPAND_STATS")) llvm::errs() << "sa-expand: pairs not scoped: " << *o << "\n";
           return done(false);
         }
-    if (llvm::none_of(mv, [](Operation *o) { return isa<memref::AllocOp>(o); })) continue;
+    if (llvm::none_of(mv, [](Operation *o) { return isa<memref::AllocOp>(o); })) return done(false);
+    for (Operation *o : seg)
+      if (out.contains(o)) outside.push_back(o);
     plan.push_back({mv, seg.back()});
   }
   if (plan.size() < 2) return done(false);
-  for (auto &[mv, last] : plan) {
-    OpBuilder b(last->getNextNode());
+  // what another pair reads, before the first pair: a pair's commands then depend
+  // only on its own and on those before the first (the computed entry, sahw.entry)
+  Operation *anchor = plan.front().first.front();   // (pair 0's first operation)
+  for (Operation *o : outside)
+    if (anchor->isBeforeInBlock(o)) o->moveBefore(anchor);
+  int64_t index = 0;
+  for (auto &pl : plan) {
+    SmallVector<Operation *> &mv = pl.first;
+    OpBuilder b(mv.back()->getNextNode());
     auto sc = sahl::ScopeOp::create(b, f.getLoc(), /*keep=*/true, IntegerAttr());
+    sc->setAttr("sa.moe.pair", b.getI64IntegerAttr(index++));
     Block *sb = &sc.getBody().emplaceBlock();
     for (Operation *o : mv) o->moveBefore(sb, sb->end());
   }

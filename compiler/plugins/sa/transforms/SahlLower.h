@@ -209,6 +209,9 @@ private:
   // (div: the id read divided by a constant, the offset then id / div rows)
   std::optional<std::pair<Value, int64_t>> expertId(Value index, int64_t *div = nullptr);
   bool applyExpertBases();
+  // the computed entry of a prefill chunk's MoE pairs (sahw.entry per pair, then
+  // LDPARAM S and a JUMP before the first; docs/moe_prefill_design.md §4.5)
+  bool placeEntryJump();
 
   // rows of a dynamic length T (bytes per row = f(T)): row r at DDR offset
   // r * bytes; a PARAM accumulates the offset on the device (SETREG PARAM +=

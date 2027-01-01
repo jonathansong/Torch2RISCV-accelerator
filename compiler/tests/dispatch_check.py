@@ -374,6 +374,23 @@ def check(src, blob, d, t, seed=1, verbose=False, site=0):
         with open(tp + ".idx", "w") as f:
             f.write(f"0 {len(sim.trace)} {name}\n")
         sim.trace = None
+    # a prefill chunk's MoE pairs entered at S (the table's word 0, the grouping's
+    # first used pair; docs/moe_prefill_design.md §4.5): the records of the pairs
+    # below S ([2 P_max, H] f32, rows below 2 S) are not written, and not compared
+    if scaled:
+        pmax = len(scaled)
+        tb = {probe.val(v)[1] for (v, _e) in scaled}
+        if len(tb) == 1:
+            tb = tb.pop()
+            o0 = min(o for o, _n, et, w in regions[tb] if not w and et in ("i32", "i64"))
+            s0 = int(np.frombuffer(bytes(bufs[tb][o0:o0 + 4]), np.int32)[0])
+            if os.environ.get("SA_DC_VERBOSE"):
+                print(f"pairs entered at S = {s0} (table b{tb}@{o0}, P_max {pmax})")
+            for b, regs in regions.items():
+                for o, n, et, w in regs:
+                    if w and et == "f32" and n % (8 * pmax) == 0 and b != tb:
+                        k = 2 * s0 * (n // (2 * pmax))
+                        want[b][o:o + k] = sim.ddr_read(phys[b] + o, k).tobytes()
     bad = []
     for b, regs in regions.items():
         got = sim.ddr_read(phys[b], len(bufs[b])).tobytes()

@@ -62,6 +62,8 @@ std::unique_ptr<Pass> createSaDropHostVariantsPass();
 std::unique_ptr<Pass> createSaCodegenPass(bool allowUnsupported, const std::string &ukernels = "all",
                                           bool report = false, bool hostFallback = false,
                                           const std::string &hostDispatches = "");
+// A computed entry's positions padded to one stride (sahw.jump, sahw.entry, sahw.nop).
+std::unique_ptr<Pass> createSahwEntriesPass();
 // The body's leading loads -> sahw.head, for exports that do not touch SPAD_B.
 std::unique_ptr<Pass> createSahwSplitHeadPass();
 // BASE registers from 0, register-setup PARAMs from 0, private PARAMs from 7 down.

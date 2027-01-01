@@ -75,6 +75,7 @@ struct RvEmitter {
   llvm::Value *bindArg = nullptr, *pcArg = nullptr;
   llvm::BasicBlock *entry = nullptr;
   llvm::DenseMap<Value, llvm::AllocaInst *> slots;
+  std::map<int64_t, llvm::BasicBlock *> entryBlocks;   // a computed entry's positions (sahw.entry)
   const std::string &templ;
   size_t cursor = 0, rows = 0;
   std::string err;
@@ -353,6 +354,31 @@ struct RvEmitter {
         b.CreateStore(next, iSlot);
         b.CreateCondBr(b.CreateICmpULT(next, cnt), body, exit);
         b.SetInsertPoint(exit);
+      } else if (auto o = dyn_cast<sahw::JumpOp>(op)) {
+        // the computed entry: PARAM = S * stride, a switch to entry S
+        size_t row;
+        if (!takeRow(op, row)) return false;
+        if (o.getDyn().size() != 1 || o.getStride() <= 0) return fail(op, "a jump without its entries' stride");
+        llvm::Value *p = load(op, o.getDyn()[0]);
+        int64_t n = 0;
+        for (Operation *x = op->getNextNode(); x; x = x->getNextNode())
+          if (auto e = dyn_cast<sahw::EntryOp>(x)) {
+            entryBlocks[e.getIndex()] = llvm::BasicBlock::Create(ctx, "entry" + std::to_string(e.getIndex()), fn);
+            ++n;
+          }
+        if (!n || !entryBlocks.count(0)) return fail(op, "a jump without entries");
+        auto *sw = b.CreateSwitch(p, entryBlocks[0], unsigned(n));
+        for (auto &[i, bb] : entryBlocks)
+          if (i) sw->addCase(llvm::cast<llvm::ConstantInt>(c32(uint64_t(i * o.getStride()))), bb);
+      } else if (auto o = dyn_cast<sahw::EntryOp>(op)) {
+        llvm::BasicBlock *&eb = entryBlocks[o.getIndex()];
+        if (!eb) eb = llvm::BasicBlock::Create(ctx, "entry" + std::to_string(o.getIndex()), fn);
+        if (!b.GetInsertBlock()->hasTerminator()) b.CreateBr(eb);
+        b.SetInsertPoint(eb);
+        for (auto &k : known) k.clear();          // (reached from the jump and from the position before)
+      } else if (isa<sahw::NopOp>(op)) {
+        size_t row;
+        if (!takeRow(op, row)) return false;
       } else if (auto o = dyn_cast<sahw::SetRegOp>(op)) {
         size_t row;
         if (!takeRow(op, row)) return false;
@@ -741,7 +767,14 @@ LogicalResult emitRiscvLL(sahw::TemplateOp t, const SerializedExport &se, std::s
   if (failed(buildFunction(e, t))) return failure();
   std::string verr;
   llvm::raw_string_ostream vos(verr);
-  if (llvm::verifyModule(mod, &vos)) return t.emitError("sahw to riscv: invalid LLVM IR: ") << verr;
+  if (llvm::verifyModule(mod, &vos)) {
+    if (const char *dump = getenv("SA_RV_DUMP")) {   // (the module, for llvm's tools)
+      std::error_code ec;
+      llvm::raw_fd_ostream f(dump, ec);
+      if (!ec) mod.print(f, nullptr);
+    }
+    return t.emitError("sahw to riscv: invalid LLVM IR: ") << verr;
+  }
   ll.clear();
   llvm::raw_string_ostream os(ll);
   os << "; " << t.getExportName() << ": the sa export's commands over PCPI (docs/riscv_backend_design.md §9)\n";

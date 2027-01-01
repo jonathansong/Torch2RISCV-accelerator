@@ -177,4 +177,27 @@ def Sahw_SetRegOp : Sahw_Op<"setreg", [AttrSizedOperandSegments]> {
   let assemblyFormat = "$targets (`dyn` `(` $dyn^ `)`)? attr-dict";
 }
 
+// A static schedule entered at a computed position (docs/moe_prefill_design.md
+// §4.5, G3: a prefill chunk's MoE pairs below S skipped)
+def Sahw_EntryOp : Sahw_Op<"entry"> {
+  let summary = "Entry position `index` of the following sahw.jump's schedule (no descriptor)";
+  let arguments = (ins I64Attr:$index);
+  let assemblyFormat = "attr-dict";
+}
+def Sahw_JumpOp : Sahw_Op<"jump"> {
+  let summary = "JUMP (relative): to `offset` descriptors after itself, plus the dynamic field's PARAM";
+  let description = [{
+    With `stride` the entries (sahw.entry) that follow are `stride` descriptors
+    apart from the first, which the JUMP precedes directly (`offset` 1): the
+    PARAM added, S * stride, enters at entry S. sahw-entries pads the positions
+    to a common stride and sets it (and the LDPARAM's factor).
+  }];
+  let arguments = !con((ins I64Attr:$offset, DefaultValuedAttr<I64Attr, "0">:$stride), DynArgs);
+  let assemblyFormat = "(`dyn` `(` $dyn^ `)`)? attr-dict";
+}
+def Sahw_NopOp : Sahw_Op<"nop"> {
+  let summary = "A descriptor without effect (SETREG BASE15 += 0): padding to an entry stride";
+  let assemblyFormat = "attr-dict";
+}
+
 #endif  // SA_DIALECT_SAHW_OPS

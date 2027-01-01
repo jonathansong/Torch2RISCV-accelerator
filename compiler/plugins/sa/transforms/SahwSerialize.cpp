@@ -89,6 +89,21 @@ struct Serializer {
         put(DescList::LOOP_END);
         continue;
       }
+      if (isa<sahw::EntryOp>(op)) continue;        // (a position of a computed entry: no descriptor)
+      if (auto o = dyn_cast<sahw::JumpOp>(op)) {
+        if (inPrefix) return fail(op, "a jump in the prefix");
+        if (!header(op, Value(), o.getDyn(), o.getDynFields(), o.getDynAdd(), false, flags)) return false;
+        w[1] = uint64_t(o.getOffset()) & M32;      // relative: descriptors after this one
+        w[2] = 1;
+        put(DescList::JUMP);
+        continue;
+      }
+      if (isa<sahw::NopOp>(op)) {                  // SETREG BASE15 += 0
+        w[1] = uint64_t(0x40 | (DescList::REG_BASE + 15));
+        w[5] = 1;
+        put(DescList::SETREG);
+        continue;
+      }
       if (!inPrefix && !isa<sahw::FenceOp, sahw::SetRegOp>(op)) {
         spadB |= [&] {
           if (isa<sahw::ExOp>(op)) return true;

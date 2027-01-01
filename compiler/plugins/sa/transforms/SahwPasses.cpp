@@ -228,8 +228,80 @@ struct SahwAssignRegistersPass : public PassWrapper<SahwAssignRegistersPass, Ope
   }
 };
 
+// ------------------------------------------------------------------ sahw-entries
+// A computed entry (sahw.jump, docs/moe_prefill_design.md §4.5): the positions
+// between its entries padded with sahw.nop to the longest, that length the
+// JUMP's stride and its LDPARAM's factor (PARAM = S * stride).
+struct SahwEntriesPass : public PassWrapper<SahwEntriesPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SahwEntriesPass)
+  StringRef getArgument() const override { return "iree-sahw-entries"; }
+  StringRef getDescription() const override {
+    return "Pads a computed entry's positions to one stride (sahw.nop) and sets it";
+  }
+  // descriptors an operation serializes to
+  static int64_t rowsOf(Operation *op) {
+    if (isa<sahw::EntryOp>(op)) return 0;
+    if (auto l = dyn_cast<sahw::LoopOp>(op)) {
+      int64_t n = 1;
+      for (Operation &o : l.getRegion().front()) n += rowsOf(&o);
+      return n;
+    }
+    return 1;
+  }
+  void runOnOperation() override {
+    getOperation()->walk([&](sahw::JumpOp j) {
+      SmallVector<sahw::EntryOp> entries;
+      for (Operation *o = j->getNextNode(); o; o = o->getNextNode())
+        if (auto e = dyn_cast<sahw::EntryOp>(o)) entries.push_back(e);
+      if (entries.empty() || j->getNextNode() != entries.front().getOperation() || j.getOffset() != 1) {
+        j.emitError("sahw.jump not directly before its first entry");
+        return signalPassFailure();
+      }
+      for (auto [i, e] : llvm::enumerate(entries))
+        if (e.getIndex() != int64_t(i)) {
+          e.emitError("sahw.entry out of order");
+          return signalPassFailure();
+        }
+      // the length of position i: from entry i to entry i + 1
+      SmallVector<int64_t> len;
+      for (size_t i = 0; i + 1 < entries.size(); ++i) {
+        int64_t n = 0;
+        for (Operation *o = entries[i]->getNextNode(); o != entries[i + 1].getOperation(); o = o->getNextNode())
+          n += rowsOf(o);
+        len.push_back(n);
+      }
+      const int64_t stride = len.empty() ? 1 : *llvm::max_element(len);
+      if (stride > 0xFFFF || stride * int64_t(entries.size()) > (int64_t(1) << 26)) {
+        j.emitError("sahw.jump: the entries' stride beyond LDPARAM's factor or JUMP's offset");
+        return signalPassFailure();
+      }
+      if (getenv("SA_ENTRY_STATS")) {
+        int64_t pad = 0;
+        for (int64_t n : len) pad += stride - n;
+        llvm::errs() << "sahw-entries: " << entries.size() << " entries, stride " << stride << ", " << pad
+                     << " nops\n";
+      }
+      for (size_t i = 0; i < len.size(); ++i) {
+        OpBuilder b(entries[i + 1]);
+        for (int64_t k = len[i]; k < stride; ++k) sahw::NopOp::create(b, j.getLoc());
+      }
+      j.setStride(stride);
+      sahw::LdParamOp ld;
+      for (Operation *o = j->getPrevNode(); o && !ld; o = o->getPrevNode())
+        if (auto l = dyn_cast<sahw::LdParamOp>(o); l && l.getTarget() == j.getDyn()[0] && l->hasAttr("sa.entry_stride"))
+          ld = l;
+      if (!ld) {
+        j.emitError("sahw.jump without its LDPARAM");
+        return signalPassFailure();
+      }
+      ld.setMul(stride);
+    });
+  }
+};
+
 }  // namespace
 
+std::unique_ptr<Pass> createSahwEntriesPass() { return std::make_unique<SahwEntriesPass>(); }
 std::unique_ptr<Pass> createSahwSplitHeadPass() { return std::make_unique<SahwSplitHeadPass>(); }
 std::unique_ptr<Pass> createSahwAssignRegistersPass() { return std::make_unique<SahwAssignRegistersPass>(); }
 
@@ -248,6 +320,7 @@ void registerSahwPasses() {
   registerSaUnshareFillsPass();
   registerSaSplitSumChainsPass();
   PassRegistration<SahwSplitHeadPass>();
+  PassRegistration<SahwEntriesPass>();
   PassRegistration<SahwAssignRegistersPass>();
 }
 

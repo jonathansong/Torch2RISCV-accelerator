@@ -275,6 +275,8 @@ DDR. Two ways to use that:
     1.5 MB for 80 pairs. Executable generalization shares it across the 24 layers:
     the runtime CALLs an executable's list (`sa_context.c`), so it is stored once.
   - Every pair sits in the global schedule, K2's interleaving included.
+  - *As built (§13):* the positions are padded to one length, so the entry needs
+    no table: LDPARAM PARAM = S · stride, then a relative JUMP patched by it.
 - **A rolled loop with a computed count (fallback).**
   - The body is two pairs. LOOP_END's count is patched from LDPARAM(P / 2), and a
     loop PARAM steps the record and table addresses.
@@ -318,7 +320,7 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 | **G0** (done, §9) | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
 | **G1** (done, §10) | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
 | **G2** (done, §11) | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
-| **G3** (step 1 done, §12) | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
+| **G3** (steps 1–2 done, §12, §13) | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
 | **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
 | **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
 
@@ -719,9 +721,64 @@ slices a load before converting it: the pairs dispatch had needed over 18 GB.
 ### 12.4 Left for G3
 
 - **Every pair runs.** The pairs below S compute expert 0 on rows 0 and write
-  records nothing reads. The computed entry (§4.5) skips them: test S = 0, 1, 16.
+  records nothing reads. The computed entry (§4.5) skips them: done in §13.
 - **MR = 2 and the row-merged epilogue** (§9.2). The pairs' GEMVs are one row a
   command, and the amax and int8 h go through the generic lowering.
 - **The size.** The pairs dispatch is 15,541 descriptors (995 KB) and the RISC-V
   image grew from 481 KB to 1,190 KB. Executable generalization shares the
   dispatch across layers (§4.5); plan A's code size is checked on the board in G5.
+
+## 13. G3 step 2: the computed entry (2027-01-01)
+
+The pairs dispatch now starts at pair S, the table's word 0 (§4.3), and skips
+the pairs below it.
+
+### 13.1 The form
+
+- **One stride, no entry table.** The pairs are the same commands on different
+  expert ids, so their lengths differ only by a few descriptors. `sahw-entries`
+  (after `sahw-fuse-ve`) pads each position with `sahw.nop` to the longest and
+  records that length, the stride. The entry is then two descriptors before
+  pair 0:
+  - `LDPARAM P = table[0] · stride` (the factor set by `sahw-entries`);
+  - `JUMP rel 1`, with a dynamic slot that adds P to field 1.
+  Every position can be entered, not only the first 17 (§4.5), at no cost.
+- **Three sahw operations.** `sahw.entry {index}` marks a position and emits
+  nothing. `sahw.jump` is a relative JUMP with its stride. `sahw.nop` is
+  SETREG BASE15 += 0, which needs no PARAM.
+- **What a pair may depend on.** A pair entered directly must not rely on an
+  earlier pair's commands.
+  - `scopePairs` moves the operations that more than one pair uses (and it keeps
+    outside the pair scopes) to before pair 0.
+  - It tags each pair scope `sa.moe.pair = p`. SahlToSahw emits `sahw.entry` at
+    its start.
+  - Per pair, SahlToSahw drops the lazily loaded PARAMs (VALID counts, f32
+    scalars) that the pair loaded, as it already did for a chunk kernel's rows.
+  - The late expert LDPARAMs are already per pair (their key holds the pair's
+    offset in the table).
+  - `sahw-fuse-ve` does not merge across an entry: it stops at any operation
+    other than VE, LD, ST or TRANSPOSE.
+- **Plan A.** The JUMP becomes a `switch` on P, with cases k · stride going to the
+  position blocks. Each position block clears the known configuration values,
+  as a loop body does. A nop emits no code.
+
+For Granite's two layers, the padding costs 234 nops over 80 positions (stride
+197). The dispatch grows from 995,008 to 1,010,112 bytes, and the RISC-V image
+from 1,190 KB to 1,224 KB.
+
+No interleaving crosses the pairs yet (that is G4), so §4.5's stub for the
+skipped tail is not needed.
+
+### 13.2 The checks
+
+| Check | Result |
+|---|---|
+| `dispatch_check` of the pairs at T = 64 `--dirty` with `--ids` S = 0, 1, 5, 16 | OK at each; the records below 2S are not compared (the simulator leaves them unwritten) |
+| `dispatch_check`, T = 64 `--dirty` with scores distinct and odd; T = 80 `--pos 0` with scores uniform | 215 / 215 at each |
+| `test_moe_sim.py --layers 2`, prompts of 24 and 32 tokens (real routing, S > 0) | B and C byte-equal |
+| lit (new `sahw_entries.mlir`), golden | 45 / 45; only the pairs dispatch of `moe_granite_g3` changed, re-recorded |
+
+`dispatch_check` reads S from the table's word 0, where `--ids` puts its first
+value. It then takes the records of the skipped pairs from the simulator's
+result, so those rows are not compared.
+
