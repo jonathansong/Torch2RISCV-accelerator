@@ -1,7 +1,7 @@
 # MoE prefill: a chunk's rows grouped by expert
 
 Status (2027-01-01): design; G0 done (§9: passes, on the condition that a pair's
-per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11); G3 done (§12–§14); G4 done (§15). Supersedes the M6 section of
+per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11); G3 done (§12–§14); G4 done (§15); G5 done (§16: on the board, bit-exact, 21.7 tok/s prefill). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
 it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
@@ -322,7 +322,7 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 | **G2** (done, §11) | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
 | **G3** (done, §12–§14) | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
 | **G4** (done, §15) | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
-| **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
+| **G5** (done, §16) | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
 
 G1 is useful alone: Granite gets a correct prefill, bit-exact through the fallback,
 before any compiler work. Effort: 2–3 weeks.
@@ -915,3 +915,56 @@ a command waits only for earlier commands whose address ranges conflict.
   cycles per chunk). Both variants are slower (above) and were removed.
 - **Acceptance.** G3's 20.6k per pair was already within 10% of G0's 19.8k (+4%).
   G4 keeps that (20.6k) and makes the dispatch ready for H2.
+
+## 16. G5: the board (2027-01-01)
+
+### 16.1 The bundle
+
+- **The export.** `granite24q` exported again with the current `hf_generic`
+  (G2 changed the routing after §10's export): `test_hf_moe.py --export-only
+  --prefill 16 --max-len 2048 --kv-channel k --kv-calib wikitext-2 train:2048` into
+  `build/moe/granite/g5_p16`. It took 7 min 40 s, with a peak RSS of 8.2 GB.
+- **The compilation.** At v3.1's MR = 2 with the row pitch (`SA_GEMV_MR=2
+  SA_GEMV_RPITCH=1`), `--iree-sa-form-moe --iree-sa-riscv`. It took 419 s: 925
+  executables, none on the host; 1.56 MB of RISC-V code.
+- **The sim.** `test_moe_sim.py`, 24 layers, the 24-token prompt:
+  - B (prefill ≡ decode) and C (plan A ≡ lists) byte-equal;
+  - A's decode logits bit-identical with v3.1's board reference (`granite24q_k3`,
+    28 steps), so decode is unchanged;
+  - the device memory peak is 1359 MB.
+- **The board bundle.** `build/deploy_moe_g5_p16` (`deploy_moe.sh`, v3.1's overlay),
+  with a window of 1392 MiB in the 1536 MiB pool.
+
+### 16.2 On the board
+
+| Run | Result |
+|---|---|
+| `board_run.py llm` (24 prompt tokens through prefill, then 4 steps) | logits bit-exact with the sim in 5 / 5 steps; PASS |
+| Device memory | peak 1357.6 MB of the 1391.9 MB window |
+| A prefill chunk of 16 after the first (`board_profile --batch`) | 71.0M–72.0M cycles, 710–720 ms: 22.2 tok/s |
+| Of it, `reduction_449x16x8` (the grouping, §4.3, on the core) | 16.8M cycles, 0.70M per layer (23.4%) |
+| Decode after the prefill | 57.6–59.4 ms per step (K3's bundle at MR = 1: 62.1–62.3 ms) |
+
+The time to first token, the prompt through prefill against the same prompt decoded
+by K3's bundle (62.1–62.3 ms per step):
+
+| Prompt | Prefill | Decoding the prompt | Speedup |
+|---:|---:|---:|---:|
+| 32 tokens | 1,471 ms (21.8 tok/s) | about 1,990 ms | 1.35× |
+| 128 tokens | 5,922 ms (21.6 tok/s) | about 7,950 ms | 1.34× |
+
+(The prefill times include the first chunk's loading; the decoding times are 32 and
+128 steps at the measured rate per step.)
+
+### 16.3 Against the prediction
+
+§9.3 predicted 57.9M cycles for a chunk of 16 over 24 layers, or 27.7 tok/s. The
+board takes 72.0M cycles. Most of the 14.1M difference is the grouping on the core,
+16.8M against the 3.7M in the prediction (0.156M per layer, the Top-k and the
+grouping together). The grouping code is the next item, on the core or on the
+accelerator. G4's schedule across the pairs would add about 18% to the pairs'
+part, but only with H2's dispatch (§15.3).
+
+Decode also improves with the bundle (57.6 against 62.3 ms per step), because it is
+compiled at MR = 2: the decode MoE layer's GEMVs take two rows a command, and the
+FENCEs per step drop from 293 to 63–84.
