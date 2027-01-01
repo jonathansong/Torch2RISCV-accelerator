@@ -1,7 +1,7 @@
 # MoE prefill: a chunk's rows grouped by expert
 
 Status (2027-01-02): **closed** (§16.7); G0 done (§9: passes, on the condition that a pair's
-per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11); G3 done (§12–§14); G4 done (§15); G5 done (§16: on the board, bit-exact, 21.7 tok/s prefill). Supersedes the M6 section of
+per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11); G3 done (§12–§14); G4 done (§15); G5 done (§16: on the board, bit-exact at 24 / 32 / 128 tokens, 26.1 tok/s prefill with the router code in local memory). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
 it. Model: Granite-3.1-1B-A400M (H = 1024, I = 512, 32 experts, Top-8, 24 layers) on
