@@ -74,6 +74,8 @@ CASES = [
     # and its weight column, the gather of the slots' rows, every pair's FFN and down over 2 rows
     # (expert slices at the table's offsets, one scope a pair), the combine reading the records; Granite, 2 layers
     ("moe_granite_g3", "build/moe/granite/l2_g3/sa_sources", ["--iree-sa-max-dynamic=64"]),
+    # (the same export at MR = 2 with the row pitch, the board's v3.1 GEMV: the pairs two rows a command)
+    ("moe_granite_g3_mr2", "build/moe/granite/l2_g3_mr2/sa_sources", ["--iree-sa-max-dynamic=64"]),
     # the packed K cache (SA_K_PACKED, docs/long_context_attention.md §6): q . K^T on the GEMV unit,
     # the chunk kernel's K blocks without a transpose, the group write; 2 layers, D = 16, 4 ports, MR = 2,
     # row pitch; Qwen3 (G = 2, head_dim 128), SmolLM2 (G = 3, head_dim 64) and Gemma (one KV head:

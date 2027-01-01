@@ -44,18 +44,24 @@ def f(x, lo, n):
     return (x >> lo) & ((1 << n) - 1)
 
 
-def pcpi_lines(r):
+def pcpi_lines(r, d=16):
     """The PCPI operations of one traced command ([hdr, ddr, n, w1..w7]), as
-    sa_rv_cmd issues them (every key, then the command)"""
+    sa_rv_cmd issues them (every key, then the command). A GEMV of two rows of x
+    (w3[60:59]) is two gemv_runs, row 1's x K / D words on and its results at the
+    row pitch (w4[15:0]) or after row 0's strips (SahwToRiscv.cpp)"""
     hdr, ddr = int(r[0]), int(r[1])
     w = [0] + [int(x) for x in r[3:10]]
     op, out = hdr & 0xFF, []
     if op != 0x10 and (hdr >> 11) & 1:
         out.append("mat_fence 0")
     if op == 0x01 and f(w[3], 32, 2) == 2:
-        out += [f"gemv_cfg 0 {f(w[2], 48, 16):x}", f"gemv_cfg 1 {f(w[3], 0, 32):x}", f"gemv_cfg 2 {f(w[3], 34, 16):x}",
-                f"gemv_cfg 3 {f(w[3], 50, 8):x}",
-                f"gemv_run {ddr:x} {f(w[2], 0, 32) & 0xFFFF:x} {f(w[2], 32, 16):x} {f(w[3], 58, 1):x}"]
+        kb, xw, cst, strips, c = f(w[2], 48, 16), f(w[3], 34, 16), f(w[3], 50, 8), f(w[2], 32, 16), f(w[2], 0, 32) & 0xFFFF
+        rp = f(w[4], 0, 16)
+        out += [f"gemv_cfg 0 {kb:x}", f"gemv_cfg 1 {f(w[3], 0, 32):x}", f"gemv_cfg 2 {xw:x}", f"gemv_cfg 3 {cst:x}",
+                f"gemv_run {ddr:x} {c:x} {strips:x} {f(w[3], 58, 1):x}"]
+        for m in range(1, f(w[3], 59, 2) + 1):
+            xw, c = xw + kb // (d * d), (c + (rp or strips * cst)) & 0xFFFF
+            out += [f"gemv_cfg 2 {xw:x}", f"gemv_run {ddr:x} {c:x} {strips:x} {f(w[3], 58, 1):x}"]
     elif op == 0x01:
         out += [f"mat_cfg 0 {f(w[2], 32, 16):x}", f"mat_cfg 1 {f(w[2], 48, 16):x}", f"mat_cfg 2 {f(w[3], 0, 32):x}",
                 f"mat_cfg 3 {f(w[3], 32, 2):x}", f"mat_load {ddr:x} {f(w[2], 0, 32):x}"]
@@ -178,7 +184,7 @@ def one(item):
                     self.fh, self.n, self.c = fh, 0, Canon()
 
                 def append(self, row):
-                    for l in pcpi_lines(row):
+                    for l in pcpi_lines(row, sim.d):
                         for e in self.c.feed(l):
                             self.fh.write(e + "\n")
                             self.n += 1

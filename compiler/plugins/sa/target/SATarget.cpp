@@ -265,7 +265,7 @@ public:
       if (failed(sa::serializeTemplate(it->second, se))) return failure();
       if (!options.emitRiscv.empty() && !it->second.getUnsupported()) {   // (an export on the host: none)
         std::string ll;
-        if (failed(sa::emitRiscvLL(it->second, se, ll))) return failure();
+        if (failed(sa::emitRiscvLL(it->second, se, d, ll))) return failure();
         std::string path = options.emitRiscv + "/" + sa::riscvSymbol(exportOp.getSymName()) + ".ll";
         std::error_code ec;
         llvm::raw_fd_ostream f(path, ec);
@@ -300,7 +300,7 @@ public:
         which.push_back(i);
       }
       std::vector<std::string> code;
-      if (failed(sa::compileRiscv(ts, ses, code, variantOp))) return failure();
+      if (failed(sa::compileRiscv(ts, ses, d, code, variantOp))) return failure();
       rvcode.assign(exports.size(), std::string());
       for (auto [k, i] : llvm::enumerate(which)) rvcode[i] = code[k];
     }

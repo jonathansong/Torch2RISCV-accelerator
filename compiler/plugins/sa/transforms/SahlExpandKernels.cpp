@@ -1348,14 +1348,21 @@ static bool maxOnly(linalg::GenericOp red) {
   return (mx->getOperand(0) == acc) != (mx->getOperand(1) == acc) && acc.hasOneUse();
 }
 
+// (SA_EXPAND_STATS: the check of expandFfn that refused, a pair's two rows
+// falling back to one at a time)
+static bool ffnRefused(int line) {
+  if (getenv("SA_EXPAND_STATS")) llvm::errs() << "sa-expand: ffn refused at SahlExpandKernels.cpp:" << line << "\n";
+  return false;
+}
+
 bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, int64_t gemvPorts,
                const FfnRow *row = nullptr, const FfnPair *pair = nullptr, Operation **lastOut = nullptr,
                Operation **chunksOut = nullptr, bool amaxBanks = false) {
-  if (!gemvPorts) return false;
+  if (!gemvPorts) return ffnRefused(__LINE__);
   auto wt = cast<MemRefType>(p.w[0].getType());
   const int64_t K = wt.getDimSize(1), nt = wt.getDimSize(0), cb = lay.cbank, scr = lay.scr;
   const int64_t nch_ = int64_t(p.chunked.size()), nw = int64_t(p.whole.size());
-  if (K % d) return false;
+  if (K % d) return ffnRefused(__LINE__);
   // what follows h: an amax (a max reduction of h into a scalar) and an
   // element-wise op of h and scalars (the int8 output), both over N
   const int64_t N = nt * d;
@@ -1431,7 +1438,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   };
   int64_t nc = std::min<int64_t>((cb - scr) / (2 * std::max<int64_t>(steps, 1)), std::max<int64_t>(nt / kFfnChunks, 1));
   while (nc > 1 && (nt % nc || !fits(nc))) --nc;
-  if (nc < 1 || !fits(nc)) return false;
+  if (nc < 1 || !fits(nc)) return ffnRefused(__LINE__);
   int64_t ncg = std::min<int64_t>(nc, 8);
   while (nc % ncg) --ncg;
   // chunk i: strips [cs[i], cs[i] + cn[i]). nc each, but for a pair with a split h
@@ -1453,11 +1460,11 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
     for (auto it = taper.rbegin(); it != taper.rend(); ++it) cn.push_back(*it);
     llvm::sort(cn, [](int64_t a, int64_t b) { return a > b; });
     for (int64_t c = 0, i = 0; i < int64_t(cn.size()); c += cn[i++]) cs.push_back(c);
-    if (llvm::any_of(cn, [&](int64_t c) { return c % ncg; })) return false;
+    if (llvm::any_of(cn, [&](int64_t c) { return c % ncg; })) return ffnRefused(__LINE__);
   }
   const int64_t nch = int64_t(cn.size()), kBlock = std::min<int64_t>(K, 65535 / d / d * d), oH = (2 * R + nch_) * nc;
   const int64_t oW = oH + (split ? (nch + 1) / 2 * nc : 0);
-  if (pair && (kBlock != K || split)) return false;  // (a pair: one K block, x's rows contiguous)
+  if (pair && (kBlock != K || split)) return ffnRefused(__LINE__);  // (a pair: one K block, x's rows contiguous)
   Expander e{OpBuilder(k), k.getLoc(), d};
   MLIRContext *ctx = k.getContext();
   Type f32 = Float32Type::get(ctx), i32 = IntegerType::get(ctx, 32);
@@ -1478,7 +1485,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
   Block &epiBody = p.epi.getRegion().front();
   for (int64_t r = 0; r < R; ++r) {
     const auto &wh = pair ? pair->whole[r] : p.whole;
-    if (int64_t(wh.size()) != nw) return false;
+    if (int64_t(wh.size()) != nw) return ffnRefused(__LINE__);
     for (int64_t q = 0; q < nw; ++q)
       for (int bank = 0; bank < 2; ++bank) {
         auto wt = cast<MemRefType>(wh[q].second.getType());
@@ -1607,7 +1614,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
         ins.push_back(scs[r][bank][in]);
       } else {
         auto it = llvm::find_if(p.chunked, [&](auto &c) { return c.first == in; });
-        if (it == p.chunked.end()) return false;
+        if (it == p.chunked.end()) return ffnRefused(__LINE__);
         Value c = cols[bank][it - p.chunked.begin()];
         ins.push_back(n == nc ? c : e.sub(c, {g0 * d}, {n * d}));
       }
@@ -1668,7 +1675,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
         auto rs = sahl::ScopeOp::create(e.b, e.loc, /*keep=*/true, /*spad_from=*/IntegerAttr());
         OpBuilder::InsertionGuard rg(e.b);
         e.b.setInsertionPointToEnd(&rs.getBody().emplaceBlock());
-        if (!gatingRp(i, r, 0, cn[i])) return false;
+        if (!gatingRp(i, r, 0, cn[i])) return ffnRefused(__LINE__);
       }
     } else if (pair) {
       // per row and group: the accumulators' rows, the scales' slice, row r's scalars, h[r]'s slice
@@ -1686,7 +1693,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
               ins.push_back(scs[r][bank][in]);
             } else {
               auto it = llvm::find_if(p.chunked, [&](auto &c) { return c.first == in; });
-              if (it == p.chunked.end()) return false;
+              if (it == p.chunked.end()) return ffnRefused(__LINE__);
               ins.push_back(e.sub(cols[bank][it - p.chunked.begin()], {g * d}, {ncg * d}));
             }
           }
@@ -1709,7 +1716,7 @@ bool expandFfn(sahl::KernelOp k, FfnPlan p, const ::sa::Layout &lay, int64_t d, 
           ins.push_back(sc[bank][in]);
         } else {
           auto it = llvm::find_if(p.chunked, [&](auto &c) { return c.first == in; });
-          if (it == p.chunked.end()) return false;
+          if (it == p.chunked.end()) return ffnRefused(__LINE__);
           ins.push_back(cols[bank][it - p.chunked.begin()]);
         }
       }

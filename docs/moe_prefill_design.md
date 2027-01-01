@@ -320,7 +320,7 @@ The runtime's `rv_only` / plan-A policy is unchanged.
 | **G0** (done, §9) | The model and the routing. Granite's routing on WikiText-2 (host, 24 layers): the distribution of P per chunk. A what-if of the pair schedule from the trace's commands (like K0) | Grouped MoE ≤ 0.6× the per-row 3.0M per layer in the model, else stop and record |
 | **G1** (done, §10) | §4.1's form in `hf_generic` (M > 1) | Host: the all-experts form byte-equal with the per-row form (random and Granite inputs). The 24-layer export with `--prefill 16` traces in bounded memory (peak RSS recorded). The 2-layer export compiled without the rewrite (the fallback) passes `test_moe_sim.py` A / B / C on the sim |
 | **G2** (done, §11) | `iree-sa-group-moe-rows`, the M-row Top-k and the grouping kernel (§4.2, §4.3) | Lit tests for the match and the rewrite. `dispatch_check --rv` of the core's export against a Python grouping (uniform, all rows on the same 8 experts, one row per expert, odd groups). Golden unchanged |
-| **G3** (steps 1–2 done, §12, §13) | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
+| **G3** (done, §12–§14) | The grouped dispatch (§4.4, §4.5): records, gather, MR = 2 pairs with the row-merged VE epilogue (§9.2), combine, the computed entry, plan A | `dispatch_check` at P = 64, 72, 80 and the skewed cases; the 2-layer prefill byte-equal with decode on the sim (B), plan A ≡ lists (C); a new golden case, the others unchanged |
 | **G4** | K2's schedule over the pairs | The model on the new trace within 10% of G0's prediction |
 | **G5** | The board: `granite24q` exported with prefill, then compiled | `llm` (prefill + decode) bit-exact with the sim. Prefill tok/s and the time to first token at 32 and 128 tokens against decoding the prompt. Device memory within the pool |
 
@@ -722,8 +722,7 @@ slices a load before converting it: the pairs dispatch had needed over 18 GB.
 
 - **Every pair runs.** The pairs below S compute expert 0 on rows 0 and write
   records nothing reads. The computed entry (§4.5) skips them: done in §13.
-- **MR = 2 and the row-merged epilogue** (§9.2). The pairs' GEMVs are one row a
-  command, and the amax and int8 h go through the generic lowering.
+- **MR = 2 and the row-merged epilogue** (§9.2): §14.
 - **The size.** The pairs dispatch is 15,541 descriptors (995 KB) and the RISC-V
   image grew from 481 KB to 1,190 KB. Executable generalization shares the
   dispatch across layers (§4.5); plan A's code size is checked on the board in G5.
@@ -781,4 +780,67 @@ skipped tail is not needed.
 `dispatch_check` reads S from the table's word 0, where `--ids` puts its first
 value. It then takes the records of the skipped pairs from the simulator's
 result, so those rows are not compared.
+
+## 14. G3 step 3: MR = 2 on the pairs (2027-01-01)
+
+### 14.1 What it needed
+
+- **Nothing in the expansion.** Compiled for the board's v3.1 GEMV
+  (`SA_GEMV_MR=2 SA_GEMV_RPITCH=1`), `expandFfnFewRows` already takes a pair's two
+  rows as one weight stream per projection (`FfnPair`). The expanded form is:
+  - the gate and up GEMVs two rows a command;
+  - the down projection's GEMVs with the row pitch;
+  - the amax, the int8 h and the down projection's epilogue as one VE command over
+    both rows (`rowlen`, and the per-row `mo = 2` and per-channel `mo = 1` source
+    modes of §9.2).
+  Only the gating (the scales, SwiGLU and the product, six VE commands per row
+  and chunk) stays per row. It is interleaved with the next chunk's GEMVs.
+  The Granite bundles of v3.1 were compiled at MR = 1. The board's overlay has
+  MR = 2, so only the compile options change.
+- **Plan A.** SahwToRiscv had refused a GEMV of two rows. PCPI's `gemv_run`
+  takes the rows (rs2[20:19]) but not the row pitch, and the shims do not pass
+  the rows. A two-row GEMV is therefore issued as two `gemv_run`s: row 1's x is
+  K / D words on, and its results are at the row pitch (or after row 0's strips).
+  The weights are read twice on that path only. `emitRiscvLL` and
+  `compileRiscv` take D for this. `rv_equiv.py` expects the same split.
+- `SA_EXPAND_STATS` now names the check of `expandFfn` that refused, where a pair
+  falls back to one row at a time.
+
+### 14.2 The checks
+
+| Check | Result |
+|---|---|
+| 2 layers at MR = 2 with the row pitch (`build/moe/granite/l2_g3_mr2`, the same export) | 215 executables, none on the host; the pairs dispatch 804,352 bytes (stride 156, MR = 1: 197) |
+| `dispatch_check`: T = 64 `--dirty` with scores distinct and odd; T = 80 `--pos 0` with scores uniform; the pairs at S = 0, 1, 16 | 215 / 215 at each; OK |
+| `test_moe_sim.py --layers 2`, prompts of 24 and 32 tokens | B and C byte-equal; the same agreement with the host model as at MR = 1 |
+| `rv_equiv.py` on decode's fused MoE layer (two-row GEMVs) | equal |
+| lit, golden | 45 / 45; the corpus identical, the new case `moe_granite_g3_mr2` adds 215 |
+
+### 14.3 The pairs dispatch in the model
+
+`perf_model.py` with `qwen3g_cal.json`, on the pairs dispatch's trace from
+`dispatch_check` (T = 64). S = 8 is 72 pairs, the mean of §9.1.
+
+| Pairs dispatch | Commands | Cycles, 4 ports | Cycles, 8 ports | LD busy (8) | VE busy |
+|---|---:|---:|---:|---:|---:|
+| MR = 1, all 80 pairs (S = 0) | 15,140 | 4.83M | 2.86M | 2.53M | 0.81M |
+| MR = 1, S = 8 | 13,628 | 4.34M | 2.58M | 2.27M | 0.73M |
+| MR = 2, S = 0 | 11,925 | 2.63M | 1.65M | 1.31M | 0.82M |
+| **MR = 2, S = 8** | **10,741** | **2.37M** | **1.49M** | 1.18M | 0.74M |
+
+At 8 ports that is 20.6k cycles per pair, against §9.2's 19.8k (VE merged) and
+23.6k (VE per row).
+
+**The row-merged gating is not worth doing yet.** In the same model, merging the
+gating's two rows into one command lowers the VE's busy time from 0.74M to
+0.63M cycles. The total does not improve (1.49M to 1.50M). The dispatch is bound
+by the weight stream, and the gating already hides behind the next chunk's GEMVs.
+The merge would also need:
+- the per-row x scale as a vector source (it is a PARAM today);
+- the last product still per row, because h's rows are K apart.
+
+The remaining 0.31M between the total and the LD's busy time is most likely at
+the pairs' boundaries (not yet broken down): each pair's tail (amax, int8 h,
+down) waits on its own gating, and the next pair's stream waits on that tail. That is G4's schedule across pairs
+(K2's order G_p, G_{p+1}, D_p).
 

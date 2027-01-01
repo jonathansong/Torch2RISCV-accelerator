@@ -77,6 +77,7 @@ struct RvEmitter {
   llvm::DenseMap<Value, llvm::AllocaInst *> slots;
   std::map<int64_t, llvm::BasicBlock *> entryBlocks;   // a computed entry's positions (sahw.entry)
   const std::string &templ;
+  int64_t d = 0;                              // the array's D (a GEMV's x row: K / D words)
   size_t cursor = 0, rows = 0;
   std::string err;
 
@@ -287,14 +288,26 @@ struct RvEmitter {
     };
     if (opc == 0x01 && isGemv()) {
       if (((word(row, 2) >> 28) & 0xF) != 3) return fail(op, "a GEMV result outside ACC (gemv_run takes ACC words)");
-      // (two rows of x, GEMV_MR = 2, w3[60:59]: gemv_run's rs2[20:19], which the
-      // runtime shims and the intrinsic do not pass yet; refused, not run as one row)
-      if ((word(row, 3) >> 59) & 3) return fail(op, "a GEMV of two rows of x (GEMV_MR = 2) on the RISC-V path");
-      cfg(2, 0, bits(w[2], 48, 16));            // SA_GCFG_KBYTES
+      // rows of x (GEMV_MR = 2: w3[60:59] = rows - 1): one gemv_run per row. PCPI's
+      // gemv_run takes the rows (rs2[20:19]) but not the row pitch (w4[15:0], row
+      // 1's results; 0 on that path), and the shims do not pass the rows: row m
+      // reads x from K / D words after row m - 1's and writes its results at the row
+      // pitch, or after row m - 1's strips (multirow_gemv_design.md §4.7)
+      const uint64_t nrows = ((word(row, 3) >> 59) & 3) + 1, rpitch = word(row, 4) & 0xFFFF;
+      if (nrows > 1 && d <= 0) return fail(op, "a GEMV of two rows of x without the array's D");
+      llvm::Value *kb = bits(w[2], 48, 16), *xw = bits(w[3], 34, 16), *cst = bits(w[3], 50, 8),
+                  *strips = bits(w[2], 32, 16), *c = b.CreateAnd(bits(w[2], 0, 32), c32(0xFFFF));
+      cfg(2, 0, kb);                            // SA_GCFG_KBYTES
       cfg(2, 1, bits(w[3], 0, 32));             // SA_GCFG_PITCH
-      cfg(2, 2, bits(w[3], 34, 16));            // SA_GCFG_XWORD
-      cfg(2, 3, bits(w[3], 50, 8));             // SA_GCFG_CSTEP
-      call("gemv_run", {ddr, b.CreateAnd(bits(w[2], 0, 32), c32(0xFFFF)), bits(w[2], 32, 16), bits(w[3], 58, 1)});
+      cfg(2, 2, xw);                            // SA_GCFG_XWORD
+      cfg(2, 3, cst);                           // SA_GCFG_CSTEP
+      call("gemv_run", {ddr, c, strips, bits(w[3], 58, 1)});
+      for (uint64_t m = 1; m < nrows; ++m) {
+        xw = b.CreateAdd(xw, b.CreateUDiv(kb, c32(uint64_t(d * d))));
+        c = b.CreateAnd(b.CreateAdd(c, rpitch ? c32(rpitch) : b.CreateMul(strips, cst)), c32(0xFFFF));
+        cfg(2, 2, xw);
+        call("gemv_run", {ddr, c, strips, bits(w[3], 58, 1)});
+      }
     } else if (opc == 0x01) {
       if (!llvm::isa<llvm::ConstantInt>(bits(w[3], 32, 2))) return fail(op, "a dynamic LD mode");
       cfg(0, 0, bits(w[2], 32, 16));            // SA_CFG_LD_ROWS
@@ -760,10 +773,11 @@ LogicalResult buildFunction(RvEmitter &e, sahw::TemplateOp t) {
 }
 }  // namespace
 
-LogicalResult emitRiscvLL(sahw::TemplateOp t, const SerializedExport &se, std::string &ll) {
+LogicalResult emitRiscvLL(sahw::TemplateOp t, const SerializedExport &se, int64_t d, std::string &ll) {
   llvm::LLVMContext ctx;
   llvm::Module mod(t.getExportName().str(), ctx);
   RvEmitter e(ctx, mod, /*insn=*/false, se.templ);
+  e.d = d;
   if (failed(buildFunction(e, t))) return failure();
   std::string verr;
   llvm::raw_string_ostream vos(verr);
@@ -788,7 +802,7 @@ LogicalResult emitRiscvLL(sahw::TemplateOp t, const SerializedExport &se, std::s
 // tables, one section per function); each function's code taken out of the
 // object as it is, which requires it to have no relocations and no data (the
 // specialized code: immediates, PC-relative branches only).
-LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const SerializedExport *> ses,
+LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const SerializedExport *> ses, int64_t d,
                            std::vector<std::string> &code, Operation *where) {
   static std::once_flag once;
   std::call_once(once, [] {
@@ -815,6 +829,7 @@ LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const Seriali
   for (auto [t, se] : llvm::zip(ts, ses)) {
     if (sahw::TemplateOp(t).getUnsupported()) continue;   // (on the host: no code, the table's 0 / 0)
     RvEmitter e(ctx, mod, /*insn=*/true, se->templ);
+    e.d = d;
     if (failed(buildFunction(e, t))) return failure();
   }
   std::string verr;
@@ -875,8 +890,8 @@ LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const Seriali
   return success();
 }
 #else
-LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp>, ArrayRef<const SerializedExport *>, std::vector<std::string> &,
-                           Operation *where) {
+LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp>, ArrayRef<const SerializedExport *>, int64_t,
+                           std::vector<std::string> &, Operation *where) {
   return where->emitError("sa riscv: iree-compile was built without LLVM's RISCV target "
                           "(compiler/scripts/build_iree_compiler.sh with SA_WITH_RISCV=1)");
 }

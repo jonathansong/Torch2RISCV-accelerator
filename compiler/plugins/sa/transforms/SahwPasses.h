@@ -82,12 +82,14 @@ LogicalResult serializeTemplate(sahw::TemplateOp t, SerializedExport &out);
 // The export as LLVM IR of a function issuing its commands over PCPI from the
 // PicoRV32 (SahwToRiscv.cpp, docs/riscv_backend_design.md §9), from its
 // serialized descriptors; riscvSymbol: the function's name.
-LogicalResult emitRiscvLL(sahw::TemplateOp t, const SerializedExport &se, std::string &ll);
+// d: the array's D (a GEMV of two rows of x is issued as two, x's row 1 at K / D
+// words after row 0's).
+LogicalResult emitRiscvLL(sahw::TemplateOp t, const SerializedExport &se, int64_t d, std::string &ll);
 std::string riscvSymbol(StringRef exportName);
 // S4: the exports of one executable compiled in-process to rv32imc code, one
 // position-independent blob per export (no relocations, no data); an error when
 // iree-compile lacks LLVM's RISCV target (SA_HAVE_RISCV).
-LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const SerializedExport *> ses,
+LogicalResult compileRiscv(ArrayRef<sahw::TemplateOp> ts, ArrayRef<const SerializedExport *> ses, int64_t d,
                            std::vector<std::string> &code, Operation *where);
 
 }  // namespace mlir::iree_compiler::sa
