@@ -1,6 +1,6 @@
 # MoE prefill: a chunk's rows grouped by expert
 
-Status (2027-01-01): design; G0 done (§9: passes, on the condition that a pair's
+Status (2027-01-02): **closed** (§16.7); G0 done (§9: passes, on the condition that a pair's
 per-row VE work goes in one command per two rows); G1 done (§10); G2 done (§11); G3 done (§12–§14); G4 done (§15); G5 done (§16: on the board, bit-exact, 21.7 tok/s prefill). Supersedes the M6 section of
 [`moe_implementation_plan.md`](moe_implementation_plan.md), which was written for M5's
 ABI. Item "MoE prefill" of [`future_work.md`](future_work.md) §2; release v3.2 follows
@@ -1050,3 +1050,26 @@ quarter to a third of the Top-k's 126k cycles (an estimate, not measured apart).
 The router is now 6.9% of a chunk. An unsorted top 8 with a running minimum, sorted
 once per row, would save perhaps a third of the Top-k's instructions, under 2% of
 a chunk. The remaining prefill gap is elsewhere (§15.3: H2's dispatch).
+
+### 16.7 128 prompt tokens, and closing (2027-01-02)
+
+The same bundle with a prompt of 128 tokens (the 24-token prompt repeated):
+8 prefill chunks, which use more pair positions and entries than 2 chunks do.
+
+| Check | Result |
+|---|---|
+| Sim, `test_moe_sim.py --prompt` (128 tokens, 4 generated; `build/moe/granite/g5_p128`) | B (prefill) byte-equal with A (decode) at the last prompt position and 4 steps; C (plan A) byte-equal with A over all 132 steps |
+| Board, `board_run.py llm` with that reference | logits bit-exact in 5 / 5 steps, the generated tokens equal; prefill 4,888 ms (26.2 tok/s), decode 58.6 ms per step |
+
+`test_moe_sim.py`'s host reference had a fixed cache of 64 positions and failed
+past it (after the device checks). It is now sized by the tokens.
+
+**MoE prefill is closed.** Granite's 24-layer prefill runs on the board bit-exact
+with the sim at 24, 32 and 128 prompt tokens. It takes 26.1 tok/s per 16-token
+chunk, within 2% of G0's model, and the time to first token is 1.62× faster than
+decoding the prompt. Left as separate items (`future_work.md`):
+- the 18% of G4's order with H2's dispatch (hardware);
+- the serving path (engine, llama.cpp, vLLM) with a MoE prefill bundle;
+- models whose per-expert gating does not fit the ACC (M · I > 8192), which keep
+  the row-by-row form;
+- the release (v3.2).

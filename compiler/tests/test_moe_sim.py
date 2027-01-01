@@ -110,7 +110,7 @@ def main():
     import test_hf_moe as HM
     torch.set_grad_enabled(False)
     m = HM.hg.hf_model(args.model, args.layers)
-    w = HM.sa_decoder(m, 64, [int(t) for t in args.calib.split(",")])
+    w = HM.sa_decoder(m, max(64, len(toks)), [int(t) for t in args.calib.split(",")])   # (its cache: every step)
     ref = np.stack([w(torch.tensor([[t]]), torch.tensor([[p]]))[0, -1].numpy() for p, t in enumerate(toks)])
 
     ok = True

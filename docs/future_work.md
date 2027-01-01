@@ -395,23 +395,25 @@ array. We keep ours (prefill), so area is the first thing each stage reports.
 
 | Item | What it adds | Effort |
 |---|---|---|
-| **MoE prefill (rows grouped by expert)** | Granite prefill; also fixes the export's memory (a 24-layer export with prefill rows traces past 10 GB). Designed 2026-12-31 in [`moe_prefill_design.md`](moe_prefill_design.md): 26–29 tok/s per 16-token chunk (model) against 16.3 decoding the prompt | 2–3 weeks |
+| ~~**MoE prefill (rows grouped by expert)**~~ | **done 2027-01-02** ([`moe_prefill_design.md`](moe_prefill_design.md) §9–§16): Granite's prefill on the board, bit-exact with the sim, 26.1 tok/s per 16-token chunk, the time to first token 1.62× faster than decoding the prompt | |
 | **FP16 GEMV** ([`fp16_gemv_design.md`](fp16_gemv_design.md)) | unquantized FP16 checkpoints in decode (Qwen2.5-0.5B prototype, 50 MHz, two ports) | 3–4 weeks (stages F1–F6) |
 | Shared experts and sigmoid routers (Qwen2-MoE, DeepSeek-style) | today `moe_rewrite` raises `NotImplementedError` | 1–2 weeks |
 | New model families (Phi, Mistral, …) | the most direct measure of generality: count the frontend and compiler changes each needs | days each |
 | Contexts beyond 2048, batch > 1 | long-document use; serving several requests. Two sequences per step exist in the export, the engine (`sa_llm_eval_batch`) and on the core (plan B rows, [`multirow_gemv_design.md`](multirow_gemv_design.md)); llama.cpp and vLLM serve two (2026-12-30, [`two_sequence_serving_design.md`](two_sequence_serving_design.md)); more needs MR > 2 (does not fit the LUTs) or several module calls a step | medium to large |
 | Sampling without the full logits row | sampled decoding costs 6.5–26.5 ms per token over greedy when the host samples ([`results_v3.0.md`](results_v3.0.md) §3); a Top-k on the device or the board's ARM would send k values instead of 49k–262k | days to 1 week |
 
-**MoE prefill.** Today a prefill chunk's rows each run their own k experts, one
-row at a time. Grouping a chunk's rows by expert means:
-- a device-side histogram and gather of the rows per expert;
-- one weight pass per pair of an expert's rows (GEMV, MR = 2);
-- a scatter-add of the weighted results.
-
-Each expert's weights then stream once per pair of its rows instead of once per row. Design in
-[`moe_prefill_design.md`](moe_prefill_design.md): the pairs of an expert's rows on the
-GEMV unit (MR = 2), a static schedule entered at a position the core computes; the array
-does not win at chunks of 16 (16 B / cycle weight path).
+**MoE prefill (done).** A chunk's rows are grouped by expert on the core (the
+16-row Top-k and the grouping, code in the core's local memory). One dispatch per
+layer then runs the pairs of an expert's rows on the GEMV unit (MR = 2): a static
+schedule of P_max positions, entered at the first used one, with each pair's down
+projection after the next pair's weight stream (K2's order). On the board, a chunk
+of 16 takes 58–59M cycles against the model's 57.9M. What is left:
+- that order gains 18% more only with out-of-order issue (H2, §1.4;
+  `moe_prefill_design.md` §15.3);
+- the serving path (engine, llama.cpp, vLLM) with a MoE prefill bundle is not yet
+  tested;
+- models whose per-expert gating does not fit the ACC (M · I > 8192) keep the
+  row-by-row form.
 
 ## 3. Compiler engineering
 
@@ -593,10 +595,13 @@ multi-row GEMV). W4A8 is not planned.
    step that runs a prefill chunk next to a decode row (§6.3 there).
 5. **Device-side argmax and Top-k**: an index-carrying max reduction for plan B, and
    sampling without moving the logits row (§2).
-6. **MoE prefill (M6).**
+6. ~~**MoE prefill (M6)**~~: **done 2027-01-02** (G0–G5 of
+   [`moe_prefill_design.md`](moe_prefill_design.md)): Granite's 24-layer prefill on the
+   board, bit-exact, 26.1 tok/s, the time to first token 1.62× faster than decoding the
+   prompt at 32 and 128 tokens.
 7. **FP16 GEMV** (stages F1–F6) if FP16 workloads are wanted, on a variant overlay:
    the overlay of record has no room left.
-8. **Release v3.2** once 4 and 6 are on the board.
+8. **Release v3.2** once 4 and 6 are on the board (both are, since 2027-01-02).
 
 Running alongside, as the opportunities come:
 - the next IREE rebase (once per release) and the upstreaming of 0003 / 0004;
