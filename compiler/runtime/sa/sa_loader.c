@@ -523,11 +523,13 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
                                                         // export's, the MoE Top-k, is called whatever SA_RV
                                                         // says: docs/moe_small_items_design.md §4.2)
       bool called = (rv && strcmp(rv, "embedded") == 0) || e->exports[i].rv_only;
-      // (exports whose name holds SA_RV_LMEM_SKIP, default "prefill", stay in
-      // DDR: decode's run every step, a prompt's once; "" places every export)
+      // (exports whose name holds SA_RV_LMEM_SKIP stay in DDR; "" places every
+      // export. Unset: "prefill", decode's run every step, a prompt's once, but
+      // not an rv_only export, MoE prefill's router: once per chunk and layer,
+      // 4x slower from DDR, docs/moe_prefill_design.md §16.4)
       const char* skip = getenv("SA_RV_LMEM_SKIP");
-      if (!skip) skip = "prefill";
-      bool skipped = *skip && sa_name_has(e->exports[i].name, skip);
+      bool skipped = skip ? *skip && sa_name_has(e->exports[i].name, skip)
+                          : sa_name_has(e->exports[i].name, "prefill") && !e->exports[i].rv_only;
       if (t->lmem && called && !(use && strcmp(use, "0") == 0) && !skipped) {
         uint32_t need = (n + 63u) & ~63u;
         if (t->lmem_used + need <= t->lmem_size) {

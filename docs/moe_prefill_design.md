@@ -1002,3 +1002,23 @@ Both parts execute the same instructions in either place: 21,079 for the Top-k
   can be cut: one fence per row, not per score, and the scores read as a burst (or
   a DMA into local memory). The grouping's table can be built in local memory and
   stored once.
+
+### 16.5 The router in local memory by default (2027-01-01)
+
+`sa_loader.c`: with `SA_RV_LMEM_SKIP` unset, the default skip of `prefill`
+exports no longer applies to `rv_only` exports (MoE prefill's router). An explicit
+`SA_RV_LMEM_SKIP` still applies as given. Only the runtime changed (`sa-llm-run`
+rebuilt, host and aarch64); the bundle `build/deploy_moe_g5_p16` is otherwise the
+same.
+
+| On the board, default settings | Before (§16.2) | Now |
+|---|---:|---:|
+| `llm`: logits against the sim | bit-exact 5 / 5 | bit-exact 5 / 5 (2 exports' code in local memory) |
+| The router export, 24 layers of a chunk | 16.8M cycles | 4.1M |
+| A chunk of 16 after the first | 71.0M–72.0M cycles | 58.6M–59.3M |
+| Prefill of 32 tokens | 1,471 ms (21.8 tok/s) | **1,220 ms (26.2 tok/s)** |
+| Prefill of 128 tokens | 5,922 ms (21.6 tok/s) | **4,903 ms (26.1 tok/s)** |
+
+The time to first token is now 1.63× (32 tokens) and 1.62× (128 tokens) faster
+than decoding the prompt (about 1,990 and 7,950 ms at 62.1–62.3 ms per step), and
+the chunk is within 2% of §9.3's prediction.
