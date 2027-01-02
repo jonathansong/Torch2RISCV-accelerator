@@ -565,6 +565,12 @@ bool Lowerer::lowerBlock(Block &block) {
         if (topkSentinel) break;
       }
       if (topkSentinel) continue;
+      // a block argmax's index init (its REDUCE writes the indices)
+      if (llvm::any_of(fl.getDpsInits()[0].getUsers(), [&](Operation *u) {
+            auto g = dyn_cast<linalg::GenericOp>(u);
+            return g && isArgmaxGeneric(g) && g.getDpsInits()[1] == fl.getDpsInits()[0];
+          }))
+        continue;
       auto c = constF32(fl.getDpsInputs()[0]);
       if (!c) return fail("fill with a non-constant or non-fp32 value");
       fills[fl.getDpsInits()[0]] = *c;
@@ -1703,12 +1709,14 @@ std::optional<LocalBuf> Lowerer::perElementBcast(Value v, const LocalBuf &l, int
 }
 
 LocalBuf Lowerer::packBcast(const LocalBuf &b) {
+  // (the words' bits moved as they are: int32 ones, a block argmax's indices, stay int32)
+  const VType vt = b.vt == ::sa::VT_I32 ? ::sa::VT_I32 : ::sa::VT_F32;
   uint32_t w = uint32_t((b.n + d - 1) / d);
-  LocalBuf p = newLocal(::sa::VT_F32, int64_t(w + d - 1) * d);
+  LocalBuf p = newLocal(vt, int64_t(w + d - 1) * d);
   p.n = b.n;
   for (uint32_t k = 0; k < w; ++k)
     sahw::TransposeOp::create(bb, loc, int64_t(b.la + k * d), int64_t(p.la + k), int64_t(d * d),
-                              int64_t(::sa::vtypes(::sa::VT_F32, ::sa::VT_F32)), 1, ValueRange{});
+                              int64_t(::sa::vtypes(vt, vt)), 1, ValueRange{});
   return p;
 }
 
@@ -1809,6 +1817,7 @@ struct SahlToSahwPass : public PassWrapper<SahlToSahwPass, OperationPass<ModuleO
       cfg.gemvPorts = optGemvPorts;
       cfg.gemvMr = optGemvMr;
       cfg.gemvRpitch = optGemvRpitch;
+      cfg.argmax = optArgmax;
       cfg.ukernels = optUkernels;
       cfg.maxDynamic = optMaxDynamic;
     }
@@ -1850,6 +1859,8 @@ struct SahlToSahwPass : public PassWrapper<SahlToSahwPass, OperationPass<ModuleO
                                 llvm::cl::init(0)};
   Option<int64_t> optGemvPorts{*this, "gemv-ports", llvm::cl::desc("read ports of the GEMV unit (0: none)"),
                                llvm::cl::init(0)};
+  Option<int64_t> optArgmax{*this, "argmax", llvm::cl::desc("the unit has REDUCE ARGMAX (CAPS bit 31)"),
+                            llvm::cl::init(0)};
   Option<int64_t> optMaxDynamic{*this, "max-dynamic", llvm::cl::desc("upper bound of a dynamic dimension"),
                                 llvm::cl::init(256)};
 };

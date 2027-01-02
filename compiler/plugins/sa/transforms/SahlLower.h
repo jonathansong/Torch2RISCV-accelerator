@@ -36,6 +36,11 @@
 
 namespace mlir::iree_compiler::sa::lower {
 
+// A block argmax (torch's max(dim) over the last dimension): one input [R, B]
+// f32, results (f32 [R], i64 [R]); body maximumf, cmpf ogt, select of the index
+// (docs/device_argmax_design.md §3.3)
+bool isArgmaxGeneric(linalg::GenericOp g);
+
 
 using ::sa::VType;
 constexpr float NEG0 = -0.0f;
@@ -324,6 +329,8 @@ private:
   };
 
   bool generic(linalg::GenericOp g, const RowSel *sel = nullptr);
+  // greedy decoding's block argmax (docs/device_argmax_design.md §3.3): REDUCE ARGMAX
+  bool argmaxReduction(linalg::GenericOp g);
 };
 
 }  // namespace mlir::iree_compiler::sa::lower

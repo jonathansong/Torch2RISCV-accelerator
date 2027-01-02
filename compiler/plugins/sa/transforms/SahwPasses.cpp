@@ -28,6 +28,7 @@ TargetConfig TargetConfig::fromAttr(DictionaryAttr config) {
   get("gemv_rpitch", c.gemvRpitch);
   get("attn_block", c.attnBlock);
   get("chunk_block", c.chunkBlock);
+  get("argmax", c.argmax);
   return c;
 }
 
@@ -59,6 +60,7 @@ void TargetConfig::addTo(Builder &b, SmallVectorImpl<NamedAttribute> &attrs) con
   if (gemvRpitch) add("gemv_rpitch", 1);
   if (attnBlock) add("attn_block", attnBlock);
   if (chunkBlock) add("chunk_block", chunkBlock);
+  if (argmax) add("argmax", 1);
 }
 
 bool TargetConfig::ukernel(StringRef name) const {

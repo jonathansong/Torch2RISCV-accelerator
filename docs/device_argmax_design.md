@@ -194,7 +194,7 @@ LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on i
 |---|---|---|
 | A0 | the measurement of §1 | done 2027-01-03 (`132c786`) |
 | A1 | export: `SA_ARGMAX_BLOCKS=B`, the two outputs on the decode functions (done 2027-01-03, §6) | the torch reference: combine equals `argmax(logits)` on the test prompts, and on rows with ties and padded blocks |
-| A2 | compiler C1: the two-result argmax reduction, target attribute `argmax`, CAPS bit 31 in the header and the loader | lit; golden unchanged with the flag off; `dispatch_check.py` on the new dispatch against the simulator; a module with the flag on the sim, logits byte-equal with the flag off |
+| A2 | compiler C1 (done 2027-01-03, §7): the two-result argmax reduction, target attribute `argmax`, CAPS bit 31 in the header and the loader | lit; golden unchanged with the flag off; `dispatch_check.py` on the new dispatch against the simulator; a module with the flag on the sim, logits byte-equal with the flag off |
 | A3 | compiler C2: the reduction in lm_head's dispatch (fusion or a region former), the chunk constraint | lit; `dispatch_check.py`; device cycles of lm_head with and without it (sim trace, then the board) |
 | A4 | engine `sa_llm_eval_greedy`, `sa-llm-run`'s greedy loop | E tests on the sim; board: tokens equal to the logits path for the six bundles of §1, the step time with the read-back gone |
 | A5 | remote protocol flag, llama.cpp greedy path, vLLM greedy path | R / L / V tests on the board |
@@ -209,8 +209,8 @@ LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on i
 
 ## 5. Open points
 
-- **The copies.** Which copy form splits lane 0 and lane 1 of the row words into
-  `bmax` and `bidx` with the current store paths (§3.3).
+- ~~**The copies.**~~ Answered in A2 (§7): the maximum is stored from the REDUCE's
+  words as a broadcast buffer (lane 0); the index is one SWAPNEG copy.
 - ~~**Dispatch formation.**~~ Answered in A1 (§6): IREE does not keep lm_head
   whole. A3 needs the region former.
 - **The index type.** The hardware number is a 20-bit integer in a 32-bit lane.
@@ -248,3 +248,42 @@ LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on i
   for the index. A NaN makes the value NaN while the index stays at the last
   larger number. The hardware's index points at the NaN (§3.3). A2's lowering
   takes this body.
+
+## 7. A2: the two-result reduction (2027-01-03)
+
+**The lowering** (`Lowerer::argmaxReduction`, `SahlLowerGeneric.cpp`).
+- **The pattern** (`isArgmaxGeneric`): one f32 input `[R, B]`, results f32 `[R]`
+  and i64 `[R]`, the inner loop reduced, the body `maximumf(x, m)`, `cmpf ogt x, m`,
+  `select(index_cast(linalg.index 1), i)`. The maximum's init must be a fill of
+  -inf; the index's fill emits nothing (the REDUCE writes every index).
+- **The commands**, all on the VE:
+  1. `REDUCE 3`, `ROWLEN = B / D`, over the `R·B` values into R words (T). Lane 0
+     holds the row's maximum, lanes 1.. its index as an integer.
+  2. T is the maximum's result in the broadcast layout: its store transposes the
+     words and takes lane 0, as for every reduction.
+  3. The index: T read as int32 (exact, where an f32 read would flush the integer
+     bits as denormals), SWAPNEG with A = -1 (lane 0 = -(-x1) = x1), written as
+     int32: again a broadcast-layout buffer, whose pack transposes int32 words
+     (`packBcast` keeps the type of int32 words).
+  4. The i64 -> i32 `trunci` consumer reads those int32 words, as it does an
+     accumulator's.
+- **The target attribute** `argmax` (`--iree-sa-argmax`; the pass option
+  `argmax=1` for `iree-opt`): without it the pattern fails the compile, with the
+  message naming the flag. The executable then requires CAPS bit 31; the loader's
+  check covers it (mask `0xB3E00000`) and names `SA_ARGMAX_BLOCKS` in the error.
+- **How a build gets the flag.** The export writes `--iree-sa-argmax` into
+  `compile_flags.txt` when `SA_ARGMAX_BLOCKS` is set, so `compile_sa.sh` needs no
+  change, and an export without the outputs never needs the CAPS bit.
+- **The oracle** (`compiler/tests/oracle.py`) evaluates the two-result body in
+  its own order, element by element (index where `x > m`, the maximum by
+  `maximumf`).
+
+**Checks.**
+- lit: `sahl_argmax.mlir` (the commands, and the compile error without the
+  attribute); 46/46. Golden unchanged (the flag is off in the corpus).
+- `dispatch_check.py` on `build/argmax/smollm2_l2`: lm_head's GEMV and the new
+  `reduction_384x128_f32xf32xi64` equal the oracle byte for byte.
+- The 2-layer SmolLM2 on the sim without the host fallback: 9/9 tokens equal to
+  the torch model, the prefill bit-exact with decode only (5/5 rows), "0 dispatches
+  on the host". The engine still reads output 0 only; the block outputs' end-to-end
+  check is A4's.

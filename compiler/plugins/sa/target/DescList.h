@@ -25,7 +25,7 @@ enum VOp : uint32_t { VOP_ADD = 0, VOP_SUB = 1, VOP_MUL = 2, VOP_MAX = 3, VOP_MI
 enum VType : uint32_t { VT_I8 = 0, VT_I16 = 1, VT_I32 = 2, VT_F32 = 3 };
 enum VFunc : uint32_t { FUNC_NONE = 0, FUNC_EXP = 1, FUNC_RECIP = 2, FUNC_RSQRT = 3, FUNC_ABS = 4 };
 enum VIdx : uint32_t { IDX_LIN = 0, IDX_MOD = 1, IDX_DIV = 2, IDX_IMM = 3 };
-enum VRed : uint32_t { RED_NONE = 0, RED_SUM = 1, RED_MAX = 2 };
+enum VRed : uint32_t { RED_NONE = 0, RED_SUM = 1, RED_MAX = 2, RED_ARGMAX = 3 };   // ARGMAX: CAPS bit 31
 
 // types byte of a VE descriptor: input | output << 2 (| src2 type << 4, fp only)
 inline uint32_t vtypes(VType in, VType out) { return uint32_t(in) | uint32_t(out) << 2; }

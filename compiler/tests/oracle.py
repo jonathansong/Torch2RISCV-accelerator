@@ -594,6 +594,22 @@ class Interp:
         # reduction: out = combiner(elem, out); elem computed over the whole grid
         yops = list(block.operations)
         yieldop = yops[-1].operation
+        if len(outs) == 2 and len(red) == 1 and red[0] == nloops - 1 and not sl and \
+                yieldop.operands[0].owner.name == "arith.maximumf" and \
+                yieldop.operands[1].owner.name == "arith.select":
+            # a block argmax (torch's max(dim), docs/device_argmax_design.md): the body's
+            # own order, element by element: index = i where x_i > the running maximum
+            # (cmpf ogt: false for a NaN), the maximum by maximumf
+            x = np.asarray(self.val(args[0]).arr, np.uint32)          # [.., R, B] over the grid
+            cur = np.array(outs[0].arr, np.uint32).copy()
+            idx = np.array(outs[1].arr, np.int64).copy()
+            for i in range(rng[-1]):
+                xi = x[..., i]
+                gt = F.to_f(xi) > F.to_f(cur)
+                idx = np.where(gt, i, idx)
+                cur = F.fmax(xi, cur)
+            return [T(cur.reshape(np.asarray(outs[0].arr).shape), outs[0].et),
+                    T(idx.reshape(np.asarray(outs[1].arr).shape), outs[1].et)], [None, None]
         if len(outs) != 1:
             raise NotImplementedError("oracle: multi-result reduction")
         comb = yieldop.operands[0].owner

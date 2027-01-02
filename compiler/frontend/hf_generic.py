@@ -1353,6 +1353,8 @@ def export(w, out, prefill=0, prefill_all=False, dyn_len=None):
         # its dispatch as constant tensors, which the sa backend cannot read;
         # splats stay inlined (docs/moe_native_lowering_design.md §13)
         lines.append("--iree-flow-inline-constants-max-byte-length=1")
+    if ARGMAX_BLOCKS:                                      # (the block argmax: REDUCE ARGMAX, CAPS bit 31)
+        lines.append("--iree-sa-argmax")
     if lines:
         with open(flags, "w") as f:
             f.write("".join(l + "\n" for l in lines))

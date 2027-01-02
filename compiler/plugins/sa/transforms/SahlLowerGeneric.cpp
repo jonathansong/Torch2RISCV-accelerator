@@ -116,8 +116,73 @@ std::optional<LocalBuf> Lowerer::scalarI64(Value v) {
   return l;
 }
 
+bool isArgmaxGeneric(linalg::GenericOp g) {
+  if (g.getNumDpsInputs() != 1 || g.getNumDpsInits() != 2 || g.getNumLoops() != 2 || g.getNumReductionLoops() != 1 ||
+      g.getIteratorTypesArray()[1] != utils::IteratorType::reduction)
+    return false;
+  auto in = dyn_cast<MemRefType>(g.getDpsInputs()[0].getType());
+  auto o0 = dyn_cast<MemRefType>(g.getDpsInits()[0].getType());
+  auto o1 = dyn_cast<MemRefType>(g.getDpsInits()[1].getType());
+  if (!in || !o0 || !o1 || in.getRank() != 2 || !in.getElementType().isF32() || !o0.getElementType().isF32() ||
+      !o1.getElementType().isInteger(64) || o0.getRank() != 1 || o1.getRank() != 1)
+    return false;
+  auto maps = g.getIndexingMapsArray();
+  AffineExpr r0 = getAffineDimExpr(0, g.getContext());
+  if (!maps[0].isIdentity() || maps[1].getNumResults() != 1 || maps[1].getResult(0) != r0 || maps[2] != maps[1])
+    return false;
+  Block &b = g.getRegion().front();
+  Value x = b.getArgument(0), m = b.getArgument(1), ix = b.getArgument(2);
+  auto y = cast<linalg::YieldOp>(b.getTerminator());
+  auto mx = y.getOperand(0).getDefiningOp<arith::MaximumFOp>();
+  auto sel = y.getOperand(1).getDefiningOp<arith::SelectOp>();
+  if (!mx || !sel || !((mx.getLhs() == x && mx.getRhs() == m) || (mx.getLhs() == m && mx.getRhs() == x)) ||
+      sel.getFalseValue() != ix)
+    return false;
+  auto c = sel.getCondition().getDefiningOp<arith::CmpFOp>();
+  if (!c || c.getPredicate() != arith::CmpFPredicate::OGT || c.getLhs() != x || c.getRhs() != m) return false;
+  Value t = sel.getTrueValue();
+  while (Operation *d = t.getDefiningOp())
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(d)) t = d->getOperand(0);
+    else break;
+  auto li = t.getDefiningOp<linalg::IndexOp>();
+  return li && li.getDim() == 1 && b.getOperations().size() <= 6;
+}
+
+// REDUCE ARGMAX over each row: its word the row's maximum in lane 0 (the max
+// result, in the broadcast layout: a store reads lane 0) and the index of its
+// first occurrence in lanes 1.. as an integer; the index result: those words
+// read as int32, lane 1 moved to lane 0 by SWAPNEG (-x1) and negated back,
+// written as int32 (exact below 2^24). The hardware's order is numpy's argmax;
+// torch-mlir's body differs only where a NaN is the maximum (§6 there)
+bool Lowerer::argmaxReduction(linalg::GenericOp g) {
+  if (!cfg.argmax) return fail("a block argmax for a target without REDUCE ARGMAX (--iree-sa-argmax)");
+  auto in = cast<MemRefType>(g.getDpsInputs()[0].getType());
+  if (!in.hasStaticShape()) return fail("block argmax of a dynamic shape");
+  const int64_t R = in.getDimSize(0), B = in.getDimSize(1);
+  if (B % d || B / d > 0xFFFF) return fail("block argmax: blocks not a multiple of D");
+  Value init0 = g.getDpsInits()[0], init1 = g.getDpsInits()[1];
+  auto fit = fills.find(init0);
+  if (fit == fills.end() || !std::isinf(fit->second) || fit->second > 0)
+    return fail("block argmax: the maximum not filled with -inf");
+  auto x = bufOf(g.getDpsInputs()[0]);
+  if (!x) return false;
+  if (x->bcast || x->dyn || x->vt != ::sa::VT_F32) return fail("block argmax of a value not in f32 rows");
+  auto out0 = bufOf(init0, /*bcast=*/true);
+  if (!out0) return false;
+  if (!out0->bcast || out0->n != R) return fail("block argmax: the maximum's buffer");
+  ve({x->la, ::sa::VT_F32, ::sa::IDX_LIN, 0}, std::nullopt, out0->la, ::sa::VT_F32, R * B, ::sa::VOP_COPY, 1.0f,
+     NEG0, ::sa::FUNC_NONE, ::sa::RED_ARGMAX, uint32_t(B / d));
+  if (locals.count(init1)) return fail("block argmax: the index buffer computed before");
+  LocalBuf idx = newLocal(::sa::VT_I32, R, /*bcast=*/true);
+  ve({out0->la, ::sa::VT_I32, ::sa::IDX_LIN, 0}, std::nullopt, idx.la, ::sa::VT_I32, R * d, ::sa::VOP_COPY, -1.0f,
+     NEG0, ::sa::FUNC_NONE, ::sa::RED_NONE, 0, 0, {}, /*swapneg=*/true);
+  locals[init1] = idx;
+  return err.empty();
+}
+
 bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
   auto iters = g.getIteratorTypesArray();
+  if (!sel && isArgmaxGeneric(g)) return argmaxReduction(g);
   int nloops = int(iters.size());
   SmallVector<AffineMap> maps = g.getIndexingMapsArray();
   int nin = g.getNumDpsInputs();
@@ -345,7 +410,8 @@ bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
       return mt.getElementType().isInteger(32) && mt.getRank() == 0 && !body.getArgument(i).use_empty() &&
              llvm::all_of(body.getArgument(i).getUsers(), [](Operation *u) { return isa<arith::IndexCastOp>(u); });
     };
-    if ((mt.getElementType().isInteger(64) && !placedAcc()) || i32Index()) {
+    // (an i64 buffer computed here: a block argmax's indices, int32 words)
+    if ((mt.getElementType().isInteger(64) && !placedAcc() && !locals.count(in)) || i32Index()) {
       // i64 scalars: positions / indices (masks, gathers), read through LDPARAM
       if (mt.getRank() != 0 || !ddrRoot(in)) return fail("i64 input other than a scalar in DDR");
       v.kind = Val::ScalarArg;

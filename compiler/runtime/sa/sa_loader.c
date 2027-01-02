@@ -395,7 +395,8 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
   // two rows of x per command (bit 28, docs/multirow_gemv_design.md §4.1: a one-row unit
   // ignores the rows field and would compute row 0 only), the GEMV row pitch (bit 29,
   // §4.7: a unit without it would write row 1's results after row 0's)
-  uint32_t missing = h.caps & ~context->transport->caps & 0x33E00000u;
+  // (and REDUCE ARGMAX, bit 31: a unit without it refuses the command with a shape error)
+  uint32_t missing = h.caps & ~context->transport->caps & 0xB3E00000u;
   if (context->transport->caps && missing) {
     return iree_make_status(IREE_STATUS_INCOMPATIBLE,
                             "sa-desc-v1: executable needs CAPS %#x, the %s device lacks %#x (CAPS %#x)%s", h.caps,
@@ -403,6 +404,7 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
                             (missing & (1u << 25))   ? ": compiled with --iree-sa-gemv-ports for an overlay without GEMV"
                             : (missing & (1u << 28)) ? ": GEMV commands of two rows for an overlay without GEMV_MR = 2"
                             : (missing & (1u << 29)) ? ": GEMV row pitch (SA_GEMV_RPITCH) for an overlay without it"
+                            : (missing & (1u << 31)) ? ": REDUCE ARGMAX (SA_ARGMAX_BLOCKS) for an overlay without it"
                                                      : "");
   }
   IREE_RETURN_IF_ERROR(
