@@ -1,7 +1,8 @@
 # High DDR addressing: stage D0
 
 Status (2027-01-02): D1 built (§8: the M2a segment and REDUCE ARGMAX, simulated,
-an overlay with no more area; not yet on the board). D0-B done on the sim (§2–§4). It gives a Go: no parameter
+an overlay with no more area; on the board bit-exact and as fast as v3.1's with five
+bundles, §8.5). D0-B done on the sim (§2–§4). It gives a Go: no parameter
 splitting is needed. The address audit is in §5. D0-C done (§6). D0-A (a second
 u-dma-buf pool in the high DDR, §7) passes on the board at 256 and 768 MiB; the
 768 MiB pool stays installed.
@@ -410,10 +411,38 @@ makes. The estimate had been 0.6–1.1k LUTs.
 - `report_cdc` has no critical.
 - The `.hwh` maps `m0`–`m3` to both `HPx_DDR_LOW` and `HPx_DDR_HIGH`
   (`0x8_0000_0000`–`0x8_7FFF_FFFF`), with 40-bit addresses.
-- The overlay takes no more area and closes with more slack. It has not run on the
-  board yet.
+- The overlay takes no more area and closes with more slack.
 - With both parameters off, the RTL is the v3.1 one: the segment and the index
   only change what the new DVAs (bit 31) and REDUCE 3 do.
+
+### 8.5 On the board (2027-01-02)
+
+Each v3.1 bundle was run on its own overlay, then a copy `<bundle>_d1` with only
+`picorv32.bit` / `.hwh` replaced, one after the other. The copies hard-link the
+large files. Modes `llm` (prefill and decode against the functional simulator)
+and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
+
+| Bundle | Mode | v3.1 overlay | D1 overlay |
+|---|---|---|---|
+| SmolLM2 (`smollm2c_v31`) | llm | PASS, 17/17 bit-exact; prefill 721.9 ms, decode 28.0 ms | PASS, 17/17; 721.6 / 28.1 ms |
+| | rvsched | PASS; 24.0 / 26.9 ms per step | PASS; 24.1 / 26.9 ms |
+| Qwen3-0.6B (`qwen3c_v31`) | llm | PASS, 17/17; 1933.9 / 80.5 ms | PASS, 17/17; 1933.2 / 80.5 ms |
+| | rvsched | PASS; 78.4 / 87.1 ms | PASS; 78.4 / 87.1 ms |
+| Llama-3.2-1B (`llamac_v31`) | llm | PASS, 17/17; 2918.1 / 120.2 ms | PASS, 17/17; 2917.8 / 120.1 ms |
+| | rvsched | PASS; 119.2 / 123.9 ms | PASS; 119.1 / 123.9 ms |
+| Gemma-3-270M (`gemmac_v31`) | llm | PASS, 17/17; 654.4 / 37.3 ms | PASS, 17/17; 654.1 / 37.3 ms |
+| | rvsched | PASS; 36.6 / 38.0 ms | PASS; 36.6 / 38.0 ms |
+| Granite MoE prefill (`moe_g5_p16`) | llm | PASS, 5/5; 1212.9 / 56.5 ms | PASS, 5/5; 1212.4 / 56.6 ms |
+
+- **rvsched columns**: 16 steps after a 40-token prompt / 256 tokens, the core's
+  loop.
+- **Result.** Every run is bit-exact against the simulator, so the two overlays
+  give the same logits. Times agree within 0.1 ms. The new overlay can replace
+  v3.1's.
+- **Not covered yet.** The high pool (D2) and REDUCE 3 (the compiler and `rt_fw`)
+  are still unused here.
+- **Logs**: each bundle's `results/` (overlay `..._hi_am_pcpi_rp`), the summary
+  `build/d1/regress.txt`.
 
 ## 9. Next
 
