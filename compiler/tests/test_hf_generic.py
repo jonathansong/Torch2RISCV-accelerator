@@ -80,6 +80,8 @@ def main():
     ap.add_argument("--export-only", action="store_true", help="stop after the export (the compile then in its "
                     "own process: a long context's compile next to this process's memory exceeds 10 GB)")
     ap.add_argument("--mb", type=int, default=1100, help="sim window (the fp32 weights: ~4 bytes per parameter)")
+    ap.add_argument("--hi-mb", type=int, default=0, help="a second, high pool of this size on the sim "
+                    "(docs/ddr_addressing_d0.md §9); the board bundle then runs with SA_BOARD_HIGH=1")
     ap.add_argument("--prompt", default="1,504,3144,17,1812")
     ap.add_argument("--generate", type=int, default=4)
     ap.add_argument("--quant", action="store_true", help="W8A8 (QLinear / QEmbedding); the reference is then "
@@ -185,7 +187,7 @@ def main():
     ref = np.stack(ref)
     sock = f"/tmp/sa_hf_{os.getpid()}.sock"
     srv = subprocess.Popen([T.PY, os.path.join(COMPILER, "sim", "sa_sim_server.py"), "--d", str(D), "--mb", str(args.mb),
-                            "--socket", sock, "--once"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            "--hi-mb", str(args.hi_mb), "--socket", sock, "--once"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(3)
     lp = os.path.join(args.out, "logits_hf.f32")
     r = subprocess.run([T.RUN, "--device=sa", f"--module={args.out}/sa.vmfb",
@@ -215,7 +217,7 @@ def main():
         # 25 / 40, plan C6.2), not judged here.
         toks, fp = tf_toks, tf_ref
         srv = subprocess.Popen([T.PY, os.path.join(COMPILER, "sim", "sa_sim_server.py"), "--d", str(D), "--mb",
-                                str(args.mb), "--socket", sock, "--once"], stdout=subprocess.DEVNULL,
+                                str(args.mb), "--hi-mb", str(args.hi_mb), "--socket", sock, "--once"], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
         time.sleep(3)
         tq = os.path.join(args.out, "logits_tf.f32")
@@ -248,7 +250,7 @@ def main():
         pp = prompt if len(prompt) >= 2 * M else [int(v) for v in np.resize(np.array(prompt), 2 * M + M // 2)]
         def run(pre, generate=args.generate, extra=()):
             srv = subprocess.Popen([T.PY, os.path.join(COMPILER, "sim", "sa_sim_server.py"), "--d", str(D), "--mb",
-                                    str(args.mb), "--socket", sock, "--once"], stdout=subprocess.DEVNULL,
+                                    str(args.mb), "--hi-mb", str(args.hi_mb), "--socket", sock, "--once"], stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
             time.sleep(3)
             lp = os.path.join(args.out, f"logits_p{pre}.f32")
@@ -326,11 +328,17 @@ def stage(args, prompt, run):
     hd = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
     kv = 2 * cfg.num_hidden_layers * args.max_len * cfg.num_key_value_heads * hd
     mb = math.ceil((os.path.getsize(os.path.join(args.out, "sa_packed.irpa")) + kv) / 2**20) + 16
-    if mb > 1536:
-        raise SystemExit(f"board bundle: window {mb} MB beyond the 1536 MiB pool")
+    hi = 0
+    if mb > 1536:     # the rest in the board's high pool (768 MiB, udmabuf1; docs/ddr_addressing_d0.md §9)
+        if not args.hi_mb or mb > 1536 + min(args.hi_mb, 768):
+            raise SystemExit(f"board bundle: window {mb} MB beyond the 1536 MiB pool (and --hi-mb up to 768)")
+        hi, mb = mb - 1536, 1536
     with open(os.path.join(dst, "board.txt"), "w") as f:
         f.write(f"the functional simulator (decode only) {mb}\n")
-    print(f"board bundle: {dst} ({len(prompt)} prompt tokens, {args.board_generate} generated, window {mb} MB)")
+    if hi:
+        with open(os.path.join(dst, "board_env.txt"), "w") as f:   # (board_llm.py: set before the launch)
+            f.write("SA_BOARD_HIGH=1\n")
+    print(f"board bundle: {dst} ({len(prompt)} prompt tokens, {args.board_generate} generated, window {mb} MB{f" + {hi} MB high" if hi else ""})")
 
 
 if __name__ == "__main__":

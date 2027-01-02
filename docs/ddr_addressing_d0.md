@@ -1,6 +1,6 @@
 # High DDR addressing: stage D0
 
-Status (2027-01-02): D2 done (§9: the runtime's two pools; on the board the D1 overlay
+Status (2027-01-02): D3 done (§10: Qwen3-1.7B W8A8, 1821 MB over both pools, on the board bit-exact at 169.1 ms per decode step). D2 done (§9: the runtime's two pools; on the board the D1 overlay
 reads and writes the 768 MiB high pool bit-exact, Llama with 768 MB of weights high).
 D1 built (§8: the M2a segment and REDUCE ARGMAX, simulated,
 an overlay with no more area; on the board bit-exact and as fast as v3.1's with five
@@ -521,10 +521,59 @@ and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
 - **Logs**: `build/d2/board/`, the bundles' `results/`, and the traces in
   `build/d2/`.
 
-## 10. Next
+## 10. D3: Qwen3-1.7B on the board
 
-- D3: Qwen3-1.7B W8A8 (export, compile, about 1769 MiB over both pools, §4), on
-  the sim, then on the board with `SA_BOARD_HIGH=1`.
+### 10.1 The model
+
+- **Checkpoint.** `Qwen/Qwen3-1.7B` at revision `70d244cc86cc`
+  (`build/llm_cache/Qwen3-1.7B/REVISION`).
+- **Quantization.** `compiler/frontend/llmc_w8a8.py` with 0.6B's recipe (SmoothQuant
+  0.8 + GPTQ W8A8, lm_head not quantized by it, 256 WikiText-2 samples of 512
+  tokens), in 1653 s on the host.
+- **Export and compile.** `test_hf_generic.py --quant --rope --attn --prefill 16
+  --max-len 2048 --kv-channel k --kv-calib ...:2048`, the compile defaults
+  (fusions, generalization, packed K), `--mb 1536 --hi-mb 768`. The export took
+  314 s. `sa_packed.irpa` is 1810 MiB: the model does not fit the 1536 MiB low pool.
+- **The bundle tools.**
+  - `test_hf_generic.py --hi-mb N` runs the sim with the second pool.
+  - A bundle above 1536 MiB gets a low window of 1536 MB and `board_env.txt`
+    (`SA_BOARD_HIGH=1`), which `board_llm.py` applies before the launch.
+  - `check_bundle_aarch64.sh` gives its sim the 768 MiB high pool.
+
+### 10.2 On the sim
+
+| Check | Result |
+|---|---|
+| 9 decode steps vs the torch W8A8 model | argmax 9/9, min corr 0.9956, every dispatch on the accelerator |
+| teacher forcing, 40 positions | top-1 agreement with HF fp32 36/40, mean corr 0.9815 (torch W8A8: 34/40, 0.9819) |
+| prefill M = 16, 40-token prompt | bit-exact with decode only in 5/5 rows, tokens identical |
+| aarch64 `sa-llm-run` under qemu | 3/3 rows bit-exact |
+
+### 10.3 On the board (2027-01-02, the D1 overlay, bundle `build/deploy_hfgen_qwen17b_d3`)
+
+| Run | Result |
+|---|---|
+| `board_run.py llm` (40-token prompt, 16 decode steps) | PASS, 17/17 steps bit-exact with the sim; prefill 4306.7 ms (3 chunks, the first includes loading), decode 169.1 ms per step (5.91 tok/s) |
+| device memory | peak 1821.3 MB: low 1056.7 MB, high 764.5 of 768 MB (55 weight tensors high, 88 low) |
+| `board_profile.py 48 --prompt 16` | 164.5 ms of device time per decode step (568 dispatches); gate/up 60.0 ms, down 30.4 ms, lm_head 26.7 ms |
+| `board_generate.py --prompt "The capital of France is"` | "Paris. The capital of Italy is Rome. The capital of Spain is Madrid. ..."; 168.6 ms per step; first token after 123.9 s (loading 1.9 GB from the SD card) |
+
+- **Bandwidth.** The decode streams 1810 MiB per step in 164.5 ms of device time,
+  about 11 GB/s, with 765 MB of the weights in the high DDR. Qwen3-0.6B does
+  8.5 GiB/s (681 MiB, 80.5 ms) and Llama-3.2-1B 10.1. The 1.7B decode costs 2.1×
+  the 0.6B's for 2.66× the bytes.
+- **`SA_ALLOC_TRACE` slows the runtime.** The trace writes one line per binding per
+  dispatch. With it on, the same run took 370 ms per step. Do not time runs with
+  the trace on.
+- **Capacity.** The board now runs a model of 1821 MB of device memory, beyond the
+  1536 MiB pool of v3.1. With T = 2048 one slot's KV cache is 112 MiB of that.
+  About 480 MB of the two pools stay free.
+
+## 11. Next
+
+- Qwen3-1.7B: board teacher forcing (PPL) at 2048 tokens, and serving
+  (`sa-llm-server`) with the two pools.
+- Loading: 124 s for 1.9 GB of parameters from the SD card.
 - The Granite bundle recompiled with the current compiler (masks), to see the
   refusal on the board as on the sim.
 - REDUCE ARGMAX in the compiler and `rt_fw` (plan B's argmax).

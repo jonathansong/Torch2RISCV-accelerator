@@ -15,11 +15,13 @@ Q=$(command -v qemu-aarch64-static || echo "$SA_REPO/build/qemu/usr/bin/qemu-aar
 [ -x "$Q" ] || { echo "no qemu-aarch64-static (compiler/scripts/test_aarch64_runtime.sh fetches it)"; exit 2; }
 [ -x "$A" ] || "$SA_COMPILER/scripts/build_sa_runtime.sh" aarch64 | tail -1
 mb=$(awk '{print $NF}' "$B/board.txt" 2>/dev/null || echo 256)
+hi=0   # a bundle beyond the low pool (board_env.txt: SA_BOARD_HIGH=1): the board's 768 MiB high pool
+grep -qx 'SA_BOARD_HIGH=1' "$B/board_env.txt" 2>/dev/null && hi=768
 p=$("$SA_PY" -c "import numpy as np;print(','.join(str(int(t)) for t in np.load('$B/prompt.npy')))")
 S=/tmp/sa_a64_$$.sock
 out=$(mktemp /tmp/sa_a64_XXXX.f32)
 trap 'rm -f "$S" "$out"' EXIT
-"$SA_PY" "$SA_COMPILER/sim/sa_sim_server.py" --d "$D" --mb "$mb" --socket "$S" --once >/dev/null 2>&1 &
+"$SA_PY" "$SA_COMPILER/sim/sa_sim_server.py" --d "$D" --mb "$mb" --hi-mb "$hi" --socket "$S" --once >/dev/null 2>&1 &
 sleep 3
 SA_SIM_SOCKET=$S "$Q" "$A" --device=sa --module="$B/sa.vmfb" --parameters=model="$B/sa_packed.irpa" --tokens="$p" \
   --generate="$N" --logits_out="$out" $(cat "$B/sa_args.txt" 2>/dev/null) > /dev/null 2>&1 || true
