@@ -26,6 +26,11 @@ void registerCloneCheapProducersPass();
 std::unique_ptr<Pass> createFormFfnRegionsPass(bool enabled, int64_t d, int64_t accKB = 256);
 void registerFormFfnRegionsPass();
 
+// Preprocessing: decode's lm_head and the block argmax of greedy decoding in one
+// flow.dispatch.region (FormArgmaxRegions.cpp, docs/device_argmax_design.md §3.3).
+std::unique_ptr<Pass> createFormArgmaxRegionsPass();
+void registerFormArgmaxRegionsPass();
+
 // MoE: a router's Top-2 in a dispatch region of its own (docs/moe_native_lowering_design.md §5.2).
 std::unique_ptr<Pass> createFormMoeRegionsPass(bool enabled);
 void registerFormMoeRegionsPass();

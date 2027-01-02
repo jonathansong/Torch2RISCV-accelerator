@@ -80,6 +80,7 @@
 // The order of the operations and of the first uses of the local buffers is
 // the order in which the lowering emitted the commands and allocated the
 // words before, so the descriptors are the same (the golden corpus).
+#include <limits>
 #include <map>
 #include <cstdlib>
 #include <functional>
@@ -991,7 +992,9 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
   // chunk (nc x D bytes) is a third one beside the weights' and the fp32
   // inputs' (LOOP_END has two), so its chunks are written out
   const bool i8Out = epi && cast<MemRefType>(epi.getDpsInits()[0].getType()).getElementType().isInteger(8);
-  const bool useLoop = la && la.getValue() && !i8Out;
+  // the same for a block argmax's results (per chunk its blocks' maxima and indices)
+  const bool useLoop = la && la.getValue() && !i8Out && !p.am;
+  if (p.am && (row || pair || !epi || i8Out || (nc * d) % p.amB)) return false;
   for (auto &[i, s] : p.whole)
     if (cast<MemRefType>(s.getType()).getRank() != 0) return false;
   if (epi)                                        // every epilogue input of a form written out below
@@ -1001,7 +1004,16 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
         return false;
   const int R = pair ? 2 : 1;
   auto planOf = [&](int r) -> const LinearPlan & { return pair ? pair->q[r] : p; };
-  auto yOf = [&](int r) { return pair ? pair->y[r] : row ? row->y : p.store.getDst(); };
+  // (a block argmax: the result stored flat, its destination seen as [N / D, D])
+  Value yFlat;
+  if (p.am) {
+    auto ft = cast<MemRefType>(p.store.getDst().getType());
+    if (ft.getRank() != 1 || ft.getDimSize(0) != nt * d) return false;
+    OpBuilder ob(k);
+    yFlat = memref::ExpandShapeOp::create(ob, k.getLoc(), SmallVector<int64_t>{nt, d}, p.store.getDst(),
+                                          SmallVector<ReassociationIndices>{{0, 1}});
+  }
+  auto yOf = [&](int r) { return pair ? pair->y[r] : row ? row->y : yFlat ? yFlat : p.store.getDst(); };
   auto xt = cast<MemRefType>(p.x.getType());
   for (int r = 0; r < R; ++r)
     if (cast<MemRefType>(yOf(r).getType()).getRank() != 2) return false;
@@ -1099,6 +1111,52 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
   auto adv = [&](Operation *o, bool dyn, int j) {
     if (dyn) o->setAttr("sa.advance", e.b.getI64IntegerAttr(j));
   };
+  // (a block argmax: per ACC bank a group buffer of REDUCE words, one per block:
+  // a chunk's REDUCE reads and writes its own bank only, so the next chunk's
+  // GEMV into the other bank does not wait for it (the scheduler's bank
+  // conflicts). With fewer than D blocks a chunk, a group of D blocks spans both
+  // banks: each buffer zeroed once, the other bank's words of it stay zero
+  // (D / nb chunks a group, even), and the group's two transposed words added as
+  // integers. LEN words of room after a slot: the scheduler checks a REDUCE's
+  // destination for LEN words.)
+  Value amGroup[2], amT[2], amSum;
+  int64_t amNb = 0, amCap = 0;
+  if (p.am) {
+    amNb = nc * d / p.amB;
+    amCap = std::max<int64_t>(amNb, d);
+    if (amNb < d ? d % amNb : amNb % d) return false;
+    for (int b = 0; b < 2; ++b) {
+      amGroup[b] = e.alloc({amCap + nc}, f32, "acc", "bcast");
+      if (amNb < d) {
+        AffineMap id1 = AffineMap::getMultiDimIdentityMap(1, ctx);
+        auto z = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ValueRange{}, ValueRange{amGroup[b]},
+                                           SmallVector<AffineMap>{id1},
+                                           SmallVector<utils::IteratorType>{utils::IteratorType::parallel},
+                                           [&](OpBuilder &ob, Location loc, ValueRange a) {
+                                             linalg::YieldOp::create(ob, loc, ValueRange{a[0]});
+                                           });
+        z->setAttr("sa.argmax.zero", e.b.getUnitAttr());
+        z->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(b));
+      }
+    }
+    if (amNb < d) {
+      // the transposed words of each bank (zeroed: a bank without a chunk in the last
+      // group) and the merge's sum, allocated here (they live across the chunks' scopes)
+      for (int b = 0; b < 3; ++b) {
+        Value v = b < 2 ? e.alloc({d}, f32, "acc", "bcast") : e.alloc({2 * d}, IntegerType::get(ctx, 32), "acc", "packed");
+        (b < 2 ? amT[b] : amSum) = v;
+        AffineMap id1 = AffineMap::getMultiDimIdentityMap(1, ctx);
+        auto z = linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ValueRange{}, ValueRange{v},
+                                           SmallVector<AffineMap>{id1},
+                                           SmallVector<utils::IteratorType>{utils::IteratorType::parallel},
+                                           [&](OpBuilder &ob, Location loc, ValueRange a) {
+                                             linalg::YieldOp::create(ob, loc, ValueRange{a[0]});
+                                           });
+        z->setAttr("sa.argmax.zero", e.b.getUnitAttr());
+        z->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(b < 2 ? b : 0));
+      }
+    }
+  }
   auto loadChunk = [&](int64_t i, bool dyn) {
     if (!useGemv) {
       auto lw = sahl::LoadOp::create(e.b, e.loc, e.sub(p.w, {i * nc, 0, 0}, {nc, K, d}), tiles[i & 1]);
@@ -1112,8 +1170,42 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
                                    colss[r][i & 1][m]),
               dyn, 1);
   };
-  auto chunkAt = [&](int64_t i, bool dyn, bool prefetch) {
-    const int bank = int(i & 1);
+  // a block argmax's marker generic (lowered by sahl-to-sahw: SahlLowerGeneric.cpp)
+  auto amOp = [&](StringRef what, ValueRange ins, ValueRange outs, int bank) {
+    AffineMap id1 = AffineMap::getMultiDimIdentityMap(1, ctx);
+    SmallVector<AffineMap> maps;
+    for (Value v : llvm::concat<const Value>(ins, outs)) {
+      auto t = cast<MemRefType>(v.getType());
+      // (a buffer of k D elements: every k-th one; only the lowering reads these ops)
+      maps.push_back(t.getDimSize(0) == d ? id1
+                                          : AffineMap::get(1, 0, {getAffineDimExpr(0, ctx) * (t.getDimSize(0) / d)}, ctx));
+    }
+    const size_t nin = ins.size(), nout = outs.size();
+    auto g = linalg::GenericOp::create(
+        e.b, e.loc, TypeRange{}, ins, outs, maps, SmallVector<utils::IteratorType>{utils::IteratorType::parallel},
+        [&](OpBuilder &b, Location loc, ValueRange a) {
+          linalg::YieldOp::create(b, loc, a.drop_front(nin).take_front(nout));
+        });
+    g->setAttr(what, e.b.getUnitAttr());
+    g->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
+    return g;
+  };
+  // a group's merge: the two banks' transposed words added (int32) into the sum, word 0
+  // the maxima and word 1 the indices, stored (the sum in bank 0: the merge comes before
+  // an even chunk's epilogue, whose next GEMV writes bank 1)
+  auto amMerge = [&](int64_t b0, int64_t cnt) {
+    auto scope = sahl::ScopeOp::create(e.b, e.loc, /*keep=*/true, IntegerAttr());
+    OpBuilder::InsertionGuard guard(e.b);
+    e.b.setInsertionPointToEnd(&scope.getBody().emplaceBlock());
+    Value rm = e.alloc({d}, f32, "acc", ""), ri = e.alloc({d}, IntegerType::get(ctx, 32), "acc", "");
+    amOp("sa.argmax.merge", {amT[0], amT[1]}, {amSum, rm, ri}, 0);
+    sahl::StoreOp::create(e.b, e.loc, e.sub(rm, {0}, {cnt}), e.sub(p.amMax, {b0}, {cnt}));
+    sahl::StoreOp::create(e.b, e.loc, e.sub(ri, {0}, {cnt}), e.sub(p.amIdx, {b0}, {cnt}));
+  };
+  // chunk j's GEMV commands (or its EX) into its bank's accumulator
+  auto gemvAt = [&](int64_t j, bool dyn) {
+    const int bank = int(j & 1);
+    const int64_t i = j;
     if (useGemv)
       for (int64_t g = 0; g < nc; g += ncg)
         for (int64_t k0 = 0; k0 < K; k0 += kBlock) {
@@ -1127,7 +1219,19 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
         }
     else
       sahl::MmaOp::create(e.b, e.loc, strip, tiles[bank], acc[bank], false);
+  };
+  // (a block argmax: the group merge pending, emitted before the next chunk's epilogue)
+  std::optional<std::pair<int64_t, int64_t>> amPending;   // (first block, blocks)
+  auto chunkAt = [&](int64_t i, bool dyn, bool prefetch) {
+    const int bank = int(i & 1);
+    // (a block argmax: the next chunk's GEMV right after this chunk's epilogue, below,
+    // so the LD engine goes on while the epilogue's store and REDUCE wait for it)
+    if (!p.am || i == 0) gemvAt(i, dyn);
     if (prefetch) loadChunk(i + 1, dyn);
+    if (p.am && amPending) {
+      amMerge(amPending->first, amPending->second);
+      amPending.reset();
+    }
     // (a pair: row r's results of group g at acc words R g + r ncg ..., the epilogue per row and group;
     // with a row pitch row r's at r nc, the epilogue per row)
     auto accOf = [&](int r, int64_t g, int64_t n) -> Value {
@@ -1159,14 +1263,75 @@ bool expandLinear(sahl::KernelOp k, LinearPlan p, const ::sa::Layout &lay, int64
           else return false;
         }
         Value o = part(outs[r][bank]);
+        // (the chunks written out, a block argmax's: each epilogue's temporaries released after it)
+        std::optional<OpBuilder::InsertionGuard> eg;
+        if (p.am) {
+          auto sc = sahl::ScopeOp::create(e.b, e.loc, /*keep=*/true, IntegerAttr());
+          eg.emplace(e.b);
+          e.b.setInsertionPointToEnd(&sc.getBody().emplaceBlock());
+        }
         auto gn = row ? linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{o}, row->maps, row->iters)
                       : linalg::GenericOp::create(e.b, e.loc, TypeRange{}, ins, ValueRange{o},
                                                   epi.getIndexingMapsArray(), epi.getIteratorTypesArray());
         IRMapping map;
         epi.getRegion().cloneInto(&gn.getRegion(), map);
         gn->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
+        if (p.am) {
+          if (i + 1 < nch) gemvAt(i + 1, false);
+          sahl::StoreOp::create(e.b, e.loc, outs[r][bank], ys);   // (in its scope: the result computed there)
+        }
       }
-      adv(sahl::StoreOp::create(e.b, e.loc, outs[r][bank], ys), dyn, 1);
+      if (!p.am) adv(sahl::StoreOp::create(e.b, e.loc, outs[r][bank], ys), dyn, 1);
+    }
+    if (p.am) {
+      // the chunk's blocks: REDUCE ARGMAX on the result's words into its bank's
+      // group buffer (lane 0 the maximum, lane 1 the index); per group of D blocks
+      // (or per chunk of more) the words transposed (word 0 the maxima, word 1 the
+      // indices), the two banks' added, stored: 64 bytes, the DMA's 8-byte granule
+      // whatever the blocks per chunk
+      const int64_t B = p.amB, nb = amNb, cap = amCap, slot = (i * nb) % cap;
+      Value flat = memref::CollapseShapeOp::create(e.b, e.loc, outs[0][bank], SmallVector<ReassociationIndices>{{0, 1}});
+      Value blocks = memref::ExpandShapeOp::create(e.b, e.loc, SmallVector<int64_t>{nb, B}, flat,
+                                                   SmallVector<ReassociationIndices>{{0, 1}});
+      Value mx = e.sub(amGroup[bank], {slot}, {nb});
+      Value ix = e.alloc({nb}, IntegerType::get(ctx, 32), "acc", "bcast");   // (not written: max_only)
+      Value ninf = arith::ConstantOp::create(e.b, e.loc, e.b.getF32FloatAttr(-std::numeric_limits<float>::infinity()));
+      linalg::FillOp::create(e.b, e.loc, ValueRange{ninf}, ValueRange{mx});
+      auto am = linalg::GenericOp::create(
+          e.b, e.loc, TypeRange{}, ValueRange{blocks}, ValueRange{mx, ix}, p.am.getIndexingMapsArray(),
+          p.am.getIteratorTypesArray(), [&](OpBuilder &b, Location loc, ValueRange a) {
+            Value j = linalg::IndexOp::create(b, loc, 1);
+            Value j32 = arith::IndexCastOp::create(b, loc, b.getI32Type(), j);
+            Value m = arith::MaximumFOp::create(b, loc, a[0], a[1]);
+            Value gt = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OGT, a[0], a[1]);
+            Value s = arith::SelectOp::create(b, loc, gt, j32, a[2]);
+            linalg::YieldOp::create(b, loc, ValueRange{m, s});
+          });
+      am->setAttr("sa.argmax.max_only", e.b.getUnitAttr());
+      am->setAttr("sa.prefer_bank", e.b.getI64IntegerAttr(bank));
+      if (nb >= d) {
+        // a chunk of whole groups, one bank: each group transposed and stored (in the bank)
+        auto scope = sahl::ScopeOp::create(e.b, e.loc, /*keep=*/true, IntegerAttr());
+        OpBuilder::InsertionGuard guard(e.b);
+        e.b.setInsertionPointToEnd(&scope.getBody().emplaceBlock());
+        for (int64_t j0 = 0; j0 < nb; j0 += d) {
+          Value rm = e.alloc({d}, f32, "acc", ""), ri = e.alloc({d}, IntegerType::get(ctx, 32), "acc", "");
+          amOp("sa.argmax.group", {e.sub(amGroup[bank], {j0}, {d})}, {rm, ri}, bank);
+          sahl::StoreOp::create(e.b, e.loc, rm, e.sub(p.amMax, {i * nb + j0}, {d}));
+          sahl::StoreOp::create(e.b, e.loc, ri, e.sub(p.amIdx, {i * nb + j0}, {d}));
+        }
+      } else {
+        // groups of D blocks over both banks: each bank's words transposed after its last
+        // chunk of the group (in its bank), the two merged before the next chunk's epilogue
+        const int64_t L = cap / nb, g0 = i - i % L, gEnd = std::min(g0 + L, nch) - 1;
+        if (i == gEnd || (i + 1 == gEnd))
+          amOp("sa.argmax.transpose", {e.sub(amGroup[bank], {0}, {d})}, {amT[bank]}, bank);
+        if (i == gEnd) {
+          const int64_t cnt = (gEnd - g0 + 1) * nb;
+          if (i == nch - 1) amMerge(g0 * nb, cnt);
+          else amPending = {g0 * nb, cnt};
+        }
+      }
     }
     return true;
   };

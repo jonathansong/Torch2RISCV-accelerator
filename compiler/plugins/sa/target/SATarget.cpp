@@ -69,6 +69,7 @@ struct SAOptions {
   int gemvMr = 1;
   bool gemvRpitch = false;
   bool argmax = false;
+  bool argmaxFuse = true;
   // C6.5: rows of T per block of the tiled decode q . K^T (0: 128, at most what one SPAD_B bank holds).
   int attnBlock = 0;
   // Keys per block of a prefill chunk's attention kernel (0: 64; docs/fusion_design.md §6.7).
@@ -124,6 +125,9 @@ struct SAOptions {
     binder.opt<bool>("iree-sa-argmax", argmax, llvm::cl::cat(category),
                      llvm::cl::desc("The unit has REDUCE ARGMAX (CAPS bit 31): a max reduction with the index of its "
                                     "first occurrence, greedy decoding's block maxima (docs/device_argmax_design.md)."));
+    binder.opt<bool>("iree-sa-argmax-fuse", argmaxFuse, llvm::cl::cat(category),
+                     llvm::cl::desc("With --iree-sa-argmax: lm_head's GEMV, epilogue and block argmax in one dispatch "
+                                    "(FormArgmaxRegions; false: the argmax a dispatch of its own, for comparison)."));
     binder.opt<bool>("iree-sa-gemv-k-split", gemvKSplit, llvm::cl::cat(category),
                      llvm::cl::desc("Decode's GEMV over a K beyond 4080 in K blocks (WP6; false: such layers on EX)."));
     binder.opt<int>("iree-sa-attn-block", attnBlock, llvm::cl::cat(category),
@@ -417,6 +421,7 @@ struct SASession final
     sa::registerPackLinearWeightsPass();
     sa::registerCloneCheapProducersPass();
     sa::registerFormFfnRegionsPass();
+    sa::registerFormArgmaxRegionsPass();
     sa::registerFormMoeRegionsPass();
     sa::registerGroupMoeRowsPass();
     sa::registerIsolateMoeExpertsPass();
@@ -445,6 +450,7 @@ struct SASession final
       passManager.addPass(createCanonicalizerPass());
       passManager.addPass(sa::createFormFfnRegionsPass(true, options.d, options.accKB));
     }
+    if (options.argmax && options.argmaxFuse) passManager.addPass(sa::createFormArgmaxRegionsPass());
     // (the fused layers' downs are inside their regions: the isolation sees only the others, prefill's)
     if (options.formMoe && options.fuseMoeExperts && options.fuseFfn) passManager.addPass(sa::createFuseMoeExpertsPass());
     if (options.formMoe) passManager.addPass(sa::createIsolateMoeExpertsPass());

@@ -124,7 +124,8 @@ bool isArgmaxGeneric(linalg::GenericOp g) {
   auto o0 = dyn_cast<MemRefType>(g.getDpsInits()[0].getType());
   auto o1 = dyn_cast<MemRefType>(g.getDpsInits()[1].getType());
   if (!in || !o0 || !o1 || in.getRank() != 2 || !in.getElementType().isF32() || !o0.getElementType().isF32() ||
-      !o1.getElementType().isInteger(64) || o0.getRank() != 1 || o1.getRank() != 1)
+      !(o1.getElementType().isInteger(64) || o1.getElementType().isInteger(32)) || o0.getRank() != 1 ||
+      o1.getRank() != 1)
     return false;
   auto maps = g.getIndexingMapsArray();
   AffineExpr r0 = getAffineDimExpr(0, g.getContext());
@@ -172,8 +173,19 @@ bool Lowerer::argmaxReduction(linalg::GenericOp g) {
   if (!out0->bcast || out0->n != R) return fail("block argmax: the maximum's buffer");
   ve({x->la, ::sa::VT_F32, ::sa::IDX_LIN, 0}, std::nullopt, out0->la, ::sa::VT_F32, R * B, ::sa::VOP_COPY, 1.0f,
      NEG0, ::sa::FUNC_NONE, ::sa::RED_ARGMAX, uint32_t(B / d));
-  if (locals.count(init1)) return fail("block argmax: the index buffer computed before");
-  LocalBuf idx = newLocal(::sa::VT_I32, R, /*bcast=*/true);
+  if (g->hasAttr("sa.argmax.max_only")) return err.empty();   // (the indices from the words, per group: sa.argmax.group)
+  // (an int32 index result: a broadcast buffer given, an expanded kernel's group; i64: a new one)
+  const bool given = cast<MemRefType>(init1.getType()).getElementType().isInteger(32);
+  if (!given && locals.count(init1)) return fail("block argmax: the index buffer computed before");
+  LocalBuf idx;
+  if (given) {
+    auto b1 = bufOf(init1, /*bcast=*/true);
+    if (!b1) return false;
+    if (!b1->bcast || b1->n != R) return fail("block argmax: the index buffer");
+    idx = *b1;
+  } else {
+    idx = newLocal(::sa::VT_I32, R, /*bcast=*/true);
+  }
   ve({out0->la, ::sa::VT_I32, ::sa::IDX_LIN, 0}, std::nullopt, idx.la, ::sa::VT_I32, R * d, ::sa::VOP_COPY, -1.0f,
      NEG0, ::sa::FUNC_NONE, ::sa::RED_NONE, 0, 0, {}, /*swapneg=*/true);
   locals[init1] = idx;
@@ -183,6 +195,63 @@ bool Lowerer::argmaxReduction(linalg::GenericOp g) {
 bool Lowerer::generic(linalg::GenericOp g, const RowSel *sel) {
   auto iters = g.getIteratorTypesArray();
   if (!sel && isArgmaxGeneric(g)) return argmaxReduction(g);
+  if (g->hasAttr("sa.argmax.zero")) {
+    // an expanded lm_head's group buffer zeroed (docs/device_argmax_design.md §8):
+    // an integer copy clamped to [0, 0]
+    Value z = g.getDpsInits()[0];
+    auto lay = z.getDefiningOp() ? z.getDefiningOp()->getAttrOfType<StringAttr>("sa.layout") : StringAttr();
+    auto b = bufOf(z, /*bcast=*/lay && lay.getValue() == "bcast");
+    if (!b) return false;
+    const int64_t words = b->bcast ? b->n : (b->n + d - 1) / d;
+    sahw::VeOp::create(bb, loc, int64_t(b->la), 0, int64_t(b->la), words * d, int64_t(::sa::VOP_COPY),
+                       int64_t(::sa::vtypes(::sa::VT_I32, ::sa::VT_I32)), 0, false, 0, 0, 0, 0, false,
+                       llvm::APFloat(0.0f), llvm::APFloat(0.0f), llvm::APFloat(0.0f), 0, 0, 0, 1, 0, 0, 0, 0,
+                       ValueRange{});
+    return err.empty();
+  }
+  if (g->hasAttr("sa.argmax.group") || g->hasAttr("sa.argmax.transpose")) {
+    // D block-argmax words transposed: word 0 the maxima, word 1 the indices (the
+    // REDUCE's raw lanes); group: into a temporary, the results its words 0 and 1;
+    // transpose: into the given buffer (an expanded lm_head's bank, merged later)
+    auto src = bufOf(g.getDpsInputs()[0], /*bcast=*/true);
+    if (!src) return false;
+    if (!src->bcast || src->n != d) return fail("argmax group: not D broadcast words");
+    const bool into = g->hasAttr("sa.argmax.transpose");
+    std::optional<LocalBuf> t = into ? bufOf(g.getDpsInits()[0], /*bcast=*/true) : newLocal(::sa::VT_F32, d * d);
+    if (!t) return false;
+    if (into && (!t->bcast || t->n != d)) return fail("argmax transpose: not D words");
+    sahw::TransposeOp::create(bb, loc, int64_t(src->la), int64_t(t->la), int64_t(d * d),
+                              int64_t(::sa::vtypes(::sa::VT_F32, ::sa::VT_F32)), 1, ValueRange{});
+    if (!into)
+      for (int k = 0; k < 2; ++k) {
+        LocalBuf l;
+        l.la = t->la + k;
+        l.vt = k ? ::sa::VT_I32 : ::sa::VT_F32;
+        l.n = d;
+        locals[g.getDpsInits()[k]] = l;
+      }
+    return err.empty();
+  }
+  if (g->hasAttr("sa.argmax.merge")) {
+    // the two banks' transposed words (rows 0, 1) added as int32 (the other bank's
+    // words zero) into the sum: the results its words 0 (maxima) and 1 (indices)
+    auto a = bufOf(g.getDpsInputs()[0], true), b = bufOf(g.getDpsInputs()[1], true);
+    auto sum = bufOf(g.getDpsInits()[0]);
+    if (!a || !b || !sum) return false;
+    if (sum->bcast || sum->n != 2 * d) return fail("argmax merge: the sum");
+    sahw::VeOp::create(bb, loc, int64_t(a->la), int64_t(b->la), int64_t(sum->la), 2 * d, int64_t(::sa::VOP_ADD),
+                       int64_t(::sa::vtypes(::sa::VT_I32, ::sa::VT_I32)), 0, false, 0, 0, 0, 0, false,
+                       llvm::APFloat(0.0f), llvm::APFloat(0.0f), llvm::APFloat(0.0f), 0, 0, 0, 1, 0, 0,
+                       int64_t(INT32_MIN), int64_t(INT32_MAX), ValueRange{});
+    for (int k = 0; k < 2; ++k) {
+      LocalBuf l;
+      l.la = sum->la + k;
+      l.vt = k ? ::sa::VT_I32 : ::sa::VT_F32;
+      l.n = d;
+      locals[g.getDpsInits()[1 + k]] = l;
+    }
+    return err.empty();
+  }
   int nloops = int(iters.size());
   SmallVector<AffineMap> maps = g.getIndexingMapsArray();
   int nin = g.getNumDpsInputs();

@@ -353,7 +353,17 @@ KernelSchedule linearSchedule(const LinearPlan &p, const ::sa::Layout &lay, int6
     // below it the SPAD_B bound gave e.g. 2 tiles at K = 2048: a chunk's fixed
     // part, the epilogue inputs' LDs, paid 32 times, generality plan §13.4)
     int64_t cap = int64_t(lay.scr) / (d + 1 + scratchRows), nc = std::min<int64_t>(cap, nt);
-    while (nc > 1 && nt % nc) --nc;
+    // (a block argmax on the result: whole blocks per chunk, B / D tiles each)
+    // (and the blocks of a chunk, nb, grouped by D: nb divides D or D divides nb, expandLinear)
+    const int64_t bt = p.amB ? p.amB / d : 1;
+    auto blocksOk = [&](int64_t c) {
+      if (!p.amB) return true;
+      if (c % bt) return false;
+      const int64_t nb = c / bt;
+      return nb < d ? d % nb == 0 : nb % d == 0;
+    };
+    while (nc > 1 && (nt % nc || !blocksOk(nc))) --nc;
+    if (!blocksOk(nc)) nc = 0;
     ks.chunkTiles = nc > 0 ? nc : 0;
   }
   ks.loop = ks.chunkTiles && nt / ks.chunkTiles > 4;
@@ -1310,6 +1320,60 @@ bool KernelMatcher::matchGemvAcc(linalg::GenericOp con) {
 }
 
 // the pattern (nothing else may use its buffers); records the operations it covers
+bool KernelMatcher::matchArgmax(LinearPlan &p, memref::CollapseShapeOp cs, SmallVectorImpl<Operation *> &ops) {
+  memref::ExpandShapeOp es;
+  sahl::StoreOp flat;
+  for (Operation *u : cs->getUsers()) {
+    if (auto s = dyn_cast<sahl::StoreOp>(u); s && s.getSrc() == cs.getResult() && !flat) flat = s;
+    else if (auto x = dyn_cast<memref::ExpandShapeOp>(u); x && !es) es = x;
+    else return false;
+  }
+  if (!flat || !es || p.store || !es->hasOneUse()) return false;
+  auto am = dyn_cast<linalg::GenericOp>(*es->getUsers().begin());
+  if (!am || !lower::isArgmaxGeneric(am) || am.getDpsInputs()[0] != es.getResult()) return false;
+  auto et = cast<MemRefType>(es.getType());
+  const int64_t B = et.getDimSize(1);
+  if (et.getRank() != 2 || B % d) return false;
+  SmallVector<Operation *> mine = {am, flat};     // (the views hoisted before the kernel)
+  // the maximum: its fill, the reduction, its store
+  Value m = am.getDpsInits()[0], ix = am.getDpsInits()[1];
+  sahl::StoreOp sm;
+  for (Operation *u : m.getUsers()) {
+    if (u == am.getOperation()) continue;
+    if (auto f = dyn_cast<linalg::FillOp>(u)) mine.push_back(f);
+    else if (auto s = dyn_cast<sahl::StoreOp>(u); s && s.getSrc() == m && !sm) sm = s;
+    else if (!isa<memref::DeallocOp>(u)) return false;
+  }
+  // the indices: their fill, the cast to i32, its store
+  linalg::GenericOp cast;
+  for (Operation *u : ix.getUsers()) {
+    if (u == am.getOperation()) continue;
+    if (auto f = dyn_cast<linalg::FillOp>(u)) mine.push_back(f);
+    else if (auto g = dyn_cast<linalg::GenericOp>(u); g && !cast && g.getNumDpsInputs() == 1 && g.getNumDpsInits() == 1)
+      cast = g;
+    else if (!isa<memref::DeallocOp>(u)) return false;
+  }
+  if (!sm || !cast) return false;
+  auto tr = cast.getRegion().front().getTerminator()->getOperand(0).getDefiningOp<arith::TruncIOp>();
+  if (!tr || !tr.getType().isInteger(32)) return false;
+  sahl::StoreOp si;
+  for (Operation *u : cast.getDpsInits()[0].getUsers()) {
+    if (u == cast.getOperation()) continue;
+    if (auto s = dyn_cast<sahl::StoreOp>(u); s && s.getSrc() == cast.getDpsInits()[0] && !si) si = s;
+    else if (!isa<memref::DeallocOp>(u)) return false;
+  }
+  if (!si) return false;
+  mine.append({cast, sm, si});
+  p.store = flat;
+  p.am = am;
+  p.amCast = cast;
+  p.amMax = sm.getDst();
+  p.amIdx = si.getDst();
+  p.amB = B;
+  ops.append(mine.begin(), mine.end());
+  return true;
+}
+
 bool KernelMatcher::matchLinear(linalg::GenericOp con) {
   MLIRContext *ctx = con.getContext();
   AffineExpr d0, d1, d2, d3;
@@ -1414,9 +1478,11 @@ bool KernelMatcher::matchLinear(linalg::GenericOp con) {
       !e.getIndexingMapsArray().back().isIdentity())
     return false;
   Value out = e.getDpsInits()[0];
+  SmallVector<Operation *> amOps;                  // (the block argmax's)
   for (Operation *u : out.getUsers()) {
     if (u == e.getOperation()) continue;
     if (auto s = dyn_cast<sahl::StoreOp>(u); s && s.getSrc() == out && !p.store) p.store = s;
+    else if (auto cs = dyn_cast<memref::CollapseShapeOp>(u); cs && !rows4 && cfg.argmax && !p.am && matchArgmax(p, cs, amOps));
     else if (!isa<memref::DeallocOp>(u)) return false;
   }
   // the result: fp32, or int8 ending in to_i8 (the KV cache's rows: prefill's,
@@ -1425,6 +1491,7 @@ bool KernelMatcher::matchLinear(linalg::GenericOp con) {
   if (!p.store || !(oet.isF32() || oet.isInteger(8))) return false;
   SmallVector<Operation *> cover = {con, fill, e, p.store, lx, lw};
   cover.append(xOps.begin(), xOps.end());
+  cover.append(amOps.begin(), amOps.end());
   for (int i = 0; i < e.getNumDpsInputs(); ++i) {
     Value in = e.getDpsInputs()[i];
     if (in == p.acc) continue;

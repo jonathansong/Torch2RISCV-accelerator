@@ -18,6 +18,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 
 namespace mlir::iree_compiler::sa {
 
@@ -124,6 +125,10 @@ struct Range {
 // packed weights (i8 [N / D, K, D]) and x (i8 or int8 values in i32), its
 // int32 accumulator consumed by one element-wise epilogue whose result is
 // stored (or, prefill's rows form, the accumulator stored as it is).
+namespace lower {
+bool isArgmaxGeneric(linalg::GenericOp g);      // (SahlLowerGeneric.cpp)
+}
+
 struct LinearPlan {
   linalg::GenericOp con, epi;
   Value x, w;                                  // DDR sources
@@ -136,6 +141,13 @@ struct LinearPlan {
   // M < D (a GEMV target only): each row in decode's form (expandLinearFewRows)
   int64_t rows = 0;
   SmallVector<std::pair<int, Value>> cols, rowv;
+  // greedy decoding's block argmax on decode's fp32 result (lm_head,
+  // docs/device_argmax_design.md §3.3 C2): the reduction over its blocks of
+  // amB elements (through a collapse and an expand of the result, the result
+  // then stored flat), its indices' i64 -> i32 cast, their DDR destinations
+  linalg::GenericOp am, amCast;
+  Value amMax, amIdx;
+  int64_t amB = 0;
 };
 
 // ------------------------------------------------------------ a GEMV into a local accumulator
@@ -244,6 +256,10 @@ class KernelMatcher {
   void matchAll(func::FuncOp f);
   // Each records its plan and the operations it covers (nothing else may use its buffers).
   bool matchLinear(linalg::GenericOp con);
+  // lm_head's block argmax on the epilogue's result seen flat (cs): the flat
+  // result's store, the reduction through an expand to [NB, B], its results'
+  // fills, the indices' cast and the two stores (their ops into `ops`)
+  bool matchArgmax(LinearPlan &p, memref::CollapseShapeOp cs, SmallVectorImpl<Operation *> &ops);
   // decode's K the GEMV unit holds beyond the EX schedule's (K blocks of at most
   // 4080, expandLinear): x packed in SPAD_A, an int32 x in the ACC scratch's bank
   bool gemvHolds(int64_t k) const {

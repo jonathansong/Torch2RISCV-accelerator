@@ -195,7 +195,7 @@ LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on i
 | A0 | the measurement of §1 | done 2027-01-03 (`132c786`) |
 | A1 | export: `SA_ARGMAX_BLOCKS=B`, the two outputs on the decode functions (done 2027-01-03, §6) | the torch reference: combine equals `argmax(logits)` on the test prompts, and on rows with ties and padded blocks |
 | A2 | compiler C1 (done 2027-01-03, §7): the two-result argmax reduction, target attribute `argmax`, CAPS bit 31 in the header and the loader | lit; golden unchanged with the flag off; `dispatch_check.py` on the new dispatch against the simulator; a module with the flag on the sim, logits byte-equal with the flag off |
-| A3 | compiler C2: the reduction in lm_head's dispatch (fusion or a region former), the chunk constraint | lit; `dispatch_check.py`; device cycles of lm_head with and without it (sim trace, then the board) |
+| A3 | compiler C2 (done 2027-01-03, §8): the reduction in lm_head's dispatch (fusion or a region former), the chunk constraint | lit; `dispatch_check.py`; device cycles of lm_head with and without it (sim trace, then the board) |
 | A4 | engine `sa_llm_eval_greedy`, `sa-llm-run`'s greedy loop | E tests on the sim; board: tokens equal to the logits path for the six bundles of §1, the step time with the read-back gone |
 | A5 | remote protocol flag, llama.cpp greedy path, vLLM greedy path | R / L / V tests on the board |
 | A6 | plan B on the block outputs | `board_rvsched.py` |
@@ -287,3 +287,76 @@ LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on i
   the torch model, the prefill bit-exact with decode only (5/5 rows), "0 dispatches
   on the host". The engine still reads output 0 only; the block outputs' end-to-end
   check is A4's.
+
+## 8. A3: the argmax in lm_head's dispatch (2027-01-03)
+
+**The region** (`FormArgmaxRegions.cpp`, preprocessing, with `--iree-sa-argmax`;
+`--iree-sa-argmax-fuse=false` keeps A2's separate dispatch, for comparison).
+- From the two-result reduction back through element-wise generics and reshapes
+  to lm_head's int8 contraction of a vector, plus the indices' i32 cast: one
+  `flow.dispatch.region`.
+- **The layout.** torch's logits are 1-D, so the chain is
+  `acc [N/D, D] -> collapse [N] -> generics over [N] -> expand [NB, B]`. Inside a
+  region formed here, no reshape propagation moves the collapse past the
+  epilogue, as dispatch creation does for an unfused lm_head. The former gives
+  each generic a copy over `[N/D, D]` (its `[N]` inputs expanded, scalars as
+  they are). The epilogue then reads the accumulator, the form of the backend's
+  linear kernel; the logits' reshape for the result moves after the region.
+
+**The kernel** (`matchArgmax` in `SahlKernels.cpp`, `expandLinear`).
+- The linear kernel takes the epilogue's result seen flat: its store and the
+  reduction through an expand, the fills, the cast and the two stores.
+- **Chunks** hold whole blocks, and their block count nb divides D or is a
+  multiple of it (`linearSchedule`). Qwen3's nt = 9496 = 8 x 1187 leaves nc = 8:
+  one block of 128 per chunk, 1187 chunks.
+- **Per chunk:** REDUCE ARGMAX on the epilogue's words, in local memory, into a
+  group buffer of its own ACC bank.
+- **The stores.** A DMA moves 8-byte granules; one block's maximum is 4 bytes.
+  So the REDUCE words are collected per group of D blocks and stored as two
+  64-byte words:
+  1. TRANSPOSE: word 0 holds the maxima, word 1 the indices (the REDUCE's raw
+     lanes, so the indices need no conversion).
+  2. With fewer than D blocks a chunk, a group spans both banks. Each bank's
+     buffer is zeroed once; the other bank's slots in it stay zero (a group has
+     an even number of chunks). The two transposed words are then added as
+     int32, which is exact with one side zero.
+- **The schedule.** The scheduler dispatches in program order, and a command
+  waits for in-flight commands on a common bank. The first version lost the
+  overlap: the REDUCE waited for the logits' ST, and the next chunk's GEMV
+  waited behind it (SmolLM2: 5.69 ms against 5.05). So:
+  - each chunk's epilogue is followed by the next chunk's GEMV, before the
+    chunk's ST and REDUCE (software pipelining);
+  - the REDUCE reads and writes its own bank;
+  - a bank's transpose follows its last chunk of the group;
+  - the cross-bank add and the group's two stores come before the next chunk's
+    epilogue, which waits for that chunk's GEMV anyway.
+- **The loop.** No LOOP_END with the argmax: its stores have a third DMA stride
+  (LOOP_END has two), so the chunks are written out. Qwen3's lm_head is 8694
+  descriptors (557 KB). Each chunk's epilogue is in a scope (its temporaries
+  released).
+- **Sahl-level markers** (`sa.argmax.zero`, `.max_only`, `.transpose`,
+  `.merge`, `.group`) carry the commands to `sahl-to-sahw`.
+
+**Checks.**
+- lit: `sa_form_argmax_regions.mlir` (the region, the 2-D epilogue); 47/47.
+  Golden unchanged.
+- `dispatch_check.py`: the fused lm_head equal to the oracle byte for byte (the
+  logits, the maxima, the indices), SmolLM2 (192 chunks, nb = 2) and Qwen3
+  (1187 chunks, nb = 1).
+- 2-layer SmolLM2 and Qwen3-0.6B on the sim: 9/9 tokens, prefill bit-exact with
+  decode only, no dispatch on the host.
+
+**Cycles** (`perf_model.py`'s rules on sim traces, lm_head only, one call):
+
+| | no argmax | A2: separate dispatch | A3: fused |
+|---|---:|---:|---:|
+| SmolLM2 (`smollm2_lc2048_cal`) | 5.05 ms | 4.74 + 1.14 ms | 5.06 ms |
+| Qwen3-0.6B (`qwen3g_cal`) | 27.03 ms | | 26.85 ms |
+
+The argmax costs the device next to nothing: its VE work (Qwen3: 345k busy cycles
+against 141k) hides behind the weight stream. Qwen3 gains a little from the
+pipelined GEMV issue.
+
+**Not covered.** A vocabulary that is not a multiple of B (Granite's 49155: the
+export pads the last block with a `tensor.pad`) is not matched by the former. It
+would stay A2's separate dispatch, whose lowering does not take the pad yet.
