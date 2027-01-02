@@ -558,6 +558,22 @@ and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
 | `board_profile.py 48 --prompt 16` | 164.5 ms of device time per decode step (568 dispatches); gate/up 60.0 ms, down 30.4 ms, lm_head 26.7 ms |
 | `board_generate.py --prompt "The capital of France is"` | "Paris. The capital of Italy is Rome. The capital of Spain is Madrid. ..."; 168.6 ms per step; first token after 123.9 s (loading 1.9 GB from the SD card) |
 
+- **Teacher forcing** (`board_quality.py prep --tokens 4096 --window 2048 --k 64`,
+  `board_teacher.py` through decode, the module has no prefill_all). Two windows of
+  2048 WikiText-2 test tokens took 1256 s, 198.3 ms per step on average over
+  T = 1..2048:
+
+| | Qwen3-1.7B (board) | Qwen3-0.6B (board, §8.22 of the compiler plan) |
+|---|---:|---:|
+| PPL, device | 14.302 | 18.58 |
+| PPL, fp32 reference | 15.120 | 18.77 |
+| top-1 agreement with fp32 | 90.4% | 88.4% |
+| KL(fp32 ‖ device), top 64 | 0.0600 (97.2% of the mass) | 0.055 |
+
+  The device's PPL is below fp32's, as with 0.6B. The W8A8 calibration (SmoothQuant,
+  GPTQ) and the KV scales both use WikiText-2 train, so the quantized model is fitted
+  a little to the evaluation's domain. It is not better than fp32 in general. Top-1
+  and KL measure the distance to fp32: 1.7B is as close to its fp32 as 0.6B is.
 - **Bandwidth.** The decode streams 1810 MiB per step in 164.5 ms of device time,
   about 11 GB/s, with 765 MB of the weights in the high DDR. Qwen3-0.6B does
   8.5 GiB/s (681 MiB, 80.5 ms) and Llama-3.2-1B 10.1. The 1.7B decode costs 2.1×
@@ -571,8 +587,7 @@ and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
 
 ## 11. Next
 
-- Qwen3-1.7B: board teacher forcing (PPL) at 2048 tokens, and serving
-  (`sa-llm-server`) with the two pools.
+- Qwen3-1.7B: serving (`sa-llm-server`) with the two pools.
 - Loading: 124 s for 1.9 GB of parameters from the SD card.
 - The Granite bundle recompiled with the current compiler (masks), to see the
   refusal on the board as on the sim.
