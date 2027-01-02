@@ -34,6 +34,17 @@ from pynq_matmul import (MBOX, MBOX_CPL_BASE, MBOX_FW_STATE, MBOX_HEARTBEAT,  # 
 
 CPL_OFFSET = 0x2000                      # sa_transport_board.c
 UDMABUF = os.environ.get("SA_UDMABUF", "/dev/udmabuf0")
+UDMABUF_HI = os.environ.get("SA_UDMABUF_HI", "/dev/udmabuf1")   # the high pool (SA_BOARD_HIGH=1)
+
+
+def udmabuf_info(dev):
+    """A u-dma-buf device's physical address and size (sysfs)."""
+    name = os.path.basename(dev)
+    sysfs = next((d for d in (f"/sys/class/u-dma-buf/{name}", f"/sys/class/udmabuf/{name}") if os.path.isdir(d)), None)
+    if sysfs is None:
+        raise RuntimeError(f"{dev}: no sysfs entry (is the u-dma-buf module loaded?)")
+    return (int(open(os.path.join(sysfs, "phys_addr")).read().strip(), 0),
+            int(open(os.path.join(sysfs, "size")).read().strip(), 0))
 
 
 class UdmabufWindow:
@@ -170,6 +181,15 @@ def start(bit, fw, mb=16, ring=16):
     if lm and "SA_BOARD_LMEM" not in os.environ:
         env["SA_BOARD_LMEM"] = f"{lm[0]:#x}:{lm[1]:#x}:{LMEM_CORE:#x}"
         print(f"launcher: local memory {lm[1] >> 10} KiB at {lm[0]:#x} (core {LMEM_CORE:#x})", flush=True)
+    # the high pool (docs/ddr_addressing_d0.md §9, D2): SA_BOARD_HIGH=1 passes the whole
+    # u-dma-buf in the high DDR (SA_UDMABUF_HI); the runtime needs an overlay built with
+    # -hi_ddr 1 (CAPS bit 30) and refuses the pool otherwise
+    if os.environ.get("SA_BOARD_HIGH") == "1" and "SA_BOARD_MEM_HI" not in os.environ:
+        hp, hs = udmabuf_info(UDMABUF_HI)
+        env["SA_BOARD_MEM_HI"] = f"{hp:#x}:{hs:#x}"
+        env["SA_BOARD_MEM_HI_DEV"] = UDMABUF_HI
+        print(f"launcher: high pool {hs >> 20} MB at {hp:#x} ({UDMABUF_HI}, device address "
+              f"{0x80000000 + hp - 0x800000000:#x})", flush=True)
     return mm, buf, env
 
 

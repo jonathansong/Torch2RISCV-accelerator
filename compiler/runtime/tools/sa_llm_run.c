@@ -591,9 +591,14 @@ static iree_status_t run(iree_allocator_t host) {
   }
   if (iree_status_is_ok(status)) {
     sa_context_t* sc = NULL;
-    if (iree_status_is_ok(sa_context_get(&sc)))
-      printf("device memory: peak %.1f MB of the %.1f MB heap\n", sc->heap_peak / 1048576.0,
-             (double)(sc->heap_end - sc->heap_begin) / 1048576.0);
+    if (iree_status_is_ok(sa_context_get(&sc))) {
+      printf("device memory: peak %.1f MB of the %.1f MB heap", sc->heap_peak / 1048576.0,
+             (double)(sc->heap_end - sc->heap_begin + (sc->hi_end - sc->hi_begin)) / 1048576.0);
+      if (sc->hi_begin)   // (the high pool: its peak, its size; docs/ddr_addressing_d0.md §9)
+        printf(" (high pool: peak %.1f of %.1f MB)", sc->hi_peak / 1048576.0,
+               (double)(sc->hi_end - sc->hi_begin) / 1048576.0);
+      printf("\n");
+    }
   }
   // the steps profiled: decode after the prefill (the profile is reset after
   // it), else every step after the first

@@ -108,6 +108,9 @@ class SaFuncSim:
         off = addr - self.ddr_base
         if off < 0 or off + n > self.ddr.size:
             raise SaError(eng, code, msg=f"DDR {addr:#x}+{n} outside the model")
+        hole = getattr(self, "ddr_hole", None)          # (sa_sim_server --hi-mb: the gap between two windows)
+        if hole and off < hole[1] and off + n > hole[0]:
+            raise SaError(eng, code, msg=f"DDR {addr:#x}+{n} in the gap between the low and the high window")
         return off
 
     def ddr_write(self, addr, data):

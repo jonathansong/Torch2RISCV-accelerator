@@ -10,7 +10,10 @@ with the hardware. The simulator keeps its state between lists, as the
 hardware does (local memories, BASE / PARAM registers).
 
 Protocol (one text line each way, one client at a time):
-  server -> client on connect:  HELLO <D> <shm path> <physical base> <bytes>
+  server -> client on connect:  HELLO <D> <shm path> <physical base> <bytes> [<high base> <high bytes>]
+      (--hi-mb: a second window at device address 0x8000_0000, the high pool of
+      docs/ddr_addressing_d0.md §9; one sparse file covers both, the gap between
+      them is not device memory and the simulator refuses it)
   client -> server:             RUN <list physical address> [<dispatch name>]
   server -> client:             DONE <status> <cycles> <descriptors> <end value>
       status 0 = success; otherwise the unit's extended status (xstatus), and
@@ -18,7 +21,7 @@ Protocol (one text line each way, one client at a time):
       record); cycles are 0 (no timing model)
   client -> server:             QUIT          (the server keeps listening)
 
-    python3 compiler/sim/sa_sim_server.py [--d 8] [--spad-kb 128] [--acc-kb 256] [--mb 64] [--socket /tmp/sa_sim.sock]
+    python3 compiler/sim/sa_sim_server.py [--d 8] [--spad-kb 128] [--acc-kb 256] [--mb 64] [--hi-mb 0] [--socket /tmp/sa_sim.sock]
 """
 import argparse
 import os
@@ -40,22 +43,30 @@ def xstatus(e):
     return 1 << 24 | (e.engine & 0xF) << 12 | (e.code & 0xF) << 8 | 3
 
 BASE = 0x10000000           # the simulated window's physical address (as tb_system / the funcsim tests)
+HI_BASE = 0x80000000        # the high window's device address (--hi-mb)
 
 
 def serve(args):
     size = args.mb << 20
+    hi = args.hi_mb << 20
+    if BASE + size > HI_BASE:
+        sys.exit(f"--mb {args.mb}: the low window would reach {HI_BASE:#x}")
+    span = HI_BASE + hi - BASE if hi else size          # one file: low window, gap, high window
     shm = args.shm or f"/dev/shm/sa_ddr_{os.getpid()}"
     with open(shm, "wb") as f:
-        f.truncate(size)
-    ddr = np.memmap(shm, np.uint8, "r+", shape=(size,))
-    sim = SaFuncSim(args.d, BASE, size, spad_bytes=args.spad_kb << 10, acc_bytes=args.acc_kb << 10)
+        f.truncate(span)                                # (sparse: only the pages written take memory)
+    ddr = np.memmap(shm, np.uint8, "r+", shape=(span,))
+    sim = SaFuncSim(args.d, BASE, 16, spad_bytes=args.spad_kb << 10, acc_bytes=args.acc_kb << 10)
     sim.ddr = ddr                                       # the list and all buffers live in the shared file
+    if hi:
+        sim.ddr_hole = (size, HI_BASE - BASE)           # offsets of the gap: no device memory there
     if os.path.exists(args.socket):
         os.remove(args.socket)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(args.socket)
     srv.listen(1)
-    print(f"sa sim: D = {args.d}, SPAD {args.spad_kb} KB, ACC {args.acc_kb} KB, {args.mb} MB at {BASE:#x} in {shm}, socket {args.socket}", flush=True)
+    print(f"sa sim: D = {args.d}, SPAD {args.spad_kb} KB, ACC {args.acc_kb} KB, {args.mb} MB at {BASE:#x}"
+          f"{f' + {args.hi_mb} MB at {HI_BASE:#x}' if hi else ''} in {shm}, socket {args.socket}", flush=True)
     runs = 0
     wlog = open(args.wlog, "w") if args.wlog else None
     trace = open(args.trace, "wb") if args.trace else None          # rows of 10 uint64 (sa_funcsim trace)
@@ -64,7 +75,7 @@ def serve(args):
         while True:
             conn, _ = srv.accept()
             with conn, conn.makefile("rw") as io:
-                io.write(f"HELLO {args.d} {shm} {BASE} {size}\n")
+                io.write(f"HELLO {args.d} {shm} {BASE} {size}" + (f" {HI_BASE} {hi}" if hi else "") + "\n")
                 io.flush()
                 for line in io:
                     cmd = line.split()
@@ -121,6 +132,7 @@ def main():
     ap.add_argument("--spad-kb", type=int, default=128, help="each SPAD (the executables' spad_bytes)")
     ap.add_argument("--acc-kb", type=int, default=256, help="ACC (the executables' acc_bytes)")
     ap.add_argument("--mb", type=int, default=64, help="size of the simulated DDR window")
+    ap.add_argument("--hi-mb", type=int, default=0, help="a second window (the high pool) at device address 0x8000_0000")
     ap.add_argument("--socket", default="/tmp/sa_sim.sock")
     ap.add_argument("--shm", help="shared-memory file (default /dev/shm/sa_ddr_<pid>)")
     ap.add_argument("--once", action="store_true", help="exit after the first client disconnects")

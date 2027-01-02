@@ -49,23 +49,35 @@ void sa_trace_mark(const char* what) {
 }
 
 // ---------------------------------------------------------------- arena
-// First-fit allocator over [heap_begin, heap_end): 16-byte block headers,
+// First-fit allocator over each pool's [begin, end): 16-byte block headers,
 // blocks are contiguous; free merges forward, allocation merges free runs.
+// Two pools (D2, docs/ddr_addressing_d0.md §9): the low window and, when the
+// transport has one, the high window (device addresses from 0x8000_0000 on).
+// Placement: an untagged (IREE) allocation of at least hi_min bytes (the
+// weights, the KV cache) goes high first; everything else low first. The
+// runtime's own buffers (tagged: lists, templates, the core's code, its
+// tables and scratch) only ever go low: the core reads some of them itself.
+// An untagged small allocation may spill high when the low pool is full; the
+// loader's core-access check (D0-C, sa_context_core_reachable) then refuses
+// any binding the core's code reads directly.
 typedef struct sa_block_t {
   uint64_t size;  // bytes including this header, multiple of 16
   uint64_t used;
 } sa_block_t;
 
-static sa_block_t* sa_next(sa_context_t* c, sa_block_t* b) {
+static sa_block_t* sa_next(uint8_t* end, sa_block_t* b) {
   uint8_t* n = (uint8_t*)b + b->size;
-  return n < c->heap_end ? (sa_block_t*)n : NULL;
+  return n < end ? (sa_block_t*)n : NULL;
 }
 
-static void* sa_arena_alloc(sa_context_t* c, uint64_t bytes) {
+static void* sa_pool_alloc(sa_context_t* c, int hi, uint64_t bytes) {
+  uint8_t* begin = hi ? c->hi_begin : c->heap_begin;
+  uint8_t* end = hi ? c->hi_end : c->heap_end;
+  if (!begin) return NULL;
   uint64_t need = ((bytes + sizeof(sa_block_t)) + 15) & ~(uint64_t)15;
-  for (sa_block_t* b = (sa_block_t*)c->heap_begin; b; b = sa_next(c, b)) {
+  for (sa_block_t* b = (sa_block_t*)begin; b; b = sa_next(end, b)) {
     if (b->used) continue;
-    for (sa_block_t* n = sa_next(c, b); n && !n->used; n = sa_next(c, b)) b->size += n->size;
+    for (sa_block_t* n = sa_next(end, b); n && !n->used; n = sa_next(end, b)) b->size += n->size;
     if (b->size < need) continue;
     if (b->size - need >= 64) {
       sa_block_t* rest = (sa_block_t*)((uint8_t*)b + need);
@@ -76,7 +88,11 @@ static void* sa_arena_alloc(sa_context_t* c, uint64_t bytes) {
     b->used = 1;
     c->heap_used += b->size;
     if (c->heap_used > c->heap_peak) c->heap_peak = c->heap_used;
-    if (sa_trace())  // a <seq> <block offset> <bytes asked> <block bytes> <owner>
+    if (hi) {
+      c->hi_used += b->size;
+      if (c->hi_used > c->hi_peak) c->hi_peak = c->hi_used;
+    }
+    if (sa_trace())  // a <seq> <block offset> <bytes asked> <block bytes> <owner>   (offsets from the low arena)
       fprintf(sa_trace_fh, "a %llu %llx %llu %llu %s\n", (unsigned long long)++sa_trace_seq,
               (unsigned long long)((uint8_t*)b - c->heap_begin), (unsigned long long)bytes,
               (unsigned long long)b->size, sa_alloc_tag ? sa_alloc_tag : "iree");
@@ -85,11 +101,26 @@ static void* sa_arena_alloc(sa_context_t* c, uint64_t bytes) {
   return NULL;
 }
 
+static void* sa_arena_alloc(sa_context_t* c, uint64_t bytes) {
+  bool untagged = sa_alloc_tag == NULL;
+  bool big = c->hi_begin && untagged && bytes >= c->hi_min;
+  void* p = big ? sa_pool_alloc(c, 1, bytes) : NULL;
+  if (!p) p = sa_pool_alloc(c, 0, bytes);
+  if (!p && !big && untagged) p = sa_pool_alloc(c, 1, bytes);
+  return p;
+}
+
+static bool sa_in_hi(sa_context_t* c, const void* p) {
+  return c->hi_begin && (const uint8_t*)p >= c->hi_begin && (const uint8_t*)p < c->hi_end;
+}
+
 // The block holding |p|. Callers may pass any pointer inside a block: IREE's
 // heap buffers allocate with iree_allocator_malloc_aligned but free the
 // aligned pointer with iree_allocator_free (hal/buffer_heap.c, split mode).
 static sa_block_t* sa_arena_block(sa_context_t* c, void* p) {
-  for (sa_block_t* b = (sa_block_t*)c->heap_begin; b; b = sa_next(c, b)) {
+  bool hi = sa_in_hi(c, p);
+  uint8_t* end = hi ? c->hi_end : c->heap_end;
+  for (sa_block_t* b = (sa_block_t*)(hi ? c->hi_begin : c->heap_begin); b; b = sa_next(end, b)) {
     if ((uint8_t*)p > (uint8_t*)b && (uint8_t*)p < (uint8_t*)b + b->size) return b->used ? b : NULL;
   }
   return NULL;
@@ -99,12 +130,15 @@ static void sa_arena_free(sa_context_t* c, void* p) {
   if (!p) return;
   sa_block_t* b = sa_arena_block(c, p);
   if (!b) return;  // not ours (or already free): ignore
+  bool hi = sa_in_hi(c, p);
   b->used = 0;
   c->heap_used -= b->size;
+  if (hi) c->hi_used -= b->size;
   if (sa_trace())
     fprintf(sa_trace_fh, "f %llu %llx\n", (unsigned long long)++sa_trace_seq,
             (unsigned long long)((uint8_t*)b - c->heap_begin));
-  for (sa_block_t* n = sa_next(c, b); n && !n->used; n = sa_next(c, b)) b->size += n->size;
+  uint8_t* end = hi ? c->hi_end : c->heap_end;
+  for (sa_block_t* n = sa_next(end, b); n && !n->used; n = sa_next(end, b)) b->size += n->size;
 }
 
 static iree_status_t sa_arena_ctl(void* self, iree_allocator_command_t command, const void* params,
@@ -121,7 +155,7 @@ static iree_status_t sa_arena_ctl(void* self, iree_allocator_command_t command, 
         status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                                   "sa arena: out of device memory allocating %llu bytes (%.1f of %.1f MB in use)",
                                   (unsigned long long)n, c->heap_used / 1048576.0,
-                                  (double)(c->heap_end - c->heap_begin) / 1048576.0);
+                                  (double)(c->heap_end - c->heap_begin + (c->hi_end - c->hi_begin)) / 1048576.0);
       } else if (command == IREE_ALLOCATOR_COMMAND_CALLOC) {
         memset(p, 0, n);
       }
@@ -211,14 +245,24 @@ iree_allocator_t sa_context_data_allocator(sa_context_t* context) {
   return a;
 }
 
+// The end of the window holding |p| (NULL: in neither).
+static const uint8_t* sa_window_end(sa_transport_t* t, const uint8_t* p) {
+  if (p >= t->mem && p < t->mem + t->mem_size) return t->mem + t->mem_size;
+  if (t->hi_size) {
+    const uint8_t* h = t->mem + (t->hi_phys - t->mem_phys);
+    if (p >= h && p < h + t->hi_size) return h + t->hi_size;
+  }
+  return NULL;
+}
+
 iree_status_t sa_context_phys(sa_context_t* c, const void* ptr, uint32_t* out_phys) {
   const uint8_t* p = (const uint8_t*)ptr;
   sa_transport_t* t = c->transport;
-  if (p < t->mem || p >= t->mem + t->mem_size) {
+  if (!sa_window_end(t, p)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "sa: buffer %p is not in the device-visible window (%p + %u); "
+                            "sa: buffer %p is not in the device-visible windows (%p + %u, high %#x + %u); "
                             "only buffers of the sa device allocator can be bound",
-                            ptr, t->mem, t->mem_size);
+                            ptr, t->mem, t->mem_size, t->hi_phys, t->hi_size);
   }
   *out_phys = t->mem_phys + (uint32_t)(p - t->mem);
   return iree_ok_status();
@@ -235,7 +279,7 @@ iree_status_t sa_context_core_reachable(sa_context_t* c, const void* ptr, uint64
   IREE_RETURN_IF_ERROR(sa_context_phys(c, ptr, &phys));
   const uint8_t* p = (const uint8_t*)ptr;
   sa_transport_t* t = c->transport;
-  if (length > (uint64_t)(t->mem + t->mem_size - p) || (uint64_t)phys + length > limit) {
+  if (length > (uint64_t)(sa_window_end(t, p) - p) || (uint64_t)phys + length > limit) {
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                             "sa: [%#x, +%llu) is out of the core's reach (below %#llx): the core's loads and "
                             "stores cannot reach the high DDR; such a buffer has to be in the low pool",
@@ -285,6 +329,23 @@ iree_status_t sa_context_get(sa_context_t** out_context) {
   sa_block_t* first = (sa_block_t*)c->heap_begin;
   first->size = (uint64_t)(c->heap_end - c->heap_begin);
   first->used = 0;
+  // the high pool (the transport's second window; SA_HIGH_POOL=0: not used)
+  const char* hp = getenv("SA_HIGH_POOL");
+  if (t->hi_size && !(hp && strcmp(hp, "0") == 0)) {
+    if (!(t->caps & (1u << 30)) || t->hi_phys < 0x80000000u) {
+      return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                              "sa: a high pool at %#x, but the %s unit does not map device address bit 31 to the "
+                              "high DDR (CAPS %#x, bit 30: an overlay built with -hi_ddr 1); SA_HIGH_POOL=0 ignores "
+                              "the pool", t->hi_phys, t->name, t->caps);
+    }
+    c->hi_begin = t->mem + (t->hi_phys - t->mem_phys);
+    c->hi_end = c->hi_begin + (t->hi_size & ~15u);
+    sa_block_t* h = (sa_block_t*)c->hi_begin;
+    h->size = (uint64_t)(c->hi_end - c->hi_begin);
+    h->used = 0;
+    const char* m = getenv("SA_HIGH_MIN");
+    c->hi_min = m && *m ? strtoull(m, NULL, 0) : 4ull << 20;
+  }
 
   // the dispatch list scratch: 64-byte aligned
   c->list_capacity = 32;

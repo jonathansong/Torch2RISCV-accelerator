@@ -1,6 +1,8 @@
 # High DDR addressing: stage D0
 
-Status (2027-01-02): D1 built (§8: the M2a segment and REDUCE ARGMAX, simulated,
+Status (2027-01-02): D2 done (§9: the runtime's two pools; on the board the D1 overlay
+reads and writes the 768 MiB high pool bit-exact, Llama with 768 MB of weights high).
+D1 built (§8: the M2a segment and REDUCE ARGMAX, simulated,
 an overlay with no more area; on the board bit-exact and as fast as v3.1's with five
 bundles, §8.5). D0-B done on the sim (§2–§4). It gives a Go: no parameter
 splitting is needed. The address audit is in §5. D0-C done (§6). D0-A (a second
@@ -444,10 +446,87 @@ and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
 - **Logs**: each bundle's `results/` (overlay `..._hi_am_pcpi_rp`), the summary
   `build/d1/regress.txt`.
 
-## 9. Next
+## 9. D2: the runtime's two pools
 
-- D2: the two-pool arena in the runtime (`udmabuf1` as a second region, the size
-  rule of §4, `ctl:*` always low), then the PL's reads and writes of the high pool on
-  the board.
+### 9.1 Design
+
+- **One span.** The transport maps the low window and the high window into one
+  reserved range of the process: the high window at `mem + (DVA - mem_phys)`, the
+  gap between them not mapped. So every `mem + (phys - mem_phys)` in the runtime
+  (the rvsched emulation, R5, the sim's core calls) serves both pools unchanged.
+  The transport gains `hi_phys` / `hi_size`. `sa_context_phys` accepts either
+  window, and `sa_context_core_reachable` bounds the length by the window.
+- **The arena.** It has two first-fit lists, with used and peak bytes for each.
+  The placement follows §4:
+  - an untagged (IREE) allocation of at least `SA_HIGH_MIN` bytes (default 4 MiB:
+    the weights, the KV cache) goes high first;
+  - everything else goes low first;
+  - the runtime's own buffers (tagged `ctl:*`, templates, the core's code) only
+    ever go low;
+  - an untagged small allocation spills high only when the low pool is full. D0-C's
+    check then refuses a binding the core's code reads.
+- **Refusal.** The context refuses a high pool when the unit lacks CAPS bit 30
+  (`SA_HIGH_POOL=0` ignores the pool).
+- **The board** (`sa_transport_board.c`): `SA_BOARD_MEM_HI=<phys>:<bytes>` and
+  `SA_BOARD_MEM_HI_DEV=/dev/udmabuf1`, physical `[0x8_0000_0000, 0x8_8000_0000)`,
+  DVA `0x8000_0000 + offset`. It needs `SA_BOARD_MEM_DEV` for the low window.
+  `board_launcher.py` passes the whole `udmabuf1` with `SA_BOARD_HIGH=1`.
+- **The sim.** `sa_sim_server.py --hi-mb N` uses one sparse file for the low window,
+  the gap and N MB at `0x8000_0000`. HELLO carries the second window, and the
+  functional simulator refuses an access in the gap. The sim transport reports CAPS
+  bits 30 and 31.
+- `sa-llm-run` prints both pools' peaks.
+
+### 9.2 On the sim
+
+| Run | Result |
+|---|---|
+| SmolLM2 (`smollm2c_v31`), `--hi-mb 512` | high pool peak 49.6 MB (the allocations of 4 MiB and more); logits byte-equal with the low-only run (983,040 bytes) |
+| the same, `SA_HIGH_MIN=1` (every IREE allocation high first) | high pool peak 153.9 of 155.6 MB; logits byte-equal |
+| 2-layer Granite recompiled after D0-C (`build/moe/granite/l2_d0c`, the Top-k as the core's code, rv_only), `--hi-mb 256` | high pool peak 144.0 MB; logits byte-equal with the low-only run |
+| the same, `SA_HIGH_MIN=1` | refused by the loader: a binding of the core's code at `0x89754c00` is out of the core's reach |
+
+### 9.3 On the board (2027-01-02, the D1 overlay, the 768 MiB `udmabuf1`)
+
+- **Setup.** The `_d1` bundle copies of §8.5 got the new aarch64 `sa-llm-run` and
+  `board_launcher.py`. Each ran `llm` three times: without the pool, with
+  `SA_BOARD_HIGH=1`, and with `SA_BOARD_HIGH=1 SA_HIGH_MIN=1`.
+- **Results**, all bit-exact against the simulator:
+
+| Bundle | no pool | high pool | everything high first |
+|---|---|---|---|
+| SmolLM2 | PASS 17/17; 721.5 / 28.1 ms | PASS 17/17; 721.7 / 28.0 ms | PASS 17/17; 714.3 / 27.3 ms |
+| Qwen3-0.6B | PASS 17/17; 1935.8 / 80.5 ms | PASS 17/17; 1933.5 / 80.6 ms | PASS 17/17; 1927.1 / 79.9 ms |
+| Llama-3.2-1B | PASS 17/17; 2919.0 / 120.1 ms | PASS 17/17; 2918.1 / 120.1 ms | PASS 17/17; 2914.6 / 119.7 ms |
+| Gemma-3-270M | PASS 17/17; 655.2 / 37.2 ms | PASS 17/17; 655.1 / 37.2 ms | PASS 17/17; 650.8 / 36.8 ms |
+| Granite MoE prefill (`moe_g5_p16`) | PASS 5/5; 1216.2 / 56.5 ms | PASS 5/5; 1214.1 / 56.6 ms | fails: LD shape error in decode (below) |
+
+- **The high pool's share.** Llama's allocation trace on the board: with the pool
+  the high pool is full (peak 767.5 MB, the low one 452 MB). So the GEMV reads
+  768 MB of weights over the four ports from the high DDR, bit-exact and at the same
+  speed.
+- **Everything high.** This puts the KV cache and the transients high too, so the
+  STs write the high DDR. It runs up to 1% faster; the reason was not looked into.
+- **Refused without CAPS bit 30.** A SmolLM2 copy on v3.1's overlay with
+  `SA_BOARD_HIGH=1` is refused at open: the unit does not map DVA bit 31
+  (CAPS bit 30).
+- **Granite, everything high.** The bundle was compiled at `bdc440b`, before D0-C,
+  so its exports carry no core-access mask (0: unknown, not checked). With
+  `SA_HIGH_MIN=1` a decode transient that the Top-k code on the core reads landed
+  high (DVA `0xAFFD9E40`). There the core's loads reach its own register window
+  instead, the expert numbers come out wrong, and a later LD fails its shape check.
+  The sim shows the same model recompiled with masks being refused cleanly (§9.2).
+  With the default threshold the transients stay low, and the old bundle passes.
+  Bundles compiled before D0-C should keep the default.
+- **Logs**: `build/d2/board/`, the bundles' `results/`, and the traces in
+  `build/d2/`.
+
+## 10. Next
+
+- D3: Qwen3-1.7B W8A8 (export, compile, about 1769 MiB over both pools, §4), on
+  the sim, then on the board with `SA_BOARD_HIGH=1`.
+- The Granite bundle recompiled with the current compiler (masks), to see the
+  refusal on the board as on the sim.
+- REDUCE ARGMAX in the compiler and `rt_fw` (plan B's argmax).
 - A board run of the same traces (`SA_ALLOC_TRACE` with the aarch64 `sa-llm-run`)
   once the board is reachable. It should match §2.

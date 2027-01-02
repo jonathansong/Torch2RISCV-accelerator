@@ -4,7 +4,9 @@
 // default /tmp/sa_sim.sock). The server's shared-memory file is the device's
 // DDR window; this process maps the same file, so buffers written here are
 // what the functional simulator reads, and its results appear here.
-//   <- HELLO <D> <shm path> <physical base> <bytes>
+//   <- HELLO <D> <shm path> <physical base> <bytes> [<high base> <high bytes>]
+//      (the high pool, docs/ddr_addressing_d0.md §9: the same file holds both windows and
+//      the gap between them, mapped whole, so mem + (phys - mem_phys) serves either)
 //   -> RUN <list physical address> [<dispatch name>]  (single-dispatch lists: the export)
 //   <- DONE <status> <cycles> <descriptors> <end value>
 #include <fcntl.h>
@@ -194,7 +196,7 @@ static void sa_sim_close(sa_transport_t* t) {
   sa_sim_t* s = (sa_sim_t*)t->impl;
   if (write(s->fd, "QUIT\n", 5) != 5) { /* the server may be gone */ }
   close(s->fd);
-  munmap(t->mem, t->mem_size);
+  munmap(t->mem, t->hi_size ? (size_t)(t->hi_phys + t->hi_size - t->mem_phys) : t->mem_size);
 }
 
 iree_status_t sa_transport_sim_open(iree_allocator_t host_allocator, sa_transport_t** out) {
@@ -217,24 +219,32 @@ iree_status_t sa_transport_sim_open(iree_allocator_t host_allocator, sa_transpor
   s = (sa_sim_t*)(t + 1);
   s->fd = fd;
   char line[512], shm[400];
-  unsigned d = 0, base = 0, size = 0;
+  unsigned d = 0, base = 0, size = 0, hi_base = 0, hi_size = 0;
   IREE_RETURN_IF_ERROR(sa_sim_readline(s, line, sizeof(line)));
-  if (sscanf(line, "HELLO %u %399s %u %u", &d, shm, &base, &size) != 4) {
+  int nf = sscanf(line, "HELLO %u %399s %u %u %u %u", &d, shm, &base, &size, &hi_base, &hi_size);
+  if (nf == 6 && (hi_base < base + size || (uint64_t)hi_base + hi_size > 0x100000000ull)) nf = 0;
+  if (nf != 4 && nf != 6) {
     return iree_make_status(IREE_STATUS_DATA_LOSS, "sa sim: unexpected greeting '%s'", line);
   }
+  uint64_t span = nf == 6 && hi_size ? (uint64_t)hi_base + hi_size - base : size;
   int mfd = open(shm, O_RDWR);
-  void* mem = mfd >= 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0) : MAP_FAILED;
+  void* mem = mfd >= 0 ? mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0) : MAP_FAILED;
   if (mfd >= 0) close(mfd);
   if (mem == MAP_FAILED) return iree_make_status(IREE_STATUS_UNAVAILABLE, "sa sim: cannot map %s", shm);
   t->name = "sim";
   t->mem = (uint8_t*)mem;
   t->mem_phys = base;
   t->mem_size = size;
+  if (nf == 6 && hi_size) {
+    t->hi_phys = hi_base;
+    t->hi_size = hi_size;
+  }
   t->heap_offset = 0;
   t->d = d;
   t->fw_version = 8;      // (the schedule emulation is firmware/include/rvsched.h as it is: RVS_T_ROWS)
   // the functional simulator has it all; SA_SIM_CAPS=<CAPS> stands in for another unit (tests)
-  t->caps = (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
+  t->caps = (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29) |
+            (1u << 30) | (1u << 31);   // (30: the high DDR segment, 31: REDUCE ARGMAX)
   const char* caps = getenv("SA_SIM_CAPS");
   if (caps) t->caps = (uint32_t)strtoul(caps, NULL, 0);
   t->run = sa_sim_run;

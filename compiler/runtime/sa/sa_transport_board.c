@@ -28,6 +28,13 @@
 //       O_SYNC: a non-cached mapping), its physical address from sysfs.
 //   SA_BOARD_MBOX=<physical address>          the mailbox (BRAM + 0x1F00)
 //   SA_BOARD_RING=<entries>  SA_BOARD_D=<array size>
+//   SA_BOARD_MEM_HI=<physical address>:<bytes>  optional: the high pool
+//       (docs/ddr_addressing_d0.md §9, D2), a u-dma-buf in the high DDR
+//       [0x8_0000_0000, 0x8_8000_0000), mapped from SA_BOARD_MEM_HI_DEV (/dev/udmabuf1).
+//       Its device address is 0x8000_0000 + (physical - 0x8_0000_0000): the unit
+//       maps DVA bit 31 there (overlays -hi_ddr 1, CAPS bit 30; the context refuses
+//       the pool on another unit). Both windows are mapped into one reserved span,
+//       the high one at mem + (DVA - mem_phys); it needs SA_BOARD_MEM_DEV.
 //   SA_BOARD_LMEM=<ARM physical address>:<bytes>:<core address>   optional: the
 //       core's local memory (overlays _lm<KiB>, docs/local_memory_t1.md), mapped
 //       through /dev/mem (a PL window, not RAM); the loader places the
@@ -89,6 +96,7 @@ static struct {
   void* mem;
   uint32_t mem_phys, mem_size, ring_entries, d;
   void* mailbox;
+  uint32_t hi_phys, hi_size;       // the high pool (device address, bytes; 0: none)
 } sa_board_attached;
 
 void sa_board_attach(void* mem, uint32_t mem_phys, uint32_t mem_size, void* mailbox, uint32_t ring_entries,
@@ -259,6 +267,15 @@ static void* sa_file_map(const char* path, uint64_t size) {
   return p == MAP_FAILED ? NULL : p;
 }
 
+// Maps [0, size) of a device file at |at| (MAP_FIXED, inside a reserved span); 0 on failure.
+static int sa_file_map_at(const char* path, uint64_t size, void* at) {
+  int fd = open(path, O_RDWR | O_SYNC);
+  if (fd < 0) return 0;
+  void* p = mmap(at, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+  close(fd);
+  return p == at;
+}
+
 // A whole unsigned number (decimal, 0x hex, 0 octal) into 64 bits; *end: the
 // first character after it (NULL: nothing may follow). Returns 0 on failure.
 static int sa_parse_u64(const char* s, uint64_t* out, const char** end) {
@@ -307,7 +324,35 @@ static iree_status_t sa_board_attach_from_env(void) {
                             (unsigned long long)mbox_phys, (unsigned long long)ring, (unsigned long long)d);
   }
   const char* memdev = getenv("SA_BOARD_MEM_DEV");
-  void* m = memdev && *memdev ? sa_file_map(memdev, size) : sa_devmem_map(phys, size);
+  const char* hi = getenv("SA_BOARD_MEM_HI");
+  void* m = NULL;
+  uint64_t hi_phys = 0, hi_size = 0;
+  if (hi && *hi) {
+    // the high pool: [0x8_0000_0000, 0x8_8000_0000), device address 0x8000_0000 + offset
+    const char* hdev = getenv("SA_BOARD_MEM_HI_DEV");
+    const char* c2 = NULL;
+    uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    if (!sa_parse_u64(hi, &hi_phys, &c2) || *c2 != ':' || !sa_parse_u64(c2 + 1, &hi_size, NULL) || hi_size == 0 ||
+        hi_phys < 0x800000000ull || hi_size > 0x880000000ull - hi_phys || ((hi_phys | hi_size) & (page - 1)) ||
+        !hdev || !*hdev || !memdev || !*memdev || (phys & (page - 1))) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "sa board: SA_BOARD_MEM_HI=<phys>:<bytes> (page-aligned, in [0x800000000, 0x880000000)) "
+                              "needs SA_BOARD_MEM_HI_DEV and SA_BOARD_MEM_DEV (got '%s')", hi);
+    }
+    uint64_t dva = 0x80000000ull + (hi_phys - 0x800000000ull);
+    uint64_t span = dva + hi_size - phys;         // low window, gap (not mapped), high window
+    void* r = mmap(NULL, (size_t)span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (r == MAP_FAILED || !sa_file_map_at(memdev, size, r) ||
+        !sa_file_map_at(hdev, hi_size, (uint8_t*)r + (dva - phys))) {
+      if (r != MAP_FAILED) munmap(r, (size_t)span);
+      return iree_make_status(IREE_STATUS_PERMISSION_DENIED, "sa board: cannot map %s and %s into one span (root?)",
+                              memdev, hdev);
+    }
+    m = r;
+    hi_phys = dva;
+  } else {
+    m = memdev && *memdev ? sa_file_map(memdev, size) : sa_devmem_map(phys, size);
+  }
   // the mailbox and the perf area below it (SA_PROFILE_PERF)
   void* b = sa_devmem_map(mbox_phys - SA_PERF_AREA_BELOW_MBOX, 0x100 + SA_PERF_AREA_BELOW_MBOX);
   if (b) b = (uint8_t*)b + SA_PERF_AREA_BELOW_MBOX;
@@ -319,6 +364,8 @@ static iree_status_t sa_board_attach_from_env(void) {
                             (unsigned long long)mbox_phys);
   }
   sa_board_attach(m, (uint32_t)phys, (uint32_t)size, b, (uint32_t)ring, (uint32_t)d);
+  sa_board_attached.hi_phys = (uint32_t)hi_phys;
+  sa_board_attached.hi_size = (uint32_t)hi_size;
   return iree_ok_status();
 }
 
@@ -354,6 +401,8 @@ iree_status_t sa_transport_board_open(iree_allocator_t host_allocator, sa_transp
   t->mem = (uint8_t*)sa_board_attached.mem;
   t->mem_phys = sa_board_attached.mem_phys;
   t->mem_size = sa_board_attached.mem_size;
+  t->hi_phys = sa_board_attached.hi_phys;
+  t->hi_size = sa_board_attached.hi_size;
   t->heap_offset = SA_BOARD_HEAP_OFFSET;
   t->d = sa_board_attached.d;
   t->caps = mbox_rd(b, MBOX_FW_VERSION) >= 2 ? mbox_rd(b, MBOX_FW_CAPS) : 0;   // (older rt_fw: unknown)

@@ -39,6 +39,11 @@ struct sa_transport_t {
   uint32_t mem_phys;      // its physical (device) address
   uint32_t mem_size;
   uint32_t heap_offset;   // first byte the arena may use (after transport-private data)
+  // The high pool (docs/ddr_addressing_d0.md §9, D2): device addresses [hi_phys, hi_phys + hi_size),
+  // hi_phys >= 0x8000_0000 (the unit maps DVA bit 31 to the high DDR, CAPS bit 30). Mapped at
+  // mem + (hi_phys - mem_phys), so one offset turns any device address into a pointer; the gap
+  // between the windows is not mapped. hi_size 0: none.
+  uint32_t hi_phys, hi_size;
   uint32_t d;             // array size of the device
   uint32_t caps;          // the unit's CAPS register (0: unknown, executables' required CAPS not checked)
   uint32_t fw_version;    // the core firmware's RT_VERSION (firmware/include/mailbox.h; the sim: the current one)
@@ -106,9 +111,13 @@ void sa_record_free(sa_record_t* r);
 typedef struct sa_context_t {
   sa_transport_t* transport;
   iree_slim_mutex_t mutex;         // the arena and the list scratch
-  uint8_t* heap_begin;
+  uint8_t* heap_begin;             // the low pool's arena
   uint8_t* heap_end;
-  uint64_t heap_used, heap_peak;   // arena bytes in use (with block headers), its maximum
+  uint64_t heap_used, heap_peak;   // arena bytes in use (with block headers), its maximum: both pools
+  uint8_t* hi_begin;               // the high pool's arena (NULL: none)
+  uint8_t* hi_end;
+  uint64_t hi_used, hi_peak;       // its bytes in use, maximum
+  uint64_t hi_min;                 // allocations of at least this many bytes go high first (SA_HIGH_MIN)
   uint64_t* list;                  // scratch for dispatch lists (64-byte aligned)
   uint32_t list_phys;
   uint32_t list_capacity;          // descriptors
@@ -143,7 +152,7 @@ iree_status_t sa_context_get(sa_context_t** out_context);
 // iree_allocator_t over the arena (MALLOC / CALLOC / REALLOC / FREE).
 iree_allocator_t sa_context_data_allocator(sa_context_t* context);
 
-// Physical address of |ptr| inside the device-visible window.
+// Physical address of |ptr| inside the device-visible windows (the low pool or the high one).
 iree_status_t sa_context_phys(sa_context_t* context, const void* ptr, uint32_t* out_phys);
 
 // OK when the core's own loads and stores can reach [ptr, ptr + length): the
