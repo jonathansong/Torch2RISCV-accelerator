@@ -68,18 +68,24 @@ def main():
         w0[s:s + n1m] = v
     size = hi["size"] if not args.mb else min(hi["size"], args.mb << 20)
     m1, w1 = mapped("udmabuf1", size)
-    idx = np.arange(len(w1), dtype=np.uint64)
-    for k, pat in enumerate((idx * np.uint64(0x9E3779B97F4A7C15) ^ np.uint64(0x5555AAAA5555AAAA),
-                             ~(idx * np.uint64(0x9E3779B97F4A7C15)))):
-        w1[:] = pat
-        bad = int(np.count_nonzero(w1 != pat))
+    chunk = (64 << 20) // 8                     # (64 MiB at a time: the board has little memory left)
+
+    def pattern(k, a, b):
+        idx = np.arange(a, b, dtype=np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+        return idx ^ np.uint64(0x5555AAAA5555AAAA) if k == 0 else ~idx
+
+    for k in range(2):
+        for a in range(0, len(w1), chunk):       # all written first, then all read back
+            w1[a:a + chunk] = pattern(k, a, min(a + chunk, len(w1)))
+        bad = sum(int(np.count_nonzero(w1[a:a + chunk] != pattern(k, a, min(a + chunk, len(w1)))))
+                  for a in range(0, len(w1), chunk))
         print(f"udmabuf1 pattern {k}: {size >> 20} MiB written and read back, {bad} words differ")
         ok &= bad == 0
         for s, v in zip(spots, sig):
             if not np.array_equal(w0[s:s + n1m], v):
                 print(f"FAIL: udmabuf0's signature at word {s} changed after the high writes")
                 ok = False
-    del w0, w1, idx
+    del w0, w1
     m0.close()
     m1.close()
     print(f"MemAvailable {mem_available()} MB")

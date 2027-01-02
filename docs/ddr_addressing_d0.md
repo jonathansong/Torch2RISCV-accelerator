@@ -2,7 +2,8 @@
 
 Status (2027-01-02): D0-B done on the sim (§2–§4). It gives a Go: no parameter
 splitting is needed. The address audit is in §5. D0-C done (§6). D0-A (a second
-u-dma-buf pool in the high DDR, §7) passes at 256 MiB on the board; 768 MiB is next.
+u-dma-buf pool in the high DDR, §7) passes on the board at 256 and 768 MiB; the
+768 MiB pool stays installed.
 
 This file records the measurements behind stage D0 of the high DDR plan.
 The plan itself (v1.2, 2026-12-30) is not in the repository. In short:
@@ -302,13 +303,35 @@ pool.
   steps. MemAvailable min 1378 MB during the run, about 240 MB below the run without
   the pool. Logs: `build/d0a/256/`.
 
-The PL does not reach the new pool until the M2a overlay (D1 / D2). This is the CPU
-side only.
+### 7.4 768 MiB at `0x8_0000_0000` (installed)
+
+| Check | Result |
+|---|---|
+| Boot | pool and `udmabuf1` at `0x8_0000_0000`, 805306368 bytes; the low pool unchanged |
+| MemAvailable, idle | 971 MB (1781 without the pool) |
+| CPU check | both patterns over all 768 MiB, 0 words different; the low pool's signature unchanged. The script now works 64 MiB at a time: a whole-pool pattern would not fit in the memory left |
+| Granite's prefill bundle (`llm`) | PASS, bit-exact in 5 / 5 steps; MemAvailable min 860 MB |
+| llama.cpp on the board, Llama-3.2-1B (`board_llama_sa.sh llama`, `BUNDLE_TAG=v31`) | the L tests PASS (699 s); MemAvailable min 759 MB, RSS of `llama-server`, `sa-llm-run` and `python3` at most 273 MB |
+
+vLLM runs on the host; the board then runs only `sa-llm-server`, which is smaller
+than llama.cpp's server. So 768 MiB leaves Linux at least about 750 MB in every
+use measured. Logs: `build/d0a/768/`.
+
+D0-A is a Go at 768 MiB, the plan's first target. With §4's layout, Qwen3-1.7B
+needs about 288 MiB high for one slot and 400 MiB for two, so 768 MiB leaves room
+for a larger KV cache or for Qwen2.5-1.5B's margin. 1024 MiB would leave Linux
+about 500 MB and is not needed.
+
+The PL does not reach the new pool until the M2a overlay (D1 / D2). These checks
+are the CPU side only.
 
 ## 8. Next
 
-- D0-A at 768 MiB (the plan's first target; DTB ready on the board in `~/d0a/768`),
-  then the serving path's memory (vLLM's Python) with the pool in place. Each size
-  is a DTB change and a reboot.
+- D1: the M2a RTL (the segment translation at the four masters' outputs, 40-bit
+  AXI addresses, `HPx_DDR_HIGH` in the block design, a capability bit). It needs a
+  Vivado build.
+- D2: the two-pool arena in the runtime (`udmabuf1` as a second region, the size
+  rule of §4, `ctl:*` always low), then the PL's reads and writes of the high pool on
+  the board.
 - A board run of the same traces (`SA_ALLOC_TRACE` with the aarch64 `sa-llm-run`)
   once the board is reachable. It should match §2.
