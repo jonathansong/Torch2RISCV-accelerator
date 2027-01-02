@@ -122,5 +122,5 @@ PicoRV32 control core). Start with `README.md`, then
   `SA_ALLOC_TRACE=<file>`, `compiler/tests/alloc_trace.py`); D0-C done (the bindings the core's
   RISC-V code accesses, ext word 28, checked by the loader; `SA_CORE_LIMIT` tests it); D0-A done: on the board a 768 MiB high pool
   (`udmabuf1` at 0x8_0000_0000, `accel_mem_high_dtb.sh`; Linux keeps >= 750 MB available; the previous DTB is
-  `/boot/firmware/user-override.dtb.pre-d0a`); each pool size is a DTB change and a reboot: ask first.
+  `/boot/firmware/user-override.dtb.pre-d0a`); each pool size is a DTB change and a reboot: ask first. D1 built: overlay `..._lm128_hi_am_pcpi_rp` (`-hi_ddr 1`: DVA bit 31 -> 0x8_0000_0000, CAPS bit 30; `-argmax 1`: fp VE REDUCE 3 ARGMAX, CAPS bit 31; `make testd1`), not yet on the board; next D2 (the runtime's two pools).
 - Next: `docs/future_work.md` §5 (CI, codegen report and what-if, MoE items, device argmax / Top-k, MoE prefill, FP16 GEMV; W4A8 is not planned).

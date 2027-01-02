@@ -1,6 +1,7 @@
 # High DDR addressing: stage D0
 
-Status (2027-01-02): D0-B done on the sim (§2–§4). It gives a Go: no parameter
+Status (2027-01-02): D1 built (§8: the M2a segment and REDUCE ARGMAX, simulated,
+an overlay with no more area; not yet on the board). D0-B done on the sim (§2–§4). It gives a Go: no parameter
 splitting is needed. The address audit is in §5. D0-C done (§6). D0-A (a second
 u-dma-buf pool in the high DDR, §7) passes on the board at 256 and 768 MiB; the
 768 MiB pool stays installed.
@@ -325,11 +326,97 @@ about 500 MB and is not needed.
 The PL does not reach the new pool until the M2a overlay (D1 / D2). These checks
 are the CPU side only.
 
-## 8. Next
+## 8. D1: the M2a RTL and an index-carrying max
 
-- D1: the M2a RTL (the segment translation at the four masters' outputs, 40-bit
-  AXI addresses, `HPx_DDR_HIGH` in the block design, a capability bit). It needs a
-  Vivado build.
+The next overlay carries two small RTL items, chosen by an area estimate against
+the v3.1 overlay (105,597 LUTs, 90.2%; 99.86% of the CLBs; about 108k LUTs is where
+this device stops placing): M2a, and an index-carrying max reduction in the fp VE
+(the core's argmax scan, `riscv_backend_design.md` §7.1 and §7.3). H2, pipelined LD
+and a page table did not fit beside them or are not needed yet.
+
+### 8.1 M2a
+
+- **RTL** (`sa_unit` parameter `MAW`, 32 by default). With `MAW = 40` the four
+  DMA ports' addresses are mapped at the pins, after the clock crossing:
+  DVA bit 31 set → `0x8_0000_0000 + DVA[30:0]`, else the DVA itself. This is
+  wiring only. LD and ST split bursts at 4 KiB, so no burst crosses bit 31. The
+  descriptor fetch and LDPARAM go out on m0 and are mapped the same way.
+- **CAPS bit 30** says the unit has the segment.
+- **Block design** (`build_bitstream.sh -hi_ddr 1`, suffix `_hi`): m0–m3 also get
+  `HPx_DDR_HIGH` at `0x8_0000_0000` (2 GiB). PicoRV32 keeps only the low 2 GB.
+  `-bd_only` shows the map: `HP1/HP3/HP2/HP0_DDR_LOW` at 0 and `_DDR_HIGH` at
+  `0x08_0000_0000`, each 2 GiB.
+- **Simulation** (`tb_sa_unit` `MAW` / `HI`, `make testd1`):
+  - the memory slave maps every burst's PA back to a DVA and counts any wrong
+    high bit;
+  - with `HI = 1` the whole test memory sits at DVA `0x9000_0000` (PA
+    `0x8_1000_0000`), so all the unit's tests (LD, ST, GEMV over four ports,
+    descriptors, PCPI) run on the high path;
+  - the board's configuration (D = 16, GEMV = 2, four ports behind `sa_axi_cdc`,
+    MR = 2) passes at `MAW = 40`, low and high;
+  - a wrong mapping (bit 34 for bit 35) fails, as a check of the check.
+
+### 8.2 REDUCE ARGMAX
+
+- **The operation** (`sa_vefp` / `sa_sched` parameter `ARGMAX`, CAPS bit 31,
+  `-argmax 1`, suffix `_am`): REDUCE = 3, the MAX reduction with each value
+  carrying its element number in the row. The number is `(g mod ROWLEN) * D + l`,
+  as the VALID mask counts.
+- **The row's output word**: lane 0 holds the maximum (the same bits as MAX);
+  lanes 1.. hold the number of its first occurrence (uint32). The order is
+  numpy's argmax over the masked row: a NaN above every number, and ties (+-0, two
+  NaNs) go to the lower number.
+- **Hardware.** Each reduction accumulator gets a 20-bit number (ROWLEN < 2^16
+  groups), plus a counter of the row's groups. Along a lane the accumulator's
+  number is always the lower one, so a strictly larger value replaces it. The
+  lane tree also compares the numbers on ties. Both the sequenced and the batched
+  modes have it.
+- **Functional simulator**: `llm/sa_funcsim.py` `RED_ARGMAX`. It matches numpy's
+  argmax in 200 random rows with NaN and +-0.
+- **Simulation** (`gen_vefp_cases.py --argmax`: nine cases, among them I8 inputs
+  with many ties across lanes, VALID and one-group rows): it passes at D = 8 / 16,
+  NB = 0 / 6 / 16 and FL = D. A reversed tie rule fails 4 of them.
+- **Use.** Plan B's block-max dispatch plus the core's scan (1.3–2.5 ms per step
+  and row, §7.1 of the RISC-V backend) becomes one reduction and one word read.
+  The compiler and `rt_fw` do not use it yet.
+
+### 8.3 Area
+
+Out of context, `sa_unit` with the board's parameters (synth + opt, no place):
+
+| | LUTs | FFs | BRAM | DSP |
+|---|---:|---:|---:|---:|
+| v3.1 RTL | 103,885 | 66,431 | 136 | 606 |
+| `MAW = 40`, `ARGMAX = 1` | 103,622 | 66,783 | 136 | 606 |
+
+The LUT difference (−263) is synthesis noise. ARGMAX adds about 350 flip-flops:
+the 16 numbers and the counter. The selection reuses the comparisons fmax already
+makes. The estimate had been 0.6–1.1k LUTs.
+
+### 8.4 The overlay
+
+`build_bitstream.sh ... -pico_native 1 -pico_lmem 128 -hi_ddr 1 -argmax 1 -tag pcpi_rp`
+(commit `b62bc90`): `d16_100mhz_w128_p6_gemv2_mr2_np4_m3hp0_rvhpc1_hp250_pn_lm128_hi_am_pcpi_rp`,
+`picorv32.bit` `94e326e7fcbc2627`.
+
+| | v3.1 (`..._lm128_pcpi_rp`) | D1 (`..._lm128_hi_am_pcpi_rp`) |
+|---|---:|---:|
+| LUTs | 105,597 (90.2%) | 105,425 (90.0%) |
+| Flip-flops | 70,394 | 70,837 |
+| CLBs | 99.86% | 99.59% |
+| BRAM / URAM / DSP | 138 / 8 / 606 | 138 / 8 / 606 |
+| Setup WNS / hold WHS | +0.123 / +0.010 ns | +0.289 / +0.010 ns |
+
+- `report_cdc` has no critical.
+- The `.hwh` maps `m0`–`m3` to both `HPx_DDR_LOW` and `HPx_DDR_HIGH`
+  (`0x8_0000_0000`–`0x8_7FFF_FFFF`), with 40-bit addresses.
+- The overlay takes no more area and closes with more slack. It has not run on the
+  board yet.
+- With both parameters off, the RTL is the v3.1 one: the segment and the index
+  only change what the new DVAs (bit 31) and REDUCE 3 do.
+
+## 9. Next
+
 - D2: the two-pool arena in the runtime (`udmabuf1` as a second region, the size
   rule of §4, `ctl:*` always low), then the PL's reads and writes of the high pool on
   the board.
