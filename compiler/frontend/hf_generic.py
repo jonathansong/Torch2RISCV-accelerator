@@ -79,6 +79,28 @@ K_PACKED_ENV = os.environ.get("SA_K_PACKED", "auto")
 # docs/two_sequence_serving_design.md §3.1); SA_ROW_VALID=0: one valid, the
 # longest row's, for all (the form before 2026-12-30)
 ROW_VALID = os.environ.get("SA_ROW_VALID", "1") != "0"
+# SA_ARGMAX_BLOCKS=B (docs/device_argmax_design.md §3.2): the decode functions also
+# return, per block of B logits, the maximum and the index of its first occurrence
+# in the block (f32 [.., NB], i32 [.., NB]; the last block padded with -inf), for a
+# greedy caller that then reads NB pairs instead of the logits row. 0: off
+ARGMAX_BLOCKS = int(os.environ.get("SA_ARGMAX_BLOCKS", "0") or 0)
+if ARGMAX_BLOCKS % 16:
+    raise ValueError(f"SA_ARGMAX_BLOCKS={ARGMAX_BLOCKS}: a multiple of 16 (the array size)")
+
+
+def argmax_blocks(logits, B):
+    """(block maxima, their first indices within the block) over the last dimension"""
+    V = logits.shape[-1]
+    x = torch.nn.functional.pad(logits, (0, (-V) % B), value=float("-inf"))
+    bmax, bidx = x.reshape(*logits.shape[:-1], -1, B).max(dim=-1)
+    return bmax, bidx.to(torch.int32)
+
+
+def argmax_combine(bmax, bidx, B):
+    """the token from argmax_blocks's outputs (numpy arrays over the last
+    dimension): the first block holding the largest maximum, as argmax(logits)"""
+    b = np.argmax(bmax, axis=-1)
+    return b * B + np.take_along_axis(bidx, b[..., None], axis=-1)[..., 0]
 
 
 def k_packed_auto(slots, max_len):
@@ -1218,7 +1240,8 @@ class _Fn(torch.nn.Module):
         cache.slot = self.slot
         try:
             if self.kind == "main":
-                return self.w(input_ids, position_ids)
+                out = self.w(input_ids, position_ids)
+                return (out, *argmax_blocks(out, ARGMAX_BLOCKS)) if ARGMAX_BLOCKS else out
             if self.kind.startswith("decode"):
                 # (each row masked by its own position, attending over its own
                 # valid_s's length; without valid_1, valid's for every row)
@@ -1226,7 +1249,8 @@ class _Fn(torch.nn.Module):
                 if valid_1 is not None:
                     rv = [valid, valid_1, valid_2, valid_3][:input_ids.shape[1]]
                     cache.row_T = [v.shape[0] for v in rv]
-                return self.w.prefill(input_ids, position_ids, logits="all")
+                out = self.w.prefill(input_ids, position_ids, logits="all")
+                return (out, *argmax_blocks(out, ARGMAX_BLOCKS)) if ARGMAX_BLOCKS else out
             return self.w.prefill(input_ids, position_ids,
                                   logits={"prefill": True, "prefill_all": "all"}.get(self.kind, False))
         finally:

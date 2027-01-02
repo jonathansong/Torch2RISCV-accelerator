@@ -193,7 +193,7 @@ LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on i
 | Stage | Work | Check |
 |---|---|---|
 | A0 | the measurement of §1 | done 2027-01-03 (`132c786`) |
-| A1 | export: `--argmax-blocks B`, the two outputs on the decode functions | the torch reference: combine equals `argmax(logits)` on the test prompts, and on rows with ties and padded blocks |
+| A1 | export: `SA_ARGMAX_BLOCKS=B`, the two outputs on the decode functions (done 2027-01-03, §6) | the torch reference: combine equals `argmax(logits)` on the test prompts, and on rows with ties and padded blocks |
 | A2 | compiler C1: the two-result argmax reduction, target attribute `argmax`, CAPS bit 31 in the header and the loader | lit; golden unchanged with the flag off; `dispatch_check.py` on the new dispatch against the simulator; a module with the flag on the sim, logits byte-equal with the flag off |
 | A3 | compiler C2: the reduction in lm_head's dispatch (fusion or a region former), the chunk constraint | lit; `dispatch_check.py`; device cycles of lm_head with and without it (sim trace, then the board) |
 | A4 | engine `sa_llm_eval_greedy`, `sa-llm-run`'s greedy loop | E tests on the sim; board: tokens equal to the logits path for the six bundles of §1, the step time with the read-back gone |
@@ -211,8 +211,40 @@ LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on i
 
 - **The copies.** Which copy form splits lane 0 and lane 1 of the row words into
   `bmax` and `bidx` with the current store paths (§3.3).
-- **Dispatch formation.** Whether IREE forms lm_head and the block reduction into
-  one dispatch (decides A3's work).
+- ~~**Dispatch formation.**~~ Answered in A1 (§6): IREE does not keep lm_head
+  whole. A3 needs the region former.
 - **The index type.** The hardware number is a 20-bit integer in a 32-bit lane.
   `bidx` is `i32`, so the lane's bits are stored as they are, and the export
   casts torch's `int64` indices.
+
+## 6. A1: the export (2027-01-03)
+
+**The export.**
+- `SA_ARGMAX_BLOCKS=B` (a multiple of 16; 0, the default, off) in `hf_generic.py`.
+- `main` and `decodeS` return `(logits, bmax, bidx)`, computed by
+  `argmax_blocks()`. The engine reads output 0 as before.
+- `argmax_combine()` is the host's combine. `compiler/tests/test_argmax_blocks.py`
+  checks it equal to `argmax` in 144 cases. These are vocabularies 16 to 262144
+  (49155 with a padded block), B of 16, 128 and 512, ties across and inside blocks,
+  ±0, and values near -FLT_MAX.
+
+**What IREE makes of it.** A 2-layer SmolLM2 at B = 128
+(`build/argmax/smollm2_l2`):
+- **The split.** Dispatch formation splits lm_head:
+  - `matvec_like_3072x16x576_i8xi8xi32` now stores the int32 accumulators;
+  - a new `reduction_384x128_f32xf32xi64` does the dequantizing epilogue (the
+    logits, stored) and the argmax (`maximumf`, `cmpf ogt`, `select` of
+    `linalg.index`, i64 indices truncated to i32).
+  - The block shape (384 × 128) is propagated up into the epilogue.
+- **On the sim**, the new dispatch runs on the host (VMVX fallback), one per step,
+  with the tokens as before. The sa backend has no two-result reduction yet (A2).
+- **The consequence for A3.** Without a region former, the fused form would cost
+  lm_head a ST of the int32 row and an LD of it and the column scales again:
+  about 1.2 MB of extra traffic for Qwen3, still cheaper than the host's read-back
+  but far from the target. So A3 keeps the GEMV, the epilogue and the reduction in
+  one dispatch (a former in the style of `FormFfnRegions.cpp`), and the reduction
+  reads the epilogue's words in local memory.
+- **The body** is torch-mlir's `aten.max.dim`: `maximumf` for the value, `cmpf ogt`
+  for the index. A NaN makes the value NaN while the index stays at the last
+  larger number. The hardware's index points at the NaN (§3.3). A2's lowering
+  takes this body.
