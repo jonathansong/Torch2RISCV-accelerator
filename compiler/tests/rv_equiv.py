@@ -180,11 +180,11 @@ def one(item):
             reads, rd = [], sim.ddr_read
 
             class Sink:                            # the trace as effective PCPI lines, straight to a file
-                def __init__(self, fh):
-                    self.fh, self.n, self.c = fh, 0, Canon()
+                def __init__(self, fh, d):
+                    self.fh, self.n, self.c, self.d = fh, 0, Canon(), d
 
                 def append(self, row):
-                    for l in pcpi_lines(row, sim.d):
+                    for l in pcpi_lines(row, self.d):
                         for e in self.c.feed(l):
                             self.fh.write(e + "\n")
                             self.n += 1
@@ -195,7 +195,7 @@ def one(item):
                     reads.append((int(a), int(np.asarray(v).view("<u4")[0])))
                 return v
             with open(wantf, "w") as fh:
-                sim.trace = Sink(fh)
+                sim.trace = Sink(fh, sim.d)
                 sim.ddr_read = logged
                 sim.run_list(lst_addr)
                 sim.ddr_read = rd
