@@ -10,6 +10,12 @@
 //   output F32 / I32 (ACC) or I8 (SPAD, round to nearest even, +-127),
 //   or REDUCE SUM / MAX per row (ROWLEN groups; lane-sequential, then a
 //   pairwise lane tree; one broadcast word per row).
+//   REDUCE ARGMAX (3, ARGMAX = 1): the MAX reduction, each value carrying
+//   its element number in the row ((g mod ROWLEN) * D + l, as the VALID
+//   mask counts); the row's word holds the maximum in lane 0 (the same bits
+//   as MAX) and the number of its first occurrence in lanes 1.. (uint32).
+//   Order: a NaN above every number, ties (+-0, two NaNs) to the lower
+//   number: numpy's argmax over the masked row.
 //
 // Lane folding: FL = D / 2 physical fp lanes (parameter; FL = D also
 // works). A group of D lanes goes through them as D / FL halves on
@@ -55,7 +61,8 @@ module sa_vefp #(
     parameter integer FL      = D / 2,         // physical fp lanes: D / 2 or D
     parameter integer NB      = 8,             // batched special functions: halves per batch (>= 6; 0 off)
     parameter integer SPAD_AW = 14,
-    parameter integer ACC_AW  = 13
+    parameter integer ACC_AW  = 13,
+    parameter integer ARGMAX  = 0              // REDUCE 3: ARGMAX (index-carrying MAX)
 ) (
     input  wire                 clk,
     input  wire                 resetn,
@@ -393,6 +400,9 @@ module sa_vefp #(
     reg  [31:0] SQIN [0:D-1];               // A2 results of the group's halves
     reg  [31:0] VV [0:D-1];                 // function result / value after RELU + mask (whole group)
     reg  [31:0] ACCR [0:D-1];               // reduction accumulators
+    localparam integer IW = 16 + LOGD;      // ARGMAX: an element number in a row (ROWLEN < 2^16 groups)
+    reg  [IW-1:0] ACCI [0:D-1];             // ARGMAX: the accumulators' element numbers
+    reg  [15:0] ag;                         // ARGMAX: the row's group being reduced
     reg         sq_h;                       // half being evaluated / accumulated / converted
     reg  [4:0]  sq_st;                      // main state
     reg  [4:0]  sq_step;
@@ -558,11 +568,29 @@ module sa_vefp #(
     endfunction
 
     wire red_sum = red == 2'd1;
+    wire red_arg = ARGMAX != 0 && red == 2'd3;
     reg  [31:0] tree_a [0:FL-1], tree_b [0:FL-1];     // FL >= D / 2: one pass per level
+    reg  [IW-1:0] tree_ia [0:FL-1], tree_ib [0:FL-1];
     always @* for (l = 0; l < FL; l = l + 1) begin
         tree_a[l] = 2 * l < D ? ACCR[2 * l] : 32'd0;
         tree_b[l] = 2 * l + 1 < D ? ACCR[2 * l + 1] : 32'd0;
+        tree_ia[l] = 2 * l < D ? ACCI[2 * l] : {IW{1'b0}};
+        tree_ib[l] = 2 * l + 1 < D ? ACCI[2 * l + 1] : {IW{1'b0}};
     end
+    // ARGMAX: (vb, ib) replaces (va, ia): a NaN above every number, then the larger value;
+    // with tie: equal values (+-0, two NaNs) to the lower number (the tree: lanes in any
+    // order; along a lane the accumulator's number is always the lower one)
+    function take_b(input [31:0] va, input [IW-1:0] ia, input [31:0] vb, input [IW-1:0] ib, input tie);
+        reg na, nb;
+        begin
+            na = is_nan(va); nb = is_nan(vb);
+            take_b = nb && !na || !na && !nb && lt_f(va, vb) ||
+                     tie && ib < ia && (na && nb || !na && !nb && !lt_f(vb, va));
+        end
+    endfunction
+    function [IW-1:0] elem(input [15:0] g, input integer ln);                  // element number g * D + ln
+        elem = {g, {LOGD{1'b0}}} | ln[LOGD-1:0];
+    endfunction
 
     reg retire_seq;                            // a sequenced group finished (with or without a write)
     integer bk;
@@ -693,6 +721,10 @@ module sa_vefp #(
             Q_RED:
                 if (sq_first) begin
                     for (l = 0; l < D; l = l + 1) ACCR[l] <= VV[l];
+                    if (ARGMAX) begin
+                        for (l = 0; l < D; l = l + 1) ACCI[l] <= elem(16'd0, l);
+                        ag <= 1;
+                    end
                     sq_st <= sq_last ? Q_TREE : Q_FIN;
                     sq_lvl <= 0;
                 end else if (red_sum) begin
@@ -702,6 +734,11 @@ module sa_vefp #(
                     sq_st    <= Q_REDW;
                 end else begin
                     for (l = 0; l < D; l = l + 1) ACCR[l] <= fmax(ACCR[l], VV[l]);
+                    if (ARGMAX) begin
+                        for (l = 0; l < D; l = l + 1)
+                            if (take_b(ACCR[l], ACCI[l], VV[l], elem(ag, l), 1'b0)) ACCI[l] <= elem(ag, l);
+                        ag <= ag + 1;
+                    end
                     sq_st <= sq_last ? Q_TREE : Q_FIN;
                     sq_lvl <= 0;
                 end
@@ -718,7 +755,7 @@ module sa_vefp #(
                     sq_wait <= sq_wait - 1;
             Q_TREE:                                                    // (l0 op l1), (l2 op l3), ...
                 if ((D >> sq_lvl) == 1) begin
-                    for (l = 0; l < D; l = l + 1) VV[l] <= ACCR[0];
+                    for (l = 0; l < D; l = l + 1) VV[l] <= red_arg && l != 0 ? ACCI[0] : ACCR[0];
                     sq_st <= Q_OUT;
                 end else if (red_sum) begin
                     for (l = 0; l < FL; l = l + 1) begin sq_aa[l] <= tree_a[l]; sq_ab[l] <= tree_b[l]; end
@@ -727,6 +764,9 @@ module sa_vefp #(
                     sq_st    <= Q_TREEW;
                 end else begin
                     for (l = 0; l < FL; l = l + 1) if (2 * l + 1 < D) ACCR[l] <= fmax(tree_a[l], tree_b[l]);
+                    if (ARGMAX)
+                        for (l = 0; l < FL; l = l + 1) if (2 * l + 1 < D)
+                            ACCI[l] <= take_b(tree_a[l], tree_ia[l], tree_b[l], tree_ib[l], 1'b1) ? tree_ib[l] : tree_ia[l];
                     sq_lvl <= sq_lvl + 1;
                 end
             Q_TREEW:
@@ -825,6 +865,15 @@ module sa_vefp #(
                             sq_a_sub <= 0;
                             rp_v[1] <= 1;
                             rp_h[1] <= bh;
+                        end
+                        if (ARGMAX) begin                              // (the group's number: 0 at the row start)
+                            if (BFIRST[b_slot])
+                                for (l = 0; l < FL; l = l + 1) ACCI[bh * FL + l] <= elem(16'd0, bh * FL + l);
+                            else
+                                for (l = 0; l < FL; l = l + 1)
+                                    if (take_b(ACCR[bh * FL + l], ACCI[bh * FL + l], brv_w[l], elem(ag, bh * FL + l), 1'b0))
+                                        ACCI[bh * FL + l] <= elem(ag, bh * FL + l);
+                            if (bh == NH - 1) ag <= BFIRST[b_slot] ? 16'd1 : ag + 1;
                         end
                         if (blast_) begin                              // row end: the tree, then the write
                             sq_dst  <= BDST[b_slot];

@@ -124,6 +124,8 @@ set_property -dict [list CONFIG.D $::sa_d \
                          CONFIG.GEMV $::gemv \
                          CONFIG.GEMV_MR $::gemv_mr \
                          CONFIG.NPORTS $::nports \
+                         CONFIG.MAW [expr {[info exists ::hi_ddr] && $::hi_ddr ? 40 : 32}] \
+                         CONFIG.ARGMAX [expr {[info exists ::argmax] && $::argmax ? 1 : 0}] \
                          CONFIG.HP_ASYNC [expr {$::hp_mhz ? 1 : 0}] \
                          CONFIG.SPAD_WORDS [expr {131072 / $::sa_d}] \
                          CONFIG.ACC_WORDS [expr {262144 / (4 * $::sa_d)}]] $matmul_0
@@ -208,10 +210,17 @@ if {![info exists ::pico_native] || !$::pico_native} {
         [get_bd_addr_segs pico_processor_0/riscvBramController/S_AXI/Mem0] -force
 }
 assign_bd_address -offset 0x80000000 -range 0x00001000 -target_address_space $rv [get_bd_addr_segs matmul_0/s_axi/reg0] -force
-# accelerator DMA: DDR identity-mapped (low 2 GB)
+# accelerator DMA: DDR identity-mapped (low 2 GB); ::hi_ddr (M2a): also the high
+# 2 GB at 0x8_0000_0000, which sa_unit's ports reach for device address bit 31
 foreach p $::dma_ports i [lsearch -all $::dma_ports *] {
     assign_bd_address -offset 0x00000000 -range 0x80000000 -target_address_space [get_bd_addr_spaces matmul_0/m${i}_axi] \
         [ddr_low_seg $ps/[ps_port $p intf]] -force
+    if {[info exists ::hi_ddr] && $::hi_ddr} {
+        set hs [get_bd_addr_segs -of_objects [get_bd_intf_pins $ps/[ps_port $p intf]] -filter {NAME =~ *DDR_HIGH}]
+        if {$hs eq ""} { error "no DDR_HIGH segment on [ps_port $p intf]" }
+        assign_bd_address -offset 0x800000000 -range 0x80000000 -target_address_space [get_bd_addr_spaces matmul_0/m${i}_axi] \
+            $hs -force
+    }
 }
 
 validate_bd_design

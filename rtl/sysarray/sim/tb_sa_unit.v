@@ -21,10 +21,14 @@ module tb_sa_unit;
     parameter  real    HPNS = 3.7;                // its period (ns): 3.7 is not a ratio of 10
     parameter  integer FAST = 0;                  // 1: memory slaves without gaps (GEMV throughput)
     parameter  integer MR = 1;                    // GEN="... MR=2": GEMV two rows of x per command
+    parameter  integer MAW = 32;                  // GEN="... MAW=40": 40-bit DMA addresses (M2a)
+    parameter  integer ARGMAX = 0;                // GEN="... ARGMAX=1": fp VE REDUCE ARGMAX (CAPS bit 31)
+    parameter  integer HI = 0;                    // GEN="... MAW=40 HI=1": the test memory at device
+                                                  // address 0x9000_0000 (the high DDR, PA 0x8_1000_0000)
     localparam integer BB = DMA_W / 8;            // bytes per beat
     localparam integer AW = 32 * D;               // widest local word (ACC)
 
-    localparam [31:0] MEM_BASE  = 32'h1000_0000;
+    localparam [31:0] MEM_BASE  = HI ? 32'h9000_0000 : 32'h1000_0000;
     localparam integer MEM_BYTES = 262144;
     localparam [31:0] DIM_888   = {2'b0, 10'd8, 10'd8, 10'd8};
 
@@ -48,7 +52,7 @@ module tb_sa_unit;
     wire [31:0] s_rdata;
 
     // DMA ports m0..m3 (index p; the first NP used), each with its own memory slave
-    wire [4*32-1:0] m_araddr, m_awaddr;
+    wire [4*MAW-1:0] m_araddr, m_awaddr;
     wire [4*8-1:0]  m_arlen, m_awlen;
     wire [4*BB-1:0] m_wstrb;
     wire [4*3-1:0]  m_arsize, m_awsize, m_arprot, m_awprot;
@@ -73,52 +77,52 @@ module tb_sa_unit;
     wire        pcpi_wr, pcpi_wait, pcpi_ready;
     wire [31:0] pcpi_rd;
 
-    sa_unit #(.D(D), .NPORTS(NP), .PERF(PERF), .DMA_W(DMA_W), .GEMV(GEMV), .HP_ASYNC(HPA), .GEMV_MR(MR)) dut (
+    sa_unit #(.D(D), .NPORTS(NP), .PERF(PERF), .DMA_W(DMA_W), .GEMV(GEMV), .HP_ASYNC(HPA), .GEMV_MR(MR), .MAW(MAW), .ARGMAX(ARGMAX)) dut (
         .aclk(aclk), .aresetn(aresetn), .hp_aclk(mclk),
         .s_axi_awaddr(s_awaddr), .s_axi_awvalid(s_awvalid), .s_axi_awready(s_awready),
         .s_axi_wdata(s_wdata), .s_axi_wstrb(4'hF), .s_axi_wvalid(s_wvalid), .s_axi_wready(s_wready),
         .s_axi_bresp(s_bresp), .s_axi_bvalid(s_bvalid), .s_axi_bready(s_bready),
         .s_axi_araddr(s_araddr), .s_axi_arvalid(s_arvalid), .s_axi_arready(s_arready),
         .s_axi_rdata(s_rdata), .s_axi_rresp(s_rresp), .s_axi_rvalid(s_rvalid), .s_axi_rready(s_rready),
-        .m0_axi_araddr(m_araddr[32*0 +: 32]), .m0_axi_arlen(m_arlen[8*0 +: 8]), .m0_axi_arsize(m_arsize[3*0 +: 3]),
+        .m0_axi_araddr(m_araddr[MAW*0 +: MAW]), .m0_axi_arlen(m_arlen[8*0 +: 8]), .m0_axi_arsize(m_arsize[3*0 +: 3]),
         .m0_axi_arburst(m_arburst[2*0 +: 2]), .m0_axi_arcache(m_arcache[4*0 +: 4]), .m0_axi_arprot(m_arprot[3*0 +: 3]),
         .m0_axi_arvalid(m_arvalid[0]), .m0_axi_arready(m_arready[0]),
         .m0_axi_rdata(m_rdata[DMA_W*0 +: DMA_W]), .m0_axi_rresp(m_rresp[2*0 +: 2]), .m0_axi_rlast(m_rlast[0]),
         .m0_axi_rvalid(m_rvalid[0]), .m0_axi_rready(m_rready[0]),
-        .m0_axi_awaddr(m_awaddr[32*0 +: 32]), .m0_axi_awlen(m_awlen[8*0 +: 8]), .m0_axi_awsize(m_awsize[3*0 +: 3]),
+        .m0_axi_awaddr(m_awaddr[MAW*0 +: MAW]), .m0_axi_awlen(m_awlen[8*0 +: 8]), .m0_axi_awsize(m_awsize[3*0 +: 3]),
         .m0_axi_awburst(m_awburst[2*0 +: 2]), .m0_axi_awcache(m_awcache[4*0 +: 4]), .m0_axi_awprot(m_awprot[3*0 +: 3]),
         .m0_axi_awvalid(m_awvalid[0]), .m0_axi_awready(m_awready[0]),
         .m0_axi_wdata(m_wdata[DMA_W*0 +: DMA_W]), .m0_axi_wstrb(m_wstrb[BB*0 +: BB]), .m0_axi_wlast(m_wlast[0]),
         .m0_axi_wvalid(m_wvalid[0]), .m0_axi_wready(m_wready[0]),
         .m0_axi_bresp(m_bresp[2*0 +: 2]), .m0_axi_bvalid(m_bvalid[0]), .m0_axi_bready(m_bready[0]),
-        .m1_axi_araddr(m_araddr[32*1 +: 32]), .m1_axi_arlen(m_arlen[8*1 +: 8]), .m1_axi_arsize(m_arsize[3*1 +: 3]),
+        .m1_axi_araddr(m_araddr[MAW*1 +: MAW]), .m1_axi_arlen(m_arlen[8*1 +: 8]), .m1_axi_arsize(m_arsize[3*1 +: 3]),
         .m1_axi_arburst(m_arburst[2*1 +: 2]), .m1_axi_arcache(m_arcache[4*1 +: 4]), .m1_axi_arprot(m_arprot[3*1 +: 3]),
         .m1_axi_arvalid(m_arvalid[1]), .m1_axi_arready(m_arready[1]),
         .m1_axi_rdata(m_rdata[DMA_W*1 +: DMA_W]), .m1_axi_rresp(m_rresp[2*1 +: 2]), .m1_axi_rlast(m_rlast[1]),
         .m1_axi_rvalid(m_rvalid[1]), .m1_axi_rready(m_rready[1]),
-        .m1_axi_awaddr(m_awaddr[32*1 +: 32]), .m1_axi_awlen(m_awlen[8*1 +: 8]), .m1_axi_awsize(m_awsize[3*1 +: 3]),
+        .m1_axi_awaddr(m_awaddr[MAW*1 +: MAW]), .m1_axi_awlen(m_awlen[8*1 +: 8]), .m1_axi_awsize(m_awsize[3*1 +: 3]),
         .m1_axi_awburst(m_awburst[2*1 +: 2]), .m1_axi_awcache(m_awcache[4*1 +: 4]), .m1_axi_awprot(m_awprot[3*1 +: 3]),
         .m1_axi_awvalid(m_awvalid[1]), .m1_axi_awready(m_awready[1]),
         .m1_axi_wdata(m_wdata[DMA_W*1 +: DMA_W]), .m1_axi_wstrb(m_wstrb[BB*1 +: BB]), .m1_axi_wlast(m_wlast[1]),
         .m1_axi_wvalid(m_wvalid[1]), .m1_axi_wready(m_wready[1]),
         .m1_axi_bresp(m_bresp[2*1 +: 2]), .m1_axi_bvalid(m_bvalid[1]), .m1_axi_bready(m_bready[1]),
-        .m2_axi_araddr(m_araddr[32*2 +: 32]), .m2_axi_arlen(m_arlen[8*2 +: 8]), .m2_axi_arsize(m_arsize[3*2 +: 3]),
+        .m2_axi_araddr(m_araddr[MAW*2 +: MAW]), .m2_axi_arlen(m_arlen[8*2 +: 8]), .m2_axi_arsize(m_arsize[3*2 +: 3]),
         .m2_axi_arburst(m_arburst[2*2 +: 2]), .m2_axi_arcache(m_arcache[4*2 +: 4]), .m2_axi_arprot(m_arprot[3*2 +: 3]),
         .m2_axi_arvalid(m_arvalid[2]), .m2_axi_arready(m_arready[2]),
         .m2_axi_rdata(m_rdata[DMA_W*2 +: DMA_W]), .m2_axi_rresp(m_rresp[2*2 +: 2]), .m2_axi_rlast(m_rlast[2]),
         .m2_axi_rvalid(m_rvalid[2]), .m2_axi_rready(m_rready[2]),
-        .m2_axi_awaddr(m_awaddr[32*2 +: 32]), .m2_axi_awlen(m_awlen[8*2 +: 8]), .m2_axi_awsize(m_awsize[3*2 +: 3]),
+        .m2_axi_awaddr(m_awaddr[MAW*2 +: MAW]), .m2_axi_awlen(m_awlen[8*2 +: 8]), .m2_axi_awsize(m_awsize[3*2 +: 3]),
         .m2_axi_awburst(m_awburst[2*2 +: 2]), .m2_axi_awcache(m_awcache[4*2 +: 4]), .m2_axi_awprot(m_awprot[3*2 +: 3]),
         .m2_axi_awvalid(m_awvalid[2]), .m2_axi_awready(m_awready[2]),
         .m2_axi_wdata(m_wdata[DMA_W*2 +: DMA_W]), .m2_axi_wstrb(m_wstrb[BB*2 +: BB]), .m2_axi_wlast(m_wlast[2]),
         .m2_axi_wvalid(m_wvalid[2]), .m2_axi_wready(m_wready[2]),
         .m2_axi_bresp(m_bresp[2*2 +: 2]), .m2_axi_bvalid(m_bvalid[2]), .m2_axi_bready(m_bready[2]),
-        .m3_axi_araddr(m_araddr[32*3 +: 32]), .m3_axi_arlen(m_arlen[8*3 +: 8]), .m3_axi_arsize(m_arsize[3*3 +: 3]),
+        .m3_axi_araddr(m_araddr[MAW*3 +: MAW]), .m3_axi_arlen(m_arlen[8*3 +: 8]), .m3_axi_arsize(m_arsize[3*3 +: 3]),
         .m3_axi_arburst(m_arburst[2*3 +: 2]), .m3_axi_arcache(m_arcache[4*3 +: 4]), .m3_axi_arprot(m_arprot[3*3 +: 3]),
         .m3_axi_arvalid(m_arvalid[3]), .m3_axi_arready(m_arready[3]),
         .m3_axi_rdata(m_rdata[DMA_W*3 +: DMA_W]), .m3_axi_rresp(m_rresp[2*3 +: 2]), .m3_axi_rlast(m_rlast[3]),
         .m3_axi_rvalid(m_rvalid[3]), .m3_axi_rready(m_rready[3]),
-        .m3_axi_awaddr(m_awaddr[32*3 +: 32]), .m3_axi_awlen(m_awlen[8*3 +: 8]), .m3_axi_awsize(m_awsize[3*3 +: 3]),
+        .m3_axi_awaddr(m_awaddr[MAW*3 +: MAW]), .m3_axi_awlen(m_awlen[8*3 +: 8]), .m3_axi_awsize(m_awsize[3*3 +: 3]),
         .m3_axi_awburst(m_awburst[2*3 +: 2]), .m3_axi_awcache(m_awcache[4*3 +: 4]), .m3_axi_awprot(m_awprot[3*3 +: 3]),
         .m3_axi_awvalid(m_awvalid[3]), .m3_axi_awready(m_awready[3]),
         .m3_axi_wdata(m_wdata[DMA_W*3 +: DMA_W]), .m3_axi_wstrb(m_wstrb[BB*3 +: BB]), .m3_axi_wlast(m_wlast[3]),
@@ -151,6 +155,24 @@ module tb_sa_unit;
     // --------------------------------------------------- memory model
     reg [7:0] mem [0:MEM_BYTES-1];
 
+    // a port's physical address back to the device address (M2a: PA 0x8_0000_0000 + [30:0]
+    // for device bit 31); any other high bit set, or a low PA at or above 2 GB, fails
+    integer seg_bad = 0;
+    function [31:0] to_dva(input [MAW-1:0] pa);
+        reg [39:0] p;
+        begin
+            p = pa;
+            if (MAW == 32) to_dva = pa;
+            else if (p[35]) begin
+                to_dva = {1'b1, p[30:0]};
+                if (p[39:36] != 0 || p[34:31] != 0) seg_bad = seg_bad + 1;
+            end else begin
+                to_dva = p[31:0];
+                if (p[39:31] != 0) seg_bad = seg_bad + 1;
+            end
+        end
+    endfunction
+
     function in_mem(input [31:0] a, input integer len);
         in_mem = a >= MEM_BASE && a + len <= MEM_BASE + MEM_BYTES;
     endfunction
@@ -180,7 +202,7 @@ module tb_sa_unit;
                 forever begin
                     @(posedge mclk);
                     if (m_arvalid[gp] && m_arready[gp]) begin
-                        r_addr = m_araddr[32*gp +: 32];
+                        r_addr = to_dva(m_araddr[MAW*gp +: MAW]);
                         r_len  = m_arlen[8*gp +: 8];
                         check_burst(r_addr, r_len, m_arsize[3*gp +: 3], m_arburst[2*gp +: 2], 0);
                         rd_bursts = rd_bursts + 1;
@@ -212,7 +234,7 @@ module tb_sa_unit;
                     if (m_wvalid[gp] && !m_awvalid[gp] && w_len === 8'hxx)
                         fail("W beat before any AW");
                     if (m_awvalid[gp] && m_awready[gp]) begin
-                        w_addr = m_awaddr[32*gp +: 32];
+                        w_addr = to_dva(m_awaddr[MAW*gp +: MAW]);
                         w_len  = m_awlen[8*gp +: 8];
                         check_burst(w_addr, w_len, m_awsize[3*gp +: 3], m_awburst[2*gp +: 2], 1);
                         wr_bursts = wr_bursts + 1;
@@ -2150,10 +2172,15 @@ module tb_sa_unit;
         mat_op(F_RESET, 0, 0);
         // (funct7 = 1 uses all funct3 values: 5 mat_perf, 6 mat_submit, 7 mat_notify)
         expect_csr(8'h24, 32'h01E0_0000 + (PERF != 0 ? 32'h0010_0000 : 32'd0) + (GEMV ? 32'h0600_0000 : 32'd0) +
-                   (GEMV == 2 ? 32'h0800_0000 : 32'd0) + (GEMV != 0 && MR >= 2 ? 32'h3000_0000 : 32'd0) + NP * 32'h0001_0000 + D * 256 + D,
+                   (GEMV == 2 ? 32'h0800_0000 : 32'd0) + (GEMV != 0 && MR >= 2 ? 32'h3000_0000 : 32'd0) + (MAW > 32 ? 32'h4000_0000 : 32'd0) + (ARGMAX ? 32'h8000_0000 : 32'd0) +
+                   NP * 32'h0001_0000 + D * 256 + D,
                    "CAPS");     // [27] GEMV two beats per port, [26] GEMV over PCPI, [25] GEMV, [24] command ext., [23] fp32 VE, [22] notify, [21] desc, [20] perf, 1 port, VL = D, D
         csr_read(8'h28, ext_rd);
         if (ext_rd[0] !== 1'b1 || ext_rd[1] !== 1'b0) fail("EXT_STATUS not idle/ok at the end");
+        if (seg_bad) begin
+            $display("ERROR: %0d bursts with a wrong segment mapping (MAW = %0d, HI = %0d)", seg_bad, MAW, HI);
+            errors = errors + 1;
+        end
 
         repeat (20) @(posedge aclk);
         $display("TB %s: %0d errors | legacy: %0d golden cases x (CSR + PCPI), %0d cycles/job avg | D=%0d | new ISA: 4 GEMMs (%0dx%0dx%0d in %0d cycles = %0d MAC/cycle) | random stream %0d LD / %0d EX / %0d ST / %0d VE | 3 quantized GEMMs (%0dx%0dx%0d in %0d cycles) | perf counters: %0d checks | descriptors: list GEMM %0d cycles, %0d checks | L1: %0d checks | L2 PCPI: %0d checks | GEMV: %0d checks | error paths",

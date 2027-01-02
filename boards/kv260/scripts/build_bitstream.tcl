@@ -2,7 +2,7 @@
 # One-shot, non-interactive build of the PicoRV32 + accelerator overlay for
 # the Kria KV260 (docs/kv260_upgrade_plan.md K1a / K1b / K1c).
 #
-#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1|2] [-gemv_mr 1|2] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-hp_mhz MHZ] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
+#   ./boards/kv260/scripts/build_bitstream.sh [-jobs N] [-sa_d 8|16] [-sa_mhz MHZ] [-dma_w 64|128] [-vefp_nb N] [-gemv 0|1|2] [-gemv_mr 1|2] [-nports 1|2|4] [-m1_hp 2|3] [-m3_port hpc0|hp0] [-pico_port hp0|hpc0|hpc1] [-hp_mhz MHZ] [-hi_ddr 0|1] [-argmax 0|1] [-tag NAME] [-proj_dir DIR] [-bd_only] [-synth_only]
 #
 #   -sa_d    array size D (sa_unit parameter); default 8: K1a, the Z1 L2 accelerator
 #   -sa_mhz  pl_clk0, the one PL clock; default 50 (K1a; K1b: 100)
@@ -33,6 +33,12 @@
 #   -pico_lmem KiB: with -pico_native 1, the router's local memory: KiB of UltraRAM at
 #            0xC002_0000 for the core, 0xA004_0000 for the ARM (the ITCM plan's T1,
 #            docs/local_memory_t1.md; 64 or 128; config suffix _lm<KiB>); default 0
+#   -hi_ddr  1: 40-bit DMA addresses, device address bit 31 mapped to the high DDR
+#            (0x8_0000_0000 + [30:0]; sa_unit MAW = 40, CAPS bit 30; M2a,
+#            docs/ddr_addressing_d0.md): m0..m3 also reach HPx_DDR_HIGH, the PicoRV32
+#            stays on the low 2 GB (config suffix _hi); default 0
+#   -argmax  1: the fp VE's REDUCE ARGMAX, an index-carrying max (sa_unit ARGMAX,
+#            CAPS bit 31; config suffix _am); default 0
 #   -tag     appended to the configuration's name (_NAME): a new build of the same
 #            parameters next to an accepted one
 #   -bd_only build and validate the block design and write the address map,
@@ -82,6 +88,8 @@ set pico_arg ""
 set hp_mhz   0
 set pico_native 0
 set pico_lmem 0
+set hi_ddr   0
+set argmax   0
 set tag      ""
 set bd_only  0
 set synth_only 0
@@ -107,11 +115,13 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -hp_mhz   { set hp_mhz [lindex $argv [incr i]] }
         -pico_native { set pico_native [lindex $argv [incr i]] }
         -pico_lmem { set pico_lmem [lindex $argv [incr i]] }
+        -hi_ddr   { set hi_ddr [lindex $argv [incr i]] }
+        -argmax   { set argmax [lindex $argv [incr i]] }
         -tag      { set tag [lindex $argv [incr i]] }
         -proj_dir { set proj_dir [file normalize [lindex $argv [incr i]]] }
         -bd_only  { set bd_only 1 }
         -synth_only { set synth_only 1 }
-        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1|2, -gemv_mr 1|2, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -hp_mhz MHZ, -pico_native 0|1, -pico_lmem KIB, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
+        default   { die "Unknown argument '$arg'. Valid: -jobs N, -sa_d 8|16, -sa_mhz MHZ, -dma_w 64|128, -vefp_nb N, -gemv 0|1|2, -gemv_mr 1|2, -nports 1|2|4, -m1_hp 2|3, -m3_port hpc0|hp0, -pico_port hp0|hpc0|hpc1, -hp_mhz MHZ, -pico_native 0|1, -pico_lmem KIB, -hi_ddr 0|1, -argmax 0|1, -tag NAME, -proj_dir DIR, -bd_only, -synth_only" }
     }
 }
 if {![string is integer -strict $jobs] || $jobs < 1} { die "-jobs expects a positive integer, got '$jobs'" }
@@ -123,6 +133,8 @@ if {$gemv && ($sa_d != 16 || $dma_w != 128)} { die "-gemv 1 needs -sa_d 16 -dma_
 if {$pico_native ni {0 1}} { die "-pico_native expects 0 or 1, got '$pico_native'" }
 if {$pico_lmem ni {0 64 128}} { die "-pico_lmem expects 0, 64 or 128 (KiB), got '$pico_lmem'" }
 if {$pico_lmem && !$pico_native} { die "-pico_lmem needs -pico_native 1" }
+if {$hi_ddr ni {0 1}} { die "-hi_ddr expects 0 or 1, got '$hi_ddr'" }
+if {$argmax ni {0 1}} { die "-argmax expects 0 or 1, got '$argmax'" }
 if {$gemv_mr ni {1 2}} { die "-gemv_mr expects 1 or 2, got '$gemv_mr'" }
 if {$gemv_mr == 2 && !$gemv} { die "-gemv_mr 2 needs -gemv 1 or 2" }
 if {$nports != 1 && $nports != 2 && $nports != 4} { die "-nports expects 1, 2 or 4, got '$nports'" }
@@ -152,7 +164,7 @@ if {[string first $vivado_ver [version -short]] == -1} {
 }
 info_msg "KV260: D = $sa_d, pl_clk0 = $sa_mhz MHz, DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv (MR $gemv_mr), NPORTS $nports ($port_desc)"
 
-set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv == 2 ? "_gemv2" : $gemv ? "_gemv" : ""}][expr {$gemv_mr == 2 ? "_mr2" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$hp_mhz ? "_hp$hp_mhz" : ""}][expr {$pico_native ? "_pn" : ""}][expr {$pico_lmem ? "_lm$pico_lmem" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
+set cfg     d${sa_d}_${sa_mhz}mhz[expr {$dma_w == 128 ? "_w128" : ""}][expr {$vefp_nb > 0 ? "_p6" : ""}][expr {$gemv == 2 ? "_gemv2" : $gemv ? "_gemv" : ""}][expr {$gemv_mr == 2 ? "_mr2" : ""}][expr {$nports > 1 ? "_np$nports" : ""}][expr {$nports > 1 && $m1_hp == 2 ? "_hp2" : ""}][expr {$nports == 4 && $m3_port eq "hp0" ? "_m3hp0" : ""}][expr {$pico_port eq "HPC1" ? "_rvhpc1" : ""}][expr {$hp_mhz ? "_hp$hp_mhz" : ""}][expr {$pico_native ? "_pn" : ""}][expr {$pico_lmem ? "_lm$pico_lmem" : ""}][expr {$hi_ddr ? "_hi" : ""}][expr {$argmax ? "_am" : ""}][expr {$tag ne "" ? "_$tag" : ""}]
 set out_dir [file join $kv_root build output $cfg]
 if {$proj_dir eq ""} { set proj_dir [file join $kv_root build ${proj_name}_$cfg] }
 info_msg "configuration $cfg -> $out_dir"
@@ -274,7 +286,7 @@ set dirty ""
 catch {exec git -C $repo_root diff --quiet HEAD -- rtl boards/kv260} err opts
 if {[dict get $opts -code] != 0} { set dirty " (dirty)" }
 set fh [open [file join $out_dir build_info.txt] w]
-puts $fh "config $cfg (D = $sa_d, pl_clk0 = $sa_mhz MHz[expr {$hp_mhz ? ", pl_clk1 = $hp_mhz MHz" : ""}], DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, GEMV_MR $gemv_mr, NPORTS $nports, $port_desc, part $part)"
+puts $fh "config $cfg (D = $sa_d, pl_clk0 = $sa_mhz MHz[expr {$hp_mhz ? ", pl_clk1 = $hp_mhz MHz" : ""}], DMA $dma_w bits, VEFP_NB $vefp_nb, GEMV $gemv, GEMV_MR $gemv_mr, NPORTS $nports, $port_desc[expr {$hi_ddr ? ", high DDR (MAW 40)" : ""}][expr {$argmax ? ", ARGMAX" : ""}], part $part)"
 puts $fh "commit $commit$dirty"
 puts $fh "built [clock format [clock seconds] -format {%Y-%m-%dT%H:%M:%S}] (Vivado [version -short], -jobs $jobs)"
 puts $fh "setup WNS $wns ns, hold WHS $whs ns"

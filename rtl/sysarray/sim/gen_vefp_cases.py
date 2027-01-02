@@ -19,7 +19,7 @@ NW = 1024
 F32, I32, I8 = 3, 2, 0
 FUNC = {"none": 0, "exp": 1, "recip": 2, "rsqrt": 3, "abs": 4}
 IDX = {"lin": 0, "mod": 1, "div": 2, "imm": 3}
-RED = {"none": 0, "sum": 1, "max": 2}
+RED = {"none": 0, "sum": 1, "max": 2, "argmax": 3}
 
 
 def f32b(x):
@@ -44,6 +44,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--d", type=int, default=8)
     ap.add_argument("--out", default=".")
+    ap.add_argument("--argmax", action="store_true", help="also REDUCE ARGMAX (sa_vefp ARGMAX = 1)")
     args = ap.parse_args()
     d = args.d
     rng = np.random.default_rng(20 + d)
@@ -114,6 +115,26 @@ def main():
       rowlen=6)
     c("REDUCE max of exp, src1 MOD 7, rows of 10", A(0), A(0), A(512), 40, 5, F32, F32, acc="exp",
       flags=fl("exp", m1="mod", red="max"), a=f32b(-1.0), p1=7, rowlen=10)
+    if args.argmax:
+        # REDUCE ARGMAX: sequenced and batched, VALID, one-group rows; I8 inputs for many ties across lanes
+        # (the tree's lower-number rule); the ACC images carry NaN, +-inf, +-0
+        c("REDUCE argmax rows of 16", A(0), A(0), A(512), 64, 5, F32, F32, flags=fl(red="argmax"), a=one, rowlen=16)
+        c("REDUCE argmax rows of 8, VALID", A(0), A(0), A(512), 64, 5, F32, F32, flags=fl(red="argmax"), a=one,
+          rowlen=8, vld=5 * d + 3)
+        c("REDUCE argmax whole, exp", A(0), A(0), A(512), 16, 5, F32, F32, acc="exp",
+          flags=fl(func="exp", red="argmax"), a=one)
+        c("REDUCE argmax ABS, rows of 24", A(0), A(256), A(512), 72, 2, F32, F32, flags=fl("abs", red="argmax"),
+          a=one, rowlen=24)
+        c("REDUCE argmax, rows of 1", A(0), A(0), A(512), 13, 5, F32, F32, flags=fl(red="argmax"), a=f32b(-0.5),
+          rowlen=1)
+        c("REDUCE argmax of I8 copy, rows of 37 (ties)", SA(0), SA(0), A(512), 74, 5, I8, F32,
+          flags=fl(red="argmax"), a=one, rowlen=37)
+        c("REDUCE argmax of I8 x 0 + RELU, whole (all ties)", SA(0), SB(0), A(512), 20, 2 | 0x10, I8, F32,
+          flags=fl(red="argmax"), a=f32b(-1.0), b=0)
+        c("REDUCE argmax of recip, rows of 3", A(0), A(0), A(512), 33, 5, F32, F32, flags=fl("recip", red="argmax"),
+          a=one, rowlen=3)
+        c("REDUCE argmax of exp, src1 MOD 7, rows of 10, VALID", A(0), A(0), A(512), 40, 5, F32, F32, acc="exp",
+          flags=fl("exp", m1="mod", red="argmax"), a=f32b(-1.0), p1=7, rowlen=10, vld=7 * d + 5)
     # groups = words of the R x S matrix (R = 2d / 3d rows); source and destination must not overlap
     c("TRANSPOSE F32 (2d rows, S = 3)", A(0), 0, A(512), 2 * d * 3, 6, F32, F32, s=3)
     c("TRANSPOSE I8 (3d rows, S = 2)", SA(0), 0, SB(512), 3 * d * 2, 6, I8, I8, s=2)

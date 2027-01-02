@@ -50,7 +50,7 @@ VOP_TRANSPOSE = 6
 VF_FP, VF_FUNC, VF_M1, VF_M2, VF_RED, VF_SWAPNEG = 0, 1, 4, 6, 8, 10          # bit offsets in flags
 FUNC_NONE, FUNC_EXP, FUNC_RECIP, FUNC_RSQRT, FUNC_ABS = range(5)
 IDX_LIN, IDX_MOD, IDX_DIV, IDX_IMM = range(4)
-RED_NONE, RED_SUM, RED_MAX = range(3)
+RED_NONE, RED_SUM, RED_MAX, RED_ARGMAX = range(4)   # ARGMAX: sa_vefp ARGMAX = 1 (CAPS bit 31)
 MODE_INTERLEAVE = 1
 MODE_GEMV = 2                   # LD: weights streamed into the GEMV unit (docs/k2b_gemv_design.md); w3[49:34] x word,
 GEMV_STRIPS = 8                 # w3[57:50] C step, w3[58] accumulate; at most 8 strips per command
@@ -329,7 +329,7 @@ class SaFuncSim:
         spad = (MEM_SPAD_A, MEM_SPAD_B)
         mem_ok = lambda t, m: m in spad if t == VT_I8 else m == MEM_ACC if t in (VT_I32, VT_F32) else False
         requant = (op_byte >> 5) & 1                                  # integer-only post-op
-        if G == 0 or op > VOP_COPY or func > FUNC_ABS or mo1 == 3 or red == 3 or requant \
+        if G == 0 or op > VOP_COPY or func > FUNC_ABS or mo1 == 3 or requant \
                 or it == VT_I16 or ot == VT_I16 or (red and ot != VT_F32) or t2 == VT_I16:
             raise SaError(ENG_VE, XERR_SHAPE, msg="VE fp shape")
         rows = 1
@@ -379,6 +379,11 @@ class SaFuncSim:
             while acc.shape[1] > 1:
                 acc = fn(acc[:, 0::2], acc[:, 1::2])
             out = np.repeat(acc, d, axis=1).astype(np.uint32)       # rows x D, broadcast
+            if red == RED_ARGMAX:
+                # lane 0 the maximum (as MAX), lanes 1.. the number of its first occurrence in the row
+                # (element (g mod rowlen) * D + l; a NaN above every number, +-0 equal: numpy's argmax)
+                v = F.to_f(y.reshape(rows, rowlen * d)).astype(np.float64)
+                out[:, 1:] = np.argmax(v, axis=1).astype(np.uint32)[:, None]
             self.mem[MEM_ACC][wd * 4 * d:(wd + rows) * 4 * d] = out.view(np.uint8).ravel()
         else:
             y = np.where(vmask, y, np.uint32(0)).astype(np.uint32)

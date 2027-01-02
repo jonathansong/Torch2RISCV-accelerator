@@ -22,7 +22,8 @@ module sa_sched #(
     parameter integer SPAD_WORDS = 16384,
     parameter integer ACC_WORDS  = 8192,
     parameter integer GEMV       = 0,              // LD mode GEMV accepted (sa_gemv present)
-    parameter integer GEMV_MR    = 1               // rows of x per GEMV command the unit takes (1 or 2)
+    parameter integer GEMV_MR    = 1,              // rows of x per GEMV command the unit takes (1 or 2)
+    parameter integer ARGMAX     = 0               // fp VE REDUCE 3 (ARGMAX) accepted
 ) (
     input  wire               clk,
     input  wire               resetn,
@@ -217,7 +218,7 @@ module sa_sched #(
     wire        f_use2 = !v_unary && v_mo2 != 2'd3;
     wire [31:0] f_last1 = v_w1 + f_n1 - 1, f_last2 = v_w2 + f_n2 - 1, f_lastd = v_wd + v_groups - 1;
     wire        fp_shape_ok = v_groups != 0 && v_op <= VOP_COPY && v_func <= 3'd4 && v_mo1 != 2'd3 &&
-                              v_red != 2'd3 && !v_rq && v_it != VT_I16 && v_ot != VT_I16 &&
+                              (v_red != 2'd3 || ARGMAX != 0) && !v_rq && v_it != VT_I16 && v_ot != VT_I16 &&
                               (v_red == 0 || v_ot == VT_F32) &&
                               !(v_mo1 != 0 && v_p1 == 0) && !((v_mo2 == 2'd1 || v_mo2 == 2'd2) && v_mod == 0);
     wire        fp_range_ok = fmem(v_it, v_m1) && (!f_use2 || fmem(v_t2, v_m2)) && fmem(v_ot, v_md) &&

@@ -23,7 +23,9 @@ module sa_legacy #(
     parameter integer PERF       = 1,         // performance counters present (CAPS bit 20)
     parameter integer DESC       = 1,         // descriptor fetch unit present (CAPS bit 21)
     parameter integer GEMV       = 0,         // LD mode GEMV (CAPS bit 25, K2b; bit 26 over PCPI; 2: bit 27)
-    parameter integer GEMV_MR    = 1          // rows of x per GEMV command (2: CAPS bits 28, 29 the row pitch)
+    parameter integer GEMV_MR    = 1,         // rows of x per GEMV command (2: CAPS bits 28, 29 the row pitch)
+    parameter integer MAW        = 32,        // DMA address width; 40: the high DDR segment (CAPS bit 30, M2a)
+    parameter integer ARGMAX     = 0          // fp VE REDUCE ARGMAX (CAPS bit 31)
 ) (
     input  wire                  clk,
     input  wire                  resetn,
@@ -104,6 +106,7 @@ module sa_legacy #(
     localparam [31:0] CAPS     = (DESC != 0 ? 32'h0120_0000 : 32'd0) + (PERF != 0 ? 32'h0010_0000 : 32'd0) +
                                  (GEMV != 0 ? 32'h0600_0000 : 32'd0) + (GEMV == 2 ? 32'h0800_0000 : 32'd0) +
                                  (GEMV != 0 && GEMV_MR >= 2 ? 32'h3000_0000 : 32'd0) +
+                                 (MAW > 32 ? 32'h4000_0000 : 32'd0) + (ARGMAX != 0 ? 32'h8000_0000 : 32'd0) +
                                  32'h00C0_0000 + NPORTS * 65536 + VL * 256 + D;
                                   // [7:0] D, [15:8] VL, [19:16] ports, [20] performance counters,
                                   // [21] descriptor fetch unit, [22] mat_notify / notify_irq (L1),
@@ -115,6 +118,9 @@ module sa_legacy #(
                                   // [27] GEMV two beats per port and cycle (GEMV = 2, 32 B)
                                   // [28] GEMV two rows of x per command (GEMV_MR = 2)
                                   // [29] GEMV row pitch (descriptor w4[15:0], two rows)
+                                  // [30] high DDR segment: device address bit 31 reaches
+                                  //      0x8_0000_0000 + [30:0] (MAW = 40, M2a)
+                                  // [31] fp VE REDUCE ARGMAX (index-carrying max)
     localparam [3:0]  ERR_NONE = 0, ERR_DIM = 1, ERR_ADDR = 2, ERR_RRESP = 3, ERR_BRESP = 4;
 
     // reserved tile slots (last D words of each memory)

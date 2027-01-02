@@ -25,8 +25,11 @@ module sa_unit #(
     parameter integer GEMV       = 0,                 // LD mode GEMV, sa_gemv (K2b; D = 16, DMA_W = 128);
                                                       // 2: two beats per port and cycle (needs HP_ASYNC)
     parameter integer HP_ASYNC   = 0,                 // 1: m0..m3 on hp_aclk through sa_axi_cdc (future_work.md §1.5)
-    parameter integer GEMV_MR    = 1                  // rows of x per GEMV command: 2 (MR = 2,
+    parameter integer GEMV_MR    = 1,                 // rows of x per GEMV command: 2 (MR = 2,
                                                       // docs/multirow_gemv_design.md §4)
+    parameter integer MAW        = 32,                // the DMA masters' address width; 40: device address
+                                                      // bit 31 selects the high DDR (M2a, docs/ddr_addressing_d0.md)
+    parameter integer ARGMAX     = 0                  // fp VE REDUCE ARGMAX (index-carrying max, CAPS bit 31)
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK", X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi, ASSOCIATED_RESET aresetn" *)
     input  wire        aclk,
@@ -73,8 +76,8 @@ module sa_unit #(
     input  wire         s_axi_rready,
 
     // AXI4 master 0 (DMA_W bits): KV260 HP1 (Z1: HP2 via a protocol converter); also the descriptor fetches
-    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ADDR_WIDTH 32, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
-    output wire [31:0]  m0_axi_araddr,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
+    output wire [MAW-1:0] m0_axi_araddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi ARLEN" *)
     output wire [7:0]   m0_axi_arlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi ARSIZE" *)
@@ -100,7 +103,7 @@ module sa_unit #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi RREADY" *)
     output wire         m0_axi_rready,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi AWADDR" *)
-    output wire [31:0]  m0_axi_awaddr,
+    output wire [MAW-1:0] m0_axi_awaddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi AWLEN" *)
     output wire [7:0]   m0_axi_awlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m0_axi AWSIZE" *)
@@ -133,8 +136,8 @@ module sa_unit #(
     output wire         m0_axi_bready,
 
     // AXI4 master 1 (DMA_W bits): KV260 HP3 (-m1_hp 2: HP2); unused when NPORTS <= 1
-    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ADDR_WIDTH 32, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
-    output wire [31:0]  m1_axi_araddr,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
+    output wire [MAW-1:0] m1_axi_araddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi ARLEN" *)
     output wire [7:0]   m1_axi_arlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi ARSIZE" *)
@@ -160,7 +163,7 @@ module sa_unit #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi RREADY" *)
     output wire         m1_axi_rready,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi AWADDR" *)
-    output wire [31:0]  m1_axi_awaddr,
+    output wire [MAW-1:0] m1_axi_awaddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi AWLEN" *)
     output wire [7:0]   m1_axi_awlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m1_axi AWSIZE" *)
@@ -193,8 +196,8 @@ module sa_unit #(
     output wire         m1_axi_bready,
 
     // AXI4 master 2 (DMA_W bits): KV260 HP2 (G5); unused when NPORTS <= 2
-    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ADDR_WIDTH 32, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
-    output wire [31:0]  m2_axi_araddr,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
+    output wire [MAW-1:0] m2_axi_araddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi ARLEN" *)
     output wire [7:0]   m2_axi_arlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi ARSIZE" *)
@@ -220,7 +223,7 @@ module sa_unit #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi RREADY" *)
     output wire         m2_axi_rready,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi AWADDR" *)
-    output wire [31:0]  m2_axi_awaddr,
+    output wire [MAW-1:0] m2_axi_awaddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi AWLEN" *)
     output wire [7:0]   m2_axi_awlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m2_axi AWSIZE" *)
@@ -253,8 +256,8 @@ module sa_unit #(
     output wire         m2_axi_bready,
 
     // AXI4 master 3 (DMA_W bits): KV260 HPC0 or HP0 (G5); unused when NPORTS <= 3
-    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ADDR_WIDTH 32, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
-    output wire [31:0]  m3_axi_araddr,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi ARADDR", X_INTERFACE_PARAMETER = "PROTOCOL AXI4, ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 4, NUM_WRITE_OUTSTANDING 4" *)
+    output wire [MAW-1:0] m3_axi_araddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi ARLEN" *)
     output wire [7:0]   m3_axi_arlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi ARSIZE" *)
@@ -280,7 +283,7 @@ module sa_unit #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi RREADY" *)
     output wire         m3_axi_rready,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi AWADDR" *)
-    output wire [31:0]  m3_axi_awaddr,
+    output wire [MAW-1:0] m3_axi_awaddr,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi AWLEN" *)
     output wire [7:0]   m3_axi_awlen,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m3_axi AWSIZE" *)
@@ -411,7 +414,7 @@ module sa_unit #(
     wire [PKT_W-1:0] ld_pkt, st_pkt, ex_pkt, ve_pkt;
     wire        ld_done, ld_err, st_done, st_err, ex_done, ve_done;
 
-    sa_sched #(.D(D), .SPAD_WORDS(SPAD_WORDS), .ACC_WORDS(ACC_WORDS), .GEMV(GEMV), .GEMV_MR(GEMV_MR)) sched (
+    sa_sched #(.D(D), .SPAD_WORDS(SPAD_WORDS), .ACC_WORDS(ACC_WORDS), .GEMV(GEMV), .GEMV_MR(GEMV_MR), .ARGMAX(ARGMAX)) sched (
         .clk(aclk), .resetn(resetn),
         .in_valid(in_valid), .in_ready(in_ready), .in_pkt(in_pkt),
         .ld_valid(ld_v), .ld_ready(ld_r), .ld_pkt(ld_pkt),
@@ -467,7 +470,7 @@ module sa_unit #(
     wire        lw_two;
     wire [DMA_W-1:0] lw_data;
 
-    sa_legacy #(.D(D), .NPORTS(NPORTS), .VL(D), .SPAD_WORDS(SPAD_WORDS), .ACC_WORDS(ACC_WORDS),
+    sa_legacy #(.D(D), .NPORTS(NPORTS), .MAW(MAW), .ARGMAX(ARGMAX), .VL(D), .SPAD_WORDS(SPAD_WORDS), .ACC_WORDS(ACC_WORDS),
                 .PERF(PERF), .GEMV(GEMV), .GEMV_MR(GEMV_MR)) legacy (
         .clk(aclk), .resetn(resetn),
         .s_axi_awaddr(s_axi_awaddr), .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
@@ -619,7 +622,7 @@ module sa_unit #(
         .ac_en(iac_en), .ac_we(iac_we), .ac_addr(iac_addr), .ac_din(iac_din), .ac_dout(vac_dout),
         .perf_ev(vi_ev));
 
-    sa_vefp #(.D(D), .NB(VEFP_NB), .SPAD_AW(SAW), .ACC_AW(CAW)) vefp (
+    sa_vefp #(.D(D), .NB(VEFP_NB), .SPAD_AW(SAW), .ACC_AW(CAW), .ARGMAX(ARGMAX)) vefp (
         .clk(aclk), .resetn(resetn),
         .cmd_valid(ve_v && ve_to_fp && !vi_busy), .cmd_ready(vf_ready),
         .cmd_src1(ve_pkt[33:2]), .cmd_src2(ve_pkt[65:34]), .cmd_dst(ve_pkt[97:66]),
@@ -893,6 +896,22 @@ module sa_unit #(
     end else begin : no_hp_rst
         assign hp_resetn = resetn;
     end endgenerate
+    // the ports' 32-bit device addresses (after the crossing), mapped at the pins:
+    // MAW = 40 (M2a): bit 31 set -> 0x8_0000_0000 + [30:0] (the high DDR), else the
+    // address itself (the low DDR). Wiring only; a burst never crosses 4 KiB, so
+    // never bit 31.
+    wire [31:0] x0_araddr, x0_awaddr, x1_araddr, x1_awaddr, x2_araddr, x2_awaddr, x3_araddr, x3_awaddr;
+    function [MAW-1:0] seg(input [31:0] a);
+        reg [39:0] pa;
+        begin
+            pa = MAW > 32 && a[31] ? {4'b0, 1'b1, 4'b0, a[30:0]} : {8'b0, a};
+            seg = pa[MAW-1:0];
+        end
+    endfunction
+    assign m0_axi_araddr = seg(x0_araddr);  assign m0_axi_awaddr = seg(x0_awaddr);
+    assign m1_axi_araddr = seg(x1_araddr);  assign m1_axi_awaddr = seg(x1_awaddr);
+    assign m2_axi_araddr = seg(x2_araddr);  assign m2_axi_awaddr = seg(x2_awaddr);
+    assign m3_axi_araddr = seg(x3_araddr);  assign m3_axi_awaddr = seg(x3_awaddr);
     // HP_ASYNC = 0: the pins are the engines' signals (hp_aclk unused, the
     // block design ties it to aclk); 1: each used port crosses to hp_aclk
     // through sa_axi_cdc (future_work.md §1.5 stage 3)
@@ -904,8 +923,8 @@ module sa_unit #(
             .s_wstrb(c0_wstrb), .s_wlast(c0_wlast), .s_wvalid(c0_wvalid), .s_bready(c0_bready),
             .s_arready(c0_arready), .s_rdata(c0_rdata), .s_rresp(c0_rresp), .s_rlast(c0_rlast),
             .s_rvalid(c0_rvalid), .s_awready(c0_awready), .s_wready(c0_wready), .s_bresp(c0_bresp),
-            .s_bvalid(c0_bvalid), .m_araddr(m0_axi_araddr), .m_arlen(m0_axi_arlen),
-            .m_arvalid(m0_axi_arvalid), .m_rready(m0_axi_rready), .m_awaddr(m0_axi_awaddr),
+            .s_bvalid(c0_bvalid), .m_araddr(x0_araddr), .m_arlen(m0_axi_arlen),
+            .m_arvalid(m0_axi_arvalid), .m_rready(m0_axi_rready), .m_awaddr(x0_awaddr),
             .m_awlen(m0_axi_awlen), .m_awvalid(m0_axi_awvalid), .m_wdata(m0_axi_wdata),
             .m_wstrb(m0_axi_wstrb), .m_wlast(m0_axi_wlast), .m_wvalid(m0_axi_wvalid),
             .m_bready(m0_axi_bready), .m_arready(m0_axi_arready), .m_rdata(m0_axi_rdata),
@@ -914,11 +933,11 @@ module sa_unit #(
             .m_bvalid(m0_axi_bvalid));
     end else begin : pin0
         assign c0_rdata1 = 0; assign c0_rresp1 = 0; assign c0_rlast1 = 0; assign c0_rvalid1 = 0;
-        assign m0_axi_araddr = c0_araddr;
+        assign x0_araddr = c0_araddr;
         assign m0_axi_arlen = c0_arlen;
         assign m0_axi_arvalid = c0_arvalid;
         assign m0_axi_rready = c0_rready;
-        assign m0_axi_awaddr = c0_awaddr;
+        assign x0_awaddr = c0_awaddr;
         assign m0_axi_awlen = c0_awlen;
         assign m0_axi_awvalid = c0_awvalid;
         assign m0_axi_wdata = c0_wdata;
@@ -944,8 +963,8 @@ module sa_unit #(
             .s_wstrb(c1_wstrb), .s_wlast(c1_wlast), .s_wvalid(c1_wvalid), .s_bready(c1_bready),
             .s_arready(c1_arready), .s_rdata(c1_rdata), .s_rresp(c1_rresp), .s_rlast(c1_rlast),
             .s_rvalid(c1_rvalid), .s_awready(c1_awready), .s_wready(c1_wready), .s_bresp(c1_bresp),
-            .s_bvalid(c1_bvalid), .m_araddr(m1_axi_araddr), .m_arlen(m1_axi_arlen),
-            .m_arvalid(m1_axi_arvalid), .m_rready(m1_axi_rready), .m_awaddr(m1_axi_awaddr),
+            .s_bvalid(c1_bvalid), .m_araddr(x1_araddr), .m_arlen(m1_axi_arlen),
+            .m_arvalid(m1_axi_arvalid), .m_rready(m1_axi_rready), .m_awaddr(x1_awaddr),
             .m_awlen(m1_axi_awlen), .m_awvalid(m1_axi_awvalid), .m_wdata(m1_axi_wdata),
             .m_wstrb(m1_axi_wstrb), .m_wlast(m1_axi_wlast), .m_wvalid(m1_axi_wvalid),
             .m_bready(m1_axi_bready), .m_arready(m1_axi_arready), .m_rdata(m1_axi_rdata),
@@ -954,11 +973,11 @@ module sa_unit #(
             .m_bvalid(m1_axi_bvalid));
     end else begin : pin1
         assign c1_rdata1 = 0; assign c1_rresp1 = 0; assign c1_rlast1 = 0; assign c1_rvalid1 = 0;
-        assign m1_axi_araddr = c1_araddr;
+        assign x1_araddr = c1_araddr;
         assign m1_axi_arlen = c1_arlen;
         assign m1_axi_arvalid = c1_arvalid;
         assign m1_axi_rready = c1_rready;
-        assign m1_axi_awaddr = c1_awaddr;
+        assign x1_awaddr = c1_awaddr;
         assign m1_axi_awlen = c1_awlen;
         assign m1_axi_awvalid = c1_awvalid;
         assign m1_axi_wdata = c1_wdata;
@@ -984,8 +1003,8 @@ module sa_unit #(
             .s_wstrb(c2_wstrb), .s_wlast(c2_wlast), .s_wvalid(c2_wvalid), .s_bready(c2_bready),
             .s_arready(c2_arready), .s_rdata(c2_rdata), .s_rresp(c2_rresp), .s_rlast(c2_rlast),
             .s_rvalid(c2_rvalid), .s_awready(c2_awready), .s_wready(c2_wready), .s_bresp(c2_bresp),
-            .s_bvalid(c2_bvalid), .m_araddr(m2_axi_araddr), .m_arlen(m2_axi_arlen),
-            .m_arvalid(m2_axi_arvalid), .m_rready(m2_axi_rready), .m_awaddr(m2_axi_awaddr),
+            .s_bvalid(c2_bvalid), .m_araddr(x2_araddr), .m_arlen(m2_axi_arlen),
+            .m_arvalid(m2_axi_arvalid), .m_rready(m2_axi_rready), .m_awaddr(x2_awaddr),
             .m_awlen(m2_axi_awlen), .m_awvalid(m2_axi_awvalid), .m_wdata(m2_axi_wdata),
             .m_wstrb(m2_axi_wstrb), .m_wlast(m2_axi_wlast), .m_wvalid(m2_axi_wvalid),
             .m_bready(m2_axi_bready), .m_arready(m2_axi_arready), .m_rdata(m2_axi_rdata),
@@ -994,11 +1013,11 @@ module sa_unit #(
             .m_bvalid(m2_axi_bvalid));
     end else begin : pin2
         assign c2_rdata1 = 0; assign c2_rresp1 = 0; assign c2_rlast1 = 0; assign c2_rvalid1 = 0;
-        assign m2_axi_araddr = c2_araddr;
+        assign x2_araddr = c2_araddr;
         assign m2_axi_arlen = c2_arlen;
         assign m2_axi_arvalid = c2_arvalid;
         assign m2_axi_rready = c2_rready;
-        assign m2_axi_awaddr = c2_awaddr;
+        assign x2_awaddr = c2_awaddr;
         assign m2_axi_awlen = c2_awlen;
         assign m2_axi_awvalid = c2_awvalid;
         assign m2_axi_wdata = c2_wdata;
@@ -1024,8 +1043,8 @@ module sa_unit #(
             .s_wstrb(c3_wstrb), .s_wlast(c3_wlast), .s_wvalid(c3_wvalid), .s_bready(c3_bready),
             .s_arready(c3_arready), .s_rdata(c3_rdata), .s_rresp(c3_rresp), .s_rlast(c3_rlast),
             .s_rvalid(c3_rvalid), .s_awready(c3_awready), .s_wready(c3_wready), .s_bresp(c3_bresp),
-            .s_bvalid(c3_bvalid), .m_araddr(m3_axi_araddr), .m_arlen(m3_axi_arlen),
-            .m_arvalid(m3_axi_arvalid), .m_rready(m3_axi_rready), .m_awaddr(m3_axi_awaddr),
+            .s_bvalid(c3_bvalid), .m_araddr(x3_araddr), .m_arlen(m3_axi_arlen),
+            .m_arvalid(m3_axi_arvalid), .m_rready(m3_axi_rready), .m_awaddr(x3_awaddr),
             .m_awlen(m3_axi_awlen), .m_awvalid(m3_axi_awvalid), .m_wdata(m3_axi_wdata),
             .m_wstrb(m3_axi_wstrb), .m_wlast(m3_axi_wlast), .m_wvalid(m3_axi_wvalid),
             .m_bready(m3_axi_bready), .m_arready(m3_axi_arready), .m_rdata(m3_axi_rdata),
@@ -1034,11 +1053,11 @@ module sa_unit #(
             .m_bvalid(m3_axi_bvalid));
     end else begin : pin3
         assign c3_rdata1 = 0; assign c3_rresp1 = 0; assign c3_rlast1 = 0; assign c3_rvalid1 = 0;
-        assign m3_axi_araddr = c3_araddr;
+        assign x3_araddr = c3_araddr;
         assign m3_axi_arlen = c3_arlen;
         assign m3_axi_arvalid = c3_arvalid;
         assign m3_axi_rready = c3_rready;
-        assign m3_axi_awaddr = c3_awaddr;
+        assign x3_awaddr = c3_awaddr;
         assign m3_axi_awlen = c3_awlen;
         assign m3_axi_awvalid = c3_awvalid;
         assign m3_axi_wdata = c3_wdata;
