@@ -120,6 +120,7 @@ PicoRV32 control core). Start with `README.md`, then
 - High DDR addressing (the plan v1.2 of 2026-12-30, M2a + Qwen3-1.7B): D0-B done on the sim,
   `docs/ddr_addressing_d0.md` (one allocation per parameter, no splitting needed; trace with
   `SA_ALLOC_TRACE=<file>`, `compiler/tests/alloc_trace.py`); D0-C done (the bindings the core's
-  RISC-V code accesses, ext word 28, checked by the loader; `SA_CORE_LIMIT` tests it); D0-A (a high u-dma-buf pool) changes
-  the boot configuration: ask first.
+  RISC-V code accesses, ext word 28, checked by the loader; `SA_CORE_LIMIT` tests it); D0-A: on the board a 256 MiB high pool
+  (`udmabuf1` at 0x8_0000_0000, `accel_mem_high_dtb.sh`; the previous DTB is
+  `/boot/firmware/user-override.dtb.pre-d0a`); each pool size is a DTB change and a reboot: ask first.
 - Next: `docs/future_work.md` §5 (CI, codegen report and what-if, MoE items, device argmax / Top-k, MoE prefill, FP16 GEMV; W4A8 is not planned).

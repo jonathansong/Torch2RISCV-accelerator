@@ -2,8 +2,7 @@
 
 Status (2027-01-02): D0-B done on the sim (§2–§4). It gives a Go: no parameter
 splitting is needed. The address audit is in §5. D0-C done (§6). D0-A (a second
-u-dma-buf pool in the high DDR) changes the board's device tree and needs a reboot;
-it has not started.
+u-dma-buf pool in the high DDR, §7) passes at 256 MiB on the board; 768 MiB is next.
 
 This file records the measurements behind stage D0 of the high DDR plan.
 The plan itself (v1.2, 2026-12-30) is not in the repository. In short:
@@ -259,12 +258,57 @@ earlier build's.
 the lists carry the `ctl:*` owner tag (§1). The two-pool arena keeps them in the low
 pool, so they need no check of their own.
 
-## 7. Next
+## 7. D0-A: a pool in the high DDR
 
-- D0-A on the board:
-  - save the device tree, the boot arguments and the rollback path;
-  - add a reusable reserved-memory pool in the high DDR, with a second u-dma-buf node;
-  - measure 256 → 512 MiB and check MemAvailable.
-  - This changes the boot configuration and needs the user's approval and a reboot.
+### 7.1 The board before the change (2027-01-02)
+
+Measured with a read-only inspection (`build/d0a/d0a_inspect.sh`):
+
+| Item | Measured |
+|---|---|
+| High DDR | `0x8_0000_0000`–`0x8_7FFF_FFFF`, System RAM. The kernel's early reservations sit at its top (`0x8_7B00_0000` and up); its start is free |
+| Low pool | `accel@10000000`, reusable, 1536 MiB, held by `udmabuf0` from boot (dma-mask 32, sync-mode 2) |
+| u-dma-buf | 5.5.0: `dma-mask`, `memory-region`, up to 8 devices |
+| Global CMA | 128 MiB at `0x07c0_0000` (`cma=128M` after the boot script's `cma=1000M`) |
+| IOMMU | the SMMU is on, but the u-dma-buf nodes have no `iommus`: a bus address is the physical one |
+| MemAvailable | 1781 MB idle |
+| Granite's prefill bundle run (`board_llm.py`, drop_caches first) | MemAvailable min 1620 MB; RSS of `python3` and `sa-llm-run` at most 158 MB. MemFree falls to 76 MB, but that is the irpa's page cache, which can be reclaimed |
+
+### 7.2 The DTB
+
+`boards/kv260/scripts/accel_mem_high_dtb.sh BASE SIZE` starts from the installed
+`/boot/firmware/user-override.dtb` (or from `DTB_SRC`) and adds two nodes:
+- a reusable `shared-dma-pool`, `accel_hi@<BASE>`;
+- a u-dma-buf node `udmabuf-accel-hi` with `device-name = "udmabuf1"`,
+  `dma-mask = <40>` and `sync-mode = <2>`, as the low pool's.
+
+The installed DTB differs from the running tree only in `bootargs`, which U-Boot
+rewrites at each boot. The previous DTB stays on the board as
+`user-override.dtb.pre-d0a`, with a copy on the host in `build/d0a/`. The launcher
+keeps `/dev/udmabuf0` (`SA_UDMABUF`), so the existing bundles do not see the new
+pool.
+
+### 7.3 256 MiB at `0x8_0000_0000`
+
+- **Boot.** The kernel creates the pool ("created CMA memory pool at
+  0x0000000800000000, size 256 MiB"), and `udmabuf1` takes it at the module's load:
+  phys `0x8_0000_0000`, 268435456 bytes. The low pool is unchanged.
+- **Memory.** MemAvailable falls by the pool's size, to 1523 MB idle.
+- **CPU check** (`boards/kv260/scripts/accel_mem_high_check.py`, root): two patterns
+  over all 256 MiB written through `/dev/udmabuf1` and read back, with 0 words
+  different. A signature in three places of `udmabuf0` is unchanged after each
+  pattern, so the high writes are not aliased onto the low pool from the ARM.
+- **Regression.** Granite's prefill bundle (`llm`) passes, logits bit-exact in 5 / 5
+  steps. MemAvailable min 1378 MB during the run, about 240 MB below the run without
+  the pool. Logs: `build/d0a/256/`.
+
+The PL does not reach the new pool until the M2a overlay (D1 / D2). This is the CPU
+side only.
+
+## 8. Next
+
+- D0-A at 768 MiB (the plan's first target; DTB ready on the board in `~/d0a/768`),
+  then the serving path's memory (vLLM's Python) with the pool in place. Each size
+  is a DTB change and a reboot.
 - A board run of the same traces (`SA_ALLOC_TRACE` with the aarch64 `sa-llm-run`)
   once the board is reachable. It should match §2.
