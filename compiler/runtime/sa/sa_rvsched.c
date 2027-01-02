@@ -195,7 +195,9 @@ static iree_status_t sa_rvs_r5_load(sa_rvsched_t* s, const char* dir) {
   if (got != 3) return iree_make_status(IREE_STATUS_DATA_LOSS, "sa r5: %s is not '<symbol> <n> <bytes>'", path);
   s->r5_n = n;
   uint32_t args_off = sa_align64(bytes);
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc(sa_context_data_allocator(c), args_off + 68u * 4u + 64u, &s->r5_raw));
+  iree_status_t st = SA_TAGGED("ctl:rvsched_args", iree_allocator_malloc(sa_context_data_allocator(c),
+                                                                          args_off + 68u * 4u + 64u, &s->r5_raw));
+  IREE_RETURN_IF_ERROR(st);
   uint8_t* code = (uint8_t*)(((uintptr_t)s->r5_raw + 63) & ~(uintptr_t)63);
   snprintf(path, sizeof(path), "%s/r5.bin", dir);
   f = fopen(path, "rb");
@@ -258,7 +260,8 @@ iree_status_t sa_rvsched_end_pass(sa_rvsched_t* s) {
     o = sa_align64(o + 4u * RVS_O_STRIDE(s->rows) * s->max_steps);
     s->table_bytes = o;
     iree_allocator_t a = sa_context_data_allocator(c);
-    IREE_RETURN_IF_ERROR(iree_allocator_malloc(a, (iree_host_size_t)o + 64, &s->raw));
+    iree_status_t st = SA_TAGGED("ctl:rvsched_table", iree_allocator_malloc(a, (iree_host_size_t)o + 64, &s->raw));
+    IREE_RETURN_IF_ERROR(st);
     s->table = (uint8_t*)(((uintptr_t)s->raw + 63) & ~(uintptr_t)63);
     IREE_RETURN_IF_ERROR(sa_context_phys(c, s->table, &s->table_phys));
     const char* r5 = getenv("SA_R5");

@@ -447,6 +447,22 @@ static iree_status_t sa_device_queue_dealloca(
   return sa_device_queue_op_end(device, signal_semaphore_list, iree_ok_status());
 }
 
+// SA_ALLOC_TRACE: where a file read lands (the parameters).
+static void sa_device_trace_read(iree_hal_buffer_t* target, iree_device_size_t offset, iree_device_size_t length,
+                                 uint64_t file_offset) {
+  sa_context_t* c = NULL;
+  if (!sa_trace_on() || !length || !iree_status_is_ok(sa_context_get(&c))) return;
+  iree_hal_buffer_mapping_t m;
+  iree_status_t st = iree_hal_buffer_map_range(target, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ,
+                                               offset, length, &m);
+  if (!iree_status_is_ok(st)) {
+    iree_status_ignore(st);
+    return;
+  }
+  sa_trace_read(c, m.contents.data, length, file_offset);
+  iree_status_ignore(iree_hal_buffer_unmap_range(&m));
+}
+
 // Device memory is host mapped and the queue is synchronous: a file is read
 // straight into the target, a memory file copied from its storage.
 static iree_status_t sa_device_queue_read(
@@ -457,6 +473,7 @@ static iree_status_t sa_device_queue_read(
     iree_hal_buffer_t* target_buffer, iree_device_size_t target_offset,
     iree_device_size_t length, iree_hal_read_flags_t flags) {
   IREE_RETURN_IF_ERROR(iree_hal_file_validate_access(source_file, IREE_HAL_MEMORY_ACCESS_READ));
+  sa_device_trace_read(target_buffer, target_offset, length, source_offset);
   iree_hal_buffer_t* storage_buffer = iree_hal_file_storage_buffer(source_file);
   if (storage_buffer) {
     return iree_hal_device_queue_copy(base_device, queue_affinity, wait_semaphore_list, signal_semaphore_list,

@@ -1,0 +1,214 @@
+# High DDR addressing: stage D0
+
+Status (2027-01-02): D0-B done on the sim (§2–§4). It gives a Go: no parameter
+splitting is needed. The address audit is in §5. D0-A (a second u-dma-buf pool in
+the high DDR) changes the board's device tree and needs a reboot; it has not started.
+
+This file records the measurements behind stage D0 of the high DDR plan.
+The plan itself (v1.2, 2026-12-30) is not in the repository. In short:
+- it keeps the 32-bit device address (DVA) of descriptors, BASE / PARAM and the
+  core's code;
+- it maps DVA bit 31 to the high DDR segment (`0x8_0000_0000`) at the DMA masters'
+  outputs (M2a);
+- it adds a second memory pool there, next to today's 1536 MiB low pool;
+- it targets Qwen3-1.7B W8A8.
+
+D0 has three parts:
+- **D0-A**: can Linux give a contiguous high pool?
+- **D0-B**: what do the runtime's allocations look like? Can each one be placed in
+  one pool, and does any allocation the core reads directly have to stay low?
+- **D0-C**: compiler metadata for the bindings the core reads directly, and a loader
+  check on them.
+
+## 1. Method
+
+The runtime writes an allocation trace when `SA_ALLOC_TRACE=<file>` is set
+(`sa_context.c`, off by default). Each record is one line:
+
+| Line | Written when |
+|---|---|
+| `w` | the window's physical base and the heap's size |
+| `a` / `f` | an arena allocation or free: block offset, size asked, block size, owner |
+| `r` | a file read lands in device memory (`sa_device_queue_read`): the parameters |
+| `u` | an export's binding lands in an allocation, once per (export, binding, allocation); `rv` when the export's RISC-V code runs on the core, `desc` for a descriptor list |
+
+The runtime tags its own allocations with an owner (`SA_TAGGED`, `ctl:*`): lists,
+templates, RISC-V code, scratch and rvsched tables. IREE's allocations carry the tag
+`iree`.
+
+`compiler/tests/alloc_trace.py` replays a trace. It classifies each allocation, using
+the bundle's `sa_packed.irpa` index for the parameters:
+
+| Class | What it holds |
+|---|---|
+| weight | an irpa weight entry |
+| kv | the KV cache's initial value (`kc`, `vcN`) |
+| const | a file read that is not an irpa entry (the module's own constants) |
+| ctl | the runtime's own allocations |
+| iree | the module's transients |
+
+From the replay it reports:
+- the peak and the peak by class;
+- the largest allocations;
+- fragmentation at the peak;
+- the allocations handed to code on the core;
+- bindings that fall outside their allocation.
+
+Each run is 17 tokens on the sim (a 16-token prefill chunk, one decode step, one
+generated token) with the bundles of record. The board's runtime allocates the same
+way: the same code, the window's base aside. The board was not reachable that day.
+
+```
+SA_ALLOC_TRACE=build/d0b/<bundle>.trace sa-llm-run --device=sa --module=<bundle>/sa.vmfb \
+    --parameters=model=<bundle>/sa_packed.irpa $(cat <bundle>/sa_args.txt) --tokens=<17> --generate=1
+compiler/tests/alloc_trace.py build/d0b/*.trace --json build/d0b/summary.json
+```
+
+Granite also needs `SA_RV=build/moe/granite/g5_p16/rv SA_RV_ONLY=rv_only`.
+
+## 2. Results
+
+All sizes are in MiB.
+
+| Bundle | Peak | Weights | Largest weight | KV | Transients at the peak | const | ctl |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SmolLM2-135M (`hfgen_smollm2c_v31`, T 2048) | 155.6 | 128.3 in 211 | 27.0 (lm_head) | 22.6 | 0.5 | 2.6 | 1.6 |
+| Gemma-3-270M (`gemmac_v31`, T 512) | 270.1 | 255.6 in 127 | 160.0 (lm_head) | 4.6 | 1.5 | 5.1 | 3.2 |
+| Qwen3-0.6B (`qwen3c_v31`, T 2048) | 689.9 | 568.4 in 197 | 148.4 (lm_head) | 112.4 | 1.3 | 6.0 | 1.8 |
+| Llama-3.2-1B (`llamac_v31`, T 2048) | 1219.5 | 1178.5 in 113 | 250.5 (lm_head) | 32.1 | 1.8 | 5.0 | 2.0 |
+| Granite-3.1-1B-A400M (`moe_g5_p16`, T 2048, prefill) | 1359.2 | 1272.8 in 193 | 48.0 (lm_head) | 72.6 | 1.2 | 8.1 | 4.6 |
+
+Each peak equals the device memory peak of the release record
+(`docs/results_v3.1.md`: 155.6, 270.1, 689.9, 1219.5) and of Granite's
+prefill bundle (1359.2, §16 of `moe_prefill_design.md`).
+
+## 3. What the trace shows
+
+1. **One allocation per parameter.**
+   - IREE's parameter load gives each irpa entry its own device allocation.
+   - The largest allocation is the shared embedding / classifier table (lm_head).
+     Every layer matrix is at most 16 MiB (Llama's MLP, Granite's experts).
+   - No allocation packs the weights together. The plan's D0-B risk (one large
+     parameter allocation, to be split in the export or the parameter load:
+     1–2 weeks) does not occur.
+2. **The KV cache is one allocation.**
+   - `kc` and all the `vcN` globals share a single buffer: the module's mutable
+     globals, packed by IREE.
+   - It is 112.4 MiB for Qwen3-0.6B at T = 2048. The cache holds two copies (the
+     packed K and V), not the plan's three.
+3. **The transients are small.**
+   - IREE suballocates every dispatch's buffers from 15 slabs of at most 1.3 MiB,
+     shared by hundreds of exports.
+   - At the peak they hold 0.5–1.8 MiB.
+4. **No fragmentation.**
+   - The parameters are allocated once at load, before any dispatch.
+   - At the peak there is no free run below the high-water mark. Granite has one of
+     0.8 MiB.
+5. **Every binding stays inside its allocation.**
+   - 0 bindings fall outside the arena or past their allocation's end, in all five
+     runs.
+   - A range check per binding (the plan's `sa_context_translate_range`) can hold
+     without exceptions for the bundles of record.
+6. **What the core reads directly.**
+   - With the board's defaults (plan A off), only the MoE `rv_only` exports hand
+     bindings to code on the core: the decode Top-k, and the prefill router's Top-k
+     and grouping.
+   - Their bindings are 3 of the transient slabs (0.013, 0.97 and 0.97 MiB). The
+     same slabs are bound by 42–880 list exports.
+   - So the low-pool rule applies to whole transient slabs, not to single buffers.
+   - Plan A (`SA_RV`) hands every binding of an export to its code. Only its
+     LDPARAM / `ldword` loads read DDR from the core; the rest goes to the DMA
+     through PCPI. Which bindings those loads read is known only to the compiler
+     (D0-C).
+   - The descriptor path's LDPARAM is not a core read: `sa_cmdfetch` fetches the
+     64-byte block through m0 (§5).
+
+## 4. Placement for the target models
+
+The size rule can carry the placement: weights of several MiB and the KV cache go
+high first, everything under the threshold stays low. The transients, constants and
+the runtime's own buffers are all under 10 MiB, so they stay low. D0-C's check keeps
+this rule from being a correctness condition.
+
+**Qwen3-1.7B** (28 layers, hidden 2048, FFN 6144, 8 KV heads of 128, tied
+embedding). The sizes follow from Qwen3-0.6B's trace with the 1.7B shapes:
+
+| Allocation | MiB | Count |
+|---|---:|---:|
+| q / o | 4 each | 56 |
+| k / v | 2 each | 56 |
+| gate / up / down | 12 each | 84 |
+| layers in all | 1344 | 196 |
+| lm_head (the shared table) | 296.8 | 1 |
+| KV cache, one slot, T = 2048 | 112.4 | 1 (same shapes as 0.6B) |
+| const, ctl, transients | about 15 | |
+| total | about 1769 | |
+
+- **One layout.** lm_head, the KV cache, the small allocations and 22 layers fill
+  1481 MiB of the low pool. The other 6 layers (288 MiB) go high.
+- **High pool.** A high pool of 384 MiB holds one slot with margin. A second slot
+  adds 112.4 MiB of KV: that needs a 512 MiB high pool.
+- **Largest allocation.** It is 296.8 MiB, so it fits either pool.
+
+**Qwen2.5-1.5B** (28 layers, hidden 1536, FFN 8960, 2 KV heads, tied):
+- 44.6 MiB a layer, 1249 MiB of layers;
+- lm_head 222.6 MiB, KV 28 MiB;
+- about 1515 MiB in all, which fills the 1536 MiB low pool almost alone. It needs
+  the high pool to run with margin.
+
+## 5. Address audit
+
+### 5.1 The DMA masters (RTL and the block design)
+
+| Master | PS port (v3.1 overlay, `.hwh`) | Carries | Address |
+|---|---|---|---|
+| `m0_axi` | S_AXI_HP1_FPD, HP1_DDR_LOW | LD / GEMV port 0 reads; writes of port 0; the descriptor fetch and LDPARAM (`sa_cmdfetch`, muxed on its read channel) | 32 bits |
+| `m1_axi` | S_AXI_HP3_FPD, HP3_DDR_LOW | LD / GEMV / ST port 1 | 32 bits |
+| `m2_axi` | S_AXI_HP2_FPD, HP2_DDR_LOW | port 2 | 32 bits |
+| `m3_axi` | S_AXI_HP0_FPD, HP0_DDR_LOW | port 3 | 32 bits |
+| PicoRV32 `mem_axi` (`pico_native`) | S_AXI_HPC1_FPD, HPC1_DDR_LOW; `0x8000_0000` is the unit's registers | the ring, completions, the core's own loads | 32 bits |
+
+- **Address sources.** Every DMA address comes from one of these:
+  - the 32-bit DDR field of a command packet (`sa_defs.vh` `[33:2]`);
+  - the descriptor fetch's `w1 + BASE[sel]` (`sa_cmdfetch.v`), a 32-bit add;
+  - `row_ddr + off` in `sa_ld.v` / `sa_st.v`, 32-bit adds.
+- **Bursts.** LD and ST split bursts at 4 KiB (`lanes_4k`), so no burst crosses
+  `0x8000_0000` unless an allocation does.
+- **The read bridge.** `sa_axi_cdc` passes 32-bit addresses.
+- **The block design.** `kv260_bd.tcl` assigns each `m<i>_axi` only
+  `[0, 0x8000_0000)` → `HPx_DDR_LOW` (`ddr_low_seg`).
+- **M2a's RTL change.** One translation per master output, after the CDC or before
+  it, with the 40-bit address going to the PS ports. The PS ports take 49 bits. The
+  BD also has to assign `HPx_DDR_HIGH` to m0–m3.
+- **The core stays as it is.** PicoRV32 keeps its map: `0x8000_0000` and up are the
+  unit's registers, its local memory and its CSR window.
+
+### 5.2 The runtime
+
+- **Window check.** `sa_transport_board.c` checks that the window ends at or below
+  `SA_BOARD_DDR_LIMIT` (2 GiB). It keeps one window, `mem` / `mem_phys` /
+  `mem_size`.
+- **`sa_context_phys`.** It returns a 32-bit address for any pointer in the window,
+  without a length. Its callers:
+  - the bindings (`sa_export_regs`, the RISC-V call);
+  - the lists, the batch and the templates;
+  - the RISC-V code and scratch (`sa_rv.c`), and the rvsched tables.
+- **`sa_export_regs`.** It forms BASE as `phys + (uint32_t)add`, a 32-bit add
+  without a range check. `sa_context_batch_copy` checks its source and destination
+  with `sa_context_phys` only.
+- **The arena.** It is one first-fit list over the window. A second pool needs a
+  second list and the placement rule of §4. The IREE side can stay as it is: its
+  allocations already arrive one per parameter.
+
+## 6. Next
+
+- D0-A on the board:
+  - save the device tree, the boot arguments and the rollback path;
+  - add a reusable reserved-memory pool in the high DDR, with a second u-dma-buf node;
+  - measure 256 → 512 MiB and check MemAvailable.
+  - This changes the boot configuration and needs the user's approval and a reboot.
+- D0-C: the compiler lists, per export, the bindings its RISC-V code loads directly
+  (LDPARAM / `ldword` in `SahwToRiscv.cpp`, the rv_only exports). The loader
+  rejects such a binding outside the low pool.
+- A board run of the same traces (`SA_ALLOC_TRACE` with the aarch64 `sa-llm-run`)
+  once the board is reachable. It should match §2.

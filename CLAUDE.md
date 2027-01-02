@@ -117,4 +117,8 @@ PicoRV32 control core). Start with `README.md`, then
   embedded RISC-V code, run whatever `SA_RV` says on the board).
 - Two sequences in serving: done (P1–P5, `docs/two_sequence_serving_design.md` §8; board
   bundles `build/deploy_hfgen_{qwen3,llama}c_s2`, on the board with `/home/ubuntu/p5`).
+- High DDR addressing (the plan v1.2 of 2026-12-30, M2a + Qwen3-1.7B): D0-B done on the sim,
+  `docs/ddr_addressing_d0.md` (one allocation per parameter, no splitting needed; trace with
+  `SA_ALLOC_TRACE=<file>`, `compiler/tests/alloc_trace.py`); D0-A (a high u-dma-buf pool) changes
+  the boot configuration: ask first.
 - Next: `docs/future_work.md` §5 (CI, codegen report and what-if, MoE items, device argmax / Top-k, MoE prefill, FP16 GEMV; W4A8 is not planned).

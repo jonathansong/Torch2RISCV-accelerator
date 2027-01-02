@@ -47,7 +47,8 @@ static iree_status_t sa_rv_load(sa_context_t* c) {
     if (only) snprintf(sa_rv.only, sizeof(sa_rv.only), "%s", only);
     // the argument block and the transport's scratch (the image's are after its code)
     void* raw = NULL;
-    IREE_RETURN_IF_ERROR(iree_allocator_malloc(sa_context_data_allocator(c), 64 + 64 * 4 + 256, &raw));
+    iree_status_t st = SA_TAGGED("ctl:rvscratch", iree_allocator_malloc(sa_context_data_allocator(c), 64 + 64 * 4 + 256, &raw));
+    IREE_RETURN_IF_ERROR(st);
     sa_rv.scratch = (uint32_t*)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
     IREE_RETURN_IF_ERROR(sa_context_phys(c, sa_rv.scratch, &sa_rv.scratch_phys));
     sa_rv.state = 3;
@@ -69,7 +70,8 @@ static iree_status_t sa_rv_load(sa_context_t* c) {
   fseek(f, 0, SEEK_SET);
   iree_allocator_t a = sa_context_data_allocator(c);
   void* raw = NULL;
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc(a, (iree_host_size_t)size + 64 + 64 * 4 + 256, &raw));
+  iree_status_t st = SA_TAGGED("ctl:rvimage", iree_allocator_malloc(a, (iree_host_size_t)size + 64 + 64 * 4 + 256, &raw));
+  IREE_RETURN_IF_ERROR(st);
   uint8_t* code = (uint8_t*)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
   size_t got = fread(code, 1, (size_t)size, f);
   fclose(f);
@@ -105,7 +107,8 @@ static iree_status_t sa_rv_load(sa_context_t* c) {
 static iree_status_t sa_rv_scratch_alloc(sa_context_t* c) {
   if (sa_rv.scratch) return iree_ok_status();
   void* raw = NULL;
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc(sa_context_data_allocator(c), 64 + 64 * 4 + 256, &raw));
+  iree_status_t st = SA_TAGGED("ctl:rvscratch", iree_allocator_malloc(sa_context_data_allocator(c), 64 + 64 * 4 + 256, &raw));
+  IREE_RETURN_IF_ERROR(st);
   sa_rv.scratch = (uint32_t*)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
   return sa_context_phys(c, sa_rv.scratch, &sa_rv.scratch_phys);
 }

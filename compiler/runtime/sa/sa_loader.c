@@ -227,6 +227,11 @@ static iree_status_t sa_executable_issue_call(iree_hal_local_executable_t* base,
   if (x->rv_only)
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                             "sa: MoE Top-2 requires the embedded RISC-V dispatch path");
+  if (sa_trace_on()) {
+    for (uint32_t i = 0; i < dispatch_state->binding_count; ++i)
+      sa_trace_use(e->context, "desc", x->name, i, dispatch_state->binding_ptrs[i],
+                   dispatch_state->binding_lengths ? dispatch_state->binding_lengths[i] : 0);
+  }
   uint32_t regs[24], vals[24], n = 0;
   IREE_RETURN_IF_ERROR(sa_export_regs(e, x, dispatch_state->binding_count, dispatch_state->binding_ptrs,
                                       dispatch_state->constant_count, dispatch_state->constants, regs, vals, &n));
@@ -263,6 +268,11 @@ iree_status_t sa_executable_append(iree_hal_executable_t* executable, uint32_t o
                             "sa: '%.*s' has RISC-V code only (the MoE Top-2): on the board its executable's "
                             "embedded code (compiled for it), on the sim SA_RV=<a directory with its host build, "
                             "compiler/tests/rv_image.py>", (int)x->name.size, x->name.data);
+  if (sa_trace_on()) {  // rv: the export's RISC-V code runs on the core with these bindings; desc: a list
+    for (uint32_t i = 0; i < binding_count; ++i)
+      sa_trace_use(e->context, xm->rv_state == 2 ? "rv" : "desc", x->name, i, binding_ptrs[i],
+                   binding_lengths ? binding_lengths[i] : 0);
+  }
   if (xm->rv_state == 2) {
     uint32_t phys[16];
     for (uint32_t i = 0; i < binding_count && i < 16; ++i) {
@@ -425,8 +435,8 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
   memcpy(e->strings, data.data + h.strings_offset, h.strings_bytes);
   e->base.dispatch_attrs = e->attrs;
 
-  iree_status_t status = iree_allocator_malloc_aligned(sa_context_data_allocator(context), h.templates_bytes, 64,
-                                                       0, &e->templates);
+  iree_status_t status = SA_TAGGED("ctl:templates", iree_allocator_malloc_aligned(sa_context_data_allocator(context),
+                                                                               h.templates_bytes, 64, 0, &e->templates));
   uint32_t tmpl_phys = 0;
   if (iree_status_is_ok(status)) {
     memcpy(e->templates, data.data + h.templates_offset, h.templates_bytes);
@@ -501,7 +511,8 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
       total += (n + 63u) & ~63u;
     }
     if (iree_status_is_ok(status) && total) {
-      status = iree_allocator_malloc_aligned(sa_context_data_allocator(context), total, 64, 0, &e->rvcode);
+      status = SA_TAGGED("ctl:rvcode", iree_allocator_malloc_aligned(sa_context_data_allocator(context), total, 64, 0,
+                                                                     &e->rvcode));
     }
     uint32_t code_phys = 0, pos = 0;
     if (iree_status_is_ok(status) && total) status = sa_context_phys(context, e->rvcode, &code_phys);

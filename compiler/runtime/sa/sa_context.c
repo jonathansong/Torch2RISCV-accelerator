@@ -26,6 +26,28 @@ static void sa_desc_setreg(uint64_t* w, uint32_t n, const uint32_t* regs, const 
   w[1] = sel;
 }
 
+// ---------------------------------------------------------------- trace
+const char* sa_alloc_tag = NULL;
+static FILE* sa_trace_fh = NULL;
+static int sa_trace_state = 0;   // 0 not opened, 1 off, 2 on
+static uint64_t sa_trace_seq = 0;
+
+static FILE* sa_trace(void) {
+  if (sa_trace_state == 0) {
+    const char* p = getenv("SA_ALLOC_TRACE");
+    sa_trace_fh = p && *p ? fopen(p, "w") : NULL;
+    sa_trace_state = sa_trace_fh ? 2 : 1;
+  }
+  return sa_trace_fh;
+}
+
+bool sa_trace_on(void) { return sa_trace() != NULL; }
+
+void sa_trace_mark(const char* what) {
+  FILE* f = sa_trace();
+  if (f) fprintf(f, "m %llu %s\n", (unsigned long long)++sa_trace_seq, what), fflush(f);
+}
+
 // ---------------------------------------------------------------- arena
 // First-fit allocator over [heap_begin, heap_end): 16-byte block headers,
 // blocks are contiguous; free merges forward, allocation merges free runs.
@@ -54,6 +76,10 @@ static void* sa_arena_alloc(sa_context_t* c, uint64_t bytes) {
     b->used = 1;
     c->heap_used += b->size;
     if (c->heap_used > c->heap_peak) c->heap_peak = c->heap_used;
+    if (sa_trace())  // a <seq> <block offset> <bytes asked> <block bytes> <owner>
+      fprintf(sa_trace_fh, "a %llu %llx %llu %llu %s\n", (unsigned long long)++sa_trace_seq,
+              (unsigned long long)((uint8_t*)b - c->heap_begin), (unsigned long long)bytes,
+              (unsigned long long)b->size, sa_alloc_tag ? sa_alloc_tag : "iree");
     return b + 1;
   }
   return NULL;
@@ -75,6 +101,9 @@ static void sa_arena_free(sa_context_t* c, void* p) {
   if (!b) return;  // not ours (or already free): ignore
   b->used = 0;
   c->heap_used -= b->size;
+  if (sa_trace())
+    fprintf(sa_trace_fh, "f %llu %llx\n", (unsigned long long)++sa_trace_seq,
+            (unsigned long long)((uint8_t*)b - c->heap_begin));
   for (sa_block_t* n = sa_next(c, b); n && !n->used; n = sa_next(c, b)) b->size += n->size;
 }
 
@@ -130,6 +159,51 @@ static iree_status_t sa_arena_ctl(void* self, iree_allocator_command_t command, 
   }
   iree_slim_mutex_unlock(&c->mutex);
   return status;
+}
+
+// The block offset of |ptr| and its offset inside it (UINT64_MAX: not in a used block).
+static uint64_t sa_trace_where(sa_context_t* c, const void* ptr, uint64_t* inner) {
+  iree_slim_mutex_lock(&c->mutex);
+  sa_block_t* b = sa_arena_block(c, (void*)ptr);
+  iree_slim_mutex_unlock(&c->mutex);
+  if (!b) return *inner = 0, UINT64_MAX;
+  *inner = (uint64_t)((const uint8_t*)ptr - (uint8_t*)(b + 1));
+  return (uint64_t)((uint8_t*)b - c->heap_begin);
+}
+
+// (export, binding, block) once each: a small open-addressed set.
+enum { SA_TRACE_SEEN = 1 << 16 };
+static uint64_t sa_trace_seen[SA_TRACE_SEEN];
+
+void sa_trace_use(sa_context_t* c, const char* kind, iree_string_view_t name, uint32_t binding, const void* ptr,
+                  uint64_t length) {
+  if (!sa_trace()) return;
+  uint64_t inner, at = sa_trace_where(c, ptr, &inner);
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < name.size; ++i) h = (h ^ (uint8_t)name.data[i]) * 1099511628211ull;
+  h = (h ^ binding) * 1099511628211ull;
+  h = (h ^ at) * 1099511628211ull;
+  h = (h ^ (uint8_t)kind[0]) * 1099511628211ull;
+  if (!h) h = 1;
+  for (uint64_t i = h & (SA_TRACE_SEEN - 1);; i = (i + 1) & (SA_TRACE_SEEN - 1)) {
+    if (sa_trace_seen[i] == h) return;
+    if (!sa_trace_seen[i]) {
+      sa_trace_seen[i] = h;
+      break;
+    }
+  }
+  // u <seq> <kind> <export> <binding> <block offset> <offset inside> <length>
+  fprintf(sa_trace_fh, "u %llu %s %.*s %u %llx %llx %llu\n", (unsigned long long)++sa_trace_seq, kind,
+          (int)name.size, name.data, binding, (unsigned long long)at, (unsigned long long)inner,
+          (unsigned long long)length);
+}
+
+void sa_trace_read(sa_context_t* c, const void* ptr, uint64_t length, uint64_t file_offset) {
+  if (!sa_trace()) return;
+  uint64_t inner, at = sa_trace_where(c, ptr, &inner);
+  // r <seq> <block offset> <offset inside> <length> <file offset>
+  fprintf(sa_trace_fh, "r %llu %llx %llx %llu %llx\n", (unsigned long long)++sa_trace_seq, (unsigned long long)at,
+          (unsigned long long)inner, (unsigned long long)length, (unsigned long long)file_offset);
 }
 
 iree_allocator_t sa_context_data_allocator(sa_context_t* context) {
@@ -194,18 +268,21 @@ iree_status_t sa_context_get(sa_context_t** out_context) {
 
   // the dispatch list scratch: 64-byte aligned
   c->list_capacity = 32;
-  void* raw = sa_arena_alloc(c, 64 * c->list_capacity + 64);
+  void* raw = SA_TAGGED("ctl:list", sa_arena_alloc(c, 64 * c->list_capacity + 64));
   if (!raw) return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "sa: no room for the list scratch");
   c->list = (uint64_t*)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
   IREE_RETURN_IF_ERROR(sa_context_phys(c, c->list, &c->list_phys));
   // the batch list: 8192 descriptors (512 KB)
   c->batch_capacity = 8192;
-  void* braw = sa_arena_alloc(c, 64ull * c->batch_capacity + 64);
+  void* braw = SA_TAGGED("ctl:batch", sa_arena_alloc(c, 64ull * c->batch_capacity + 64));
   if (!braw) return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "sa: no room for the batch list");
   c->batch = (uint64_t*)(((uintptr_t)braw + 63) & ~(uintptr_t)63);
   IREE_RETURN_IF_ERROR(sa_context_phys(c, c->batch, &c->batch_phys));
   sa_global_context = c;
   *out_context = c;
+  if (sa_trace())  // w <window phys> <heap offset in the window> <heap bytes>
+    fprintf(sa_trace_fh, "w %x %llx %llu\n", t->mem_phys, (unsigned long long)(c->heap_begin - t->mem),
+            (unsigned long long)(c->heap_end - c->heap_begin));
   return iree_ok_status();
 }
 

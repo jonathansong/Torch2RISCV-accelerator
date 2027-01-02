@@ -146,6 +146,17 @@ iree_allocator_t sa_context_data_allocator(sa_context_t* context);
 // Physical address of |ptr| inside the device-visible window.
 iree_status_t sa_context_phys(sa_context_t* context, const void* ptr, uint32_t* out_phys);
 
+// The allocation trace (SA_ALLOC_TRACE=<file>; docs/ddr_addressing_d0.md):
+// one line per arena allocation and free, file read into device memory, and
+// (export, binding, allocation) use. Off unless the variable is set.
+extern const char* sa_alloc_tag;   // the owner of the next arena allocations (NULL: IREE)
+#define SA_TAGGED(tag, expr) (sa_alloc_tag = (tag), (expr)); sa_alloc_tag = NULL
+bool sa_trace_on(void);
+void sa_trace_use(sa_context_t* context, const char* kind, iree_string_view_t name, uint32_t binding,
+                  const void* ptr, uint64_t length);
+void sa_trace_read(sa_context_t* context, const void* ptr, uint64_t length, uint64_t file_offset);
+void sa_trace_mark(const char* what);
+
 // SETREG register numbers: BASE n = n, PARAM n = SA_REG_PARAM + n.
 #define SA_REG_PARAM 16
 
