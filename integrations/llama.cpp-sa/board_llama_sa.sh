@@ -13,7 +13,8 @@ source /etc/profile.d/pynq_venv.sh
 source /etc/profile.d/xrt_setup.sh 2>/dev/null
 E=${LLAMA_SA_DIR:-/home/ubuntu/llama_sa}
 declare -A GGUF=([smollm2]=SmolLM2-135M-W8A8 [qwen3]=Qwen3-0.6B-W8A8 [llama]=Llama-3.2-1B-Instruct-W8A8
-                 [gemma]=gemma-3-270m [granite]=granite-3.1-1b-a400m-base)
+                 [gemma]=gemma-3-270m [granite]=granite-3.1-1b-a400m-base
+                 [qwen17b]=Qwen3-1.7B-W8A8)      # (BUNDLE_TAG=d3: docs/ddr_addressing_d0.md §10)
 rc=0
 for m in "${@:-smollm2}"; do
   B=/home/ubuntu/deploy_hfgen_${m}c_${BUNDLE_TAG:-v314}

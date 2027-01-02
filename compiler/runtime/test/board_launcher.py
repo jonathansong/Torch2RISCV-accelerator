@@ -150,6 +150,13 @@ def lmem_window(bit):
 
 def start(bit, fw, mb=16, ring=16):
     """Overlay + window + ring + rt_fw; returns (mm, buf, env for the program)."""
+    # the bundle's board_env.txt (next to this file), e.g. SA_BOARD_HIGH=1 for a model beyond
+    # the low pool (test_hf_generic.py --hi-mb); the caller's environment wins
+    env_file = os.path.join(HERE, "board_env.txt")
+    if os.path.exists(env_file):
+        for line in open(env_file).read().split():
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k, v)
     mm = MatmulOverlay(bit, fw)
     buf = alloc_window(mb)
     buf[:] = 0

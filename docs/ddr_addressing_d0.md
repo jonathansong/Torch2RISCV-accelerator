@@ -549,7 +549,7 @@ and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
 | prefill M = 16, 40-token prompt | bit-exact with decode only in 5/5 rows, tokens identical |
 | aarch64 `sa-llm-run` under qemu | 3/3 rows bit-exact |
 
-### 10.3 On the board (2027-01-02, the D1 overlay, bundle `build/deploy_hfgen_qwen17b_d3`)
+### 10.3 On the board (2027-01-02, the D1 overlay, bundle `build/deploy_hfgen_qwen17bc_d3`)
 
 | Run | Result |
 |---|---|
@@ -585,9 +585,34 @@ and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
   1536 MiB pool of v3.1. With T = 2048 one slot's KV cache is 112 MiB of that.
   About 480 MB of the two pools stay free.
 
+### 10.4 Serving (2027-01-02)
+
+- **Setup.**
+  - The bundle is renamed `deploy_hfgen_qwen17bc_d3`, so the serving scripts find
+    it with `BUNDLE_TAG=d3` and the model name `qwen17b`.
+  - `board_launcher.py` applies the bundle's `board_env.txt` itself. So every
+    launch through the bundle's launcher (the tests, `sa-llm-server`, llama-server)
+    gets the high pool. This replaces the copy in `board_llm.py`.
+  - `stage_manifest.py write` adds the manifest, with window 1536 MB.
+  - `convert_hf_to_gguf.py --vocab-only` makes `build/gguf_vocab/Qwen3-1.7B-W8A8.gguf`.
+    `check_vocab.py` finds 6/6 probes equal and a vocab of 151936, equal to the
+    logits' width.
+  - The board's `remote/` and `llama_sa/` directories get the aarch64 `sa-llm-server`,
+    `libsa_llm_remote.so` and `libsa_llm.so` with D2. The old copies are in
+    `prev_0102/`.
+
+| Test (board) | Result |
+|---|---|
+| `board_remote.sh qwen17b`: R1 (the E group through `sa-llm-server`) | PASS, 448 s (prefill chunks, truncation, two sequences in turn, beyond n_ctx, cancellation, an injected device error and reset, no leak over 8 cycles) |
+| the same: R2–R8 (timeouts, cancellation, cut connections, a second client, protocol versions, a hung list → DEVICE_LOST and a new server) | PASS, 372 s |
+| `board_llama_sa.sh qwen17b` (llama-server on the engine): L1–L9 | 12/12 PASS; greedy tokens equal to `sa-llm-run`, KV reuse over turns, two requests queued, grammar / JSON schema, the context limit, a device error survived, streamed chat |
+| llama-server decode | 176.4 ms per token (5.67 tok/s) |
+
+Logs: `build/d3/serving/`.
+
 ## 11. Next
 
-- Qwen3-1.7B: serving (`sa-llm-server`) with the two pools.
+- Qwen3-1.7B under vLLM (`board_vllm_sa.sh`, the V group).
 - Loading: 124 s for 1.9 GB of parameters from the SD card.
 - The Granite bundle recompiled with the current compiler (masks), to see the
   refusal on the board as on the sim.

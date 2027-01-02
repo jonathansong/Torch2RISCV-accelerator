@@ -56,11 +56,6 @@ def main():
     M = max([int(a.split("=")[1]) for a in extra if a.startswith("--prefill=")] or [0])
     if M and len(prompt) >= M:
         want_logits = want_logits[len(prompt) - 1:]
-    env_file = os.path.join(HERE, "board_env.txt")   # e.g. SA_BOARD_HIGH=1 (a model beyond the low pool)
-    if os.path.exists(env_file):
-        for line in open(env_file).read().split():
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k, v)
     mm, buf, env = BL.start(os.path.join(HERE, "picorv32.bit"), os.path.join(HERE, "rt_fw.bin"), mb=mb, ring=16)
     try:
         cmd = [os.path.join(HERE, "sa-llm-run"), "--device=sa", f"--module={HERE}/sa.vmfb",
