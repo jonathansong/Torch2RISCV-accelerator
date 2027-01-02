@@ -12,7 +12,8 @@ BOARD=${BOARD:-ubuntu@10.42.0.2}
 PORT=${PORT:-7071}
 TAG=${BUNDLE_TAG:-v314} RDIR=${REMOTE_DIR:-/home/ubuntu/remote}
 IFS= read -r PW
-declare -A HF=([smollm2]=SmolLM2-135M-W8A8 [qwen3]=Qwen3-0.6B-W8A8 [llama]=Llama-3.2-1B-Instruct-W8A8 [gemma]=gemma-3-270m [granite]=granite-3.1-1b-a400m-base)
+declare -A HF=([smollm2]=SmolLM2-135M-W8A8 [qwen3]=Qwen3-0.6B-W8A8 [llama]=Llama-3.2-1B-Instruct-W8A8 [gemma]=gemma-3-270m [granite]=granite-3.1-1b-a400m-base
+         [qwen17b]=Qwen3-1.7B-W8A8)      # (BUNDLE_TAG=d3: docs/ddr_addressing_d0.md §10)
 on() { ssh -o BatchMode=yes "$BOARD" "$@"; }
 root() { printf '%s\n' "$PW" | on "sudo -S -p '' $1"; }
 busy() { on "pgrep -x llama-server || pgrep -x sa-llm-server || pgrep -f '^python3 [^ ]*board_launcher[.]py'" > /dev/null; }

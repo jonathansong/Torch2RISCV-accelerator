@@ -607,12 +607,12 @@ and `rvsched` (plan B, the core's decode loop with the block-max dispatch):
 | the same: R2–R8 (timeouts, cancellation, cut connections, a second client, protocol versions, a hung list → DEVICE_LOST and a new server) | PASS, 372 s |
 | `board_llama_sa.sh qwen17b` (llama-server on the engine): L1–L9 | 12/12 PASS; greedy tokens equal to `sa-llm-run`, KV reuse over turns, two requests queued, grammar / JSON schema, the context limit, a device error survived, streamed chat |
 | llama-server decode | 176.4 ms per token (5.67 tok/s) |
+| `board_vllm_sa.sh qwen17b` (vLLM on the host, `sa-llm-server` on the board behind an SSH tunnel): V1–V9 | 15/15 PASS; greedy equal to the engine, logprobs within 4.1e-7 of the engine's logits, two requests queued, cancellation, streaming, stop strings, EOS, seeds, JSON schema, refusals; after a device error the request is computed again; after a hung device the server is launched again and vLLM reconnects (150 s, most of it reloading 1.9 GB) |
 
-Logs: `build/d3/serving/`.
+Logs: `build/d3/serving/`, `build/vllm_sa/board_qwen17b_d3`.
 
 ## 11. Next
 
-- Qwen3-1.7B under vLLM (`board_vllm_sa.sh`, the V group).
 - Loading: 124 s for 1.9 GB of parameters from the SD card.
 - The Granite bundle recompiled with the current compiler (masks), to see the
   refusal on the board as on the sim.
