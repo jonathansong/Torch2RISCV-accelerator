@@ -594,7 +594,32 @@ multi-row GEMV). W4A8 is not planned.
    context, 1.24× and 1.41× near 2048. Left: P6 (plan B with per-row lengths) and a
    step that runs a prefill chunk next to a decode row (§6.3 there).
 5. **Device-side argmax and Top-k**: an index-carrying max reduction for plan B, and
-   sampling without moving the logits row (§2).
+   sampling without moving the logits row (§2). The RTL is done: REDUCE ARGMAX is in
+   the D1 overlay ([`ddr_addressing_d0.md`](ddr_addressing_d0.md) §8.2). Measured on
+   the board on 2027-01-03. This is the host's greedy loop (`sa-llm-run`, which now
+   prints both costs), the D1 overlay, per decode step. The "ms per step" that
+   `sa-llm-run` reports counts the module call only.
+
+   | Model (vocab) | module call | logits read-back (d2h) | argmax (ARM) | the two, share of the step |
+   |---|---:|---:|---:|---:|
+   | SmolLM2 (49152) | 28.1 ms | 1.04 ms | 0.30 ms | 4.6% |
+   | Gemma-3-270M (262144) | 37.3 | 5.73 | 1.62 | 16.5% |
+   | Qwen3-0.6B (151936) | 80.5 | 3.29 | 0.94 | 5.0% |
+   | Llama-3.2-1B (128256) | 120.1 | 2.74 | 0.78 | 2.8% |
+   | Qwen3-1.7B (151936) | 169.1 | 3.27 | 0.94 | 2.4% |
+   | Granite MoE (49155) | 56.6 | 1.03 | 0.30 | 2.3% |
+
+   - **The read-back.** It reads the window non-cached at about 0.18 GB/s, and it is
+     three quarters of the cost.
+   - **The ARM's argmax** runs at 0.75 GB/s on cached memory. A microbenchmark
+     (`memcpy` from the `O_SYNC` u-dma-buf mapping) gives 4.1 ms for 151936 floats,
+     against the runtime's 3.3 ms.
+   - **On the device.** The row would not come back: one word would. Two ways:
+     - reduce the logits in DDR with REDUCE ARGMAX: about 593 KiB of LD plus 9.5k VE
+       cycles, an estimated 0.4–0.5 ms;
+     - fold a running argmax into lm_head's epilogue, which also saves lm_head's ST
+       of the row.
+   - **The gain** is largest for Gemma (up to 1.18×); 1.02–1.05× elsewhere.
 6. ~~**MoE prefill (M6)**~~: **done 2027-01-02** (G0–G5 of
    [`moe_prefill_design.md`](moe_prefill_design.md)): Granite's 24-layer prefill on the
    board, bit-exact, 26.1 tok/s, the time to first token 1.62× faster than decoding the

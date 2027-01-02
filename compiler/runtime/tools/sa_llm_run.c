@@ -406,6 +406,7 @@ static iree_status_t run(iree_allocator_t host) {
   float* all_rows = NULL;
   iree_host_size_t vocab = 0;
   double total = 0;
+  double readback = 0, pick = 0;   // per decode step: the logits' read-back (the engine's d2h) and the argmax
   int64_t token = toks[0];
   printf("tokens:");
   // prefill: the prompt in chunks of M (the last one at P - M), its last
@@ -496,10 +497,12 @@ static iree_status_t run(iree_allocator_t host) {
       logits = e->scratch;
       vocab = e->n_vocab;
       if (lf) fwrite(logits, sizeof(float), vocab, lf);
+      double ta = now();
       iree_host_size_t best = 0;
       for (iree_host_size_t i = 1; i < vocab; ++i)
         if (logits[i] > logits[best]) best = i;
       if (pos > 0) total += dt;
+      if (pos > 0 && pos >= pos0) readback += e->last_transfer_s, pick += now() - ta;
       printf(" %" PRId64, token);
       fflush(stdout);
       token = (int64_t)best;                 // next input when generating
@@ -582,12 +585,14 @@ static iree_status_t run(iree_allocator_t host) {
     printf("prefill: %d prompt tokens in %d chunks of %d, %.1f ms (%.2f tokens/s; the first chunk includes loading)",
            ntok, chunks, M, 1e3 * prefill_time, ntok / prefill_time);
     if (steps > pos0 && !rvs_done)
-      printf("; %d decode steps, %.1f ms per step (%.2f tokens/s)", steps - pos0, 1e3 * total / (steps - pos0),
-             (steps - pos0) / total);
+      printf("; %d decode steps, %.1f ms per step (%.2f tokens/s; besides: the logits' read-back %.2f ms, the "
+             "argmax %.2f ms)", steps - pos0, 1e3 * total / (steps - pos0), (steps - pos0) / total,
+             1e3 * readback / (steps - pos0), 1e3 * pick / (steps - pos0));
     printf("\n");
   } else if (iree_status_is_ok(status) && steps > 1 && !rvs_done) {
-    printf("%d steps, %.1f ms per step after the first (%.2f tokens/s)\n", steps, 1e3 * total / (steps - 1),
-           (steps - 1) / total);
+    printf("%d steps, %.1f ms per step after the first (%.2f tokens/s; besides: the logits' read-back %.2f ms, "
+           "the argmax %.2f ms)\n", steps, 1e3 * total / (steps - 1), (steps - 1) / total,
+           1e3 * readback / (steps - 1), 1e3 * pick / (steps - 1));
   }
   if (iree_status_is_ok(status)) {
     sa_context_t* sc = NULL;
