@@ -112,7 +112,7 @@ PicoRV32 control core). Start with `README.md`, then
   the sampler (`pytest integrations/vllm_sa/test_sampling.py`); the board scripts
   `board_llm_engine.sh`, `board_remote.sh`, `board_llama_sa.sh`, `board_vllm_sa.sh`.
 - Design records: `docs/fusion_design.md` (fusion, closed), `docs/moe_native_lowering_design.md`
-  (MoE), `docs/moe_small_items_design.md` (MoE decode: T1, K0–K3 done, Granite 61.3 ms per step; T2 optional), `docs/moe_prefill_design.md` (MoE prefill, closed 2027-01-02: G0–G5 done, Granite's prefill on the board bit-exact at 24 / 32 / 128 tokens, 26.1 tok/s, TTFT 1.62× decoding the prompt; board bundle `build/deploy_moe_g5_p16`), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV, next).
+  (MoE), `docs/moe_small_items_design.md` (MoE decode: T1, K0–K3 done, Granite 61.3 ms per step; T2 optional), `docs/moe_prefill_design.md` (MoE prefill, closed 2027-01-02: G0–G5 done, Granite's prefill on the board bit-exact at 24 / 32 / 128 tokens, 26.1 tok/s, TTFT 1.62× decoding the prompt; board bundle `build/deploy_moe_g5_p16`), `docs/local_memory_planning.md` (deferred), `docs/fp16_gemv_design.md` (FP16 GEMV), `docs/device_argmax_design.md` (greedy decoding on the device: argmax in lm_head's epilogue, stages A1–A6, in progress).
 - MoE on the sim needs `SA_RV=<dir with rvcode_host.so> SA_RV_ONLY=rv_only` (the Top-k is
   embedded RISC-V code, run whatever `SA_RV` says on the board).
 - Two sequences in serving: done (P1–P5, `docs/two_sequence_serving_design.md` §8; board

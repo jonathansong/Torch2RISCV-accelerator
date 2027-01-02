@@ -1,0 +1,218 @@
+# Greedy decoding on the device: argmax in lm_head's epilogue
+
+Status: design, 2027-01-03. Item 5 of [`future_work.md`](future_work.md) §5. The
+hardware part, REDUCE ARGMAX, is in the D1 overlay
+([`ddr_addressing_d0.md`](ddr_addressing_d0.md) §8.2).
+
+## 1. What it is for
+
+Each decode step of greedy decoding needs one number: the index of the largest
+logit. Today the device stores the whole logits row in DDR. The host then reads
+it back through a non-cached mapping and scans it. Measured on the board on
+2027-01-03 (the host's loop in `sa-llm-run`, D1 overlay, per decode step):
+
+| Model (vocab) | module call | read-back | argmax | the two, share of the step |
+|---|---:|---:|---:|---:|
+| SmolLM2 (49152) | 28.1 ms | 1.04 ms | 0.30 ms | 4.6% |
+| Gemma-3-270M (262144) | 37.3 | 5.73 | 1.62 | 16.5% |
+| Qwen3-0.6B (151936) | 80.5 | 3.29 | 0.94 | 5.0% |
+| Llama-3.2-1B (128256) | 120.1 | 2.74 | 0.78 | 2.8% |
+| Qwen3-1.7B (151936) | 169.1 | 3.27 | 0.94 | 2.4% |
+| Granite MoE (49155) | 56.6 | 1.03 | 0.30 | 2.3% |
+
+The read-back runs at about 0.18 GB/s and is three quarters of the cost.
+
+- **In serving** the row also crosses the network: `sa-llm-server` sends 593 KiB
+  per token to the llama.cpp or vLLM client, which then applies its own sampler.
+- **Plan B** (the core's loop) already avoids the host, with a second module,
+  `sa_argmax.blockmax` (`compiler/frontend/argmax_module.py`). It is a block max
+  over the stored row, and the core then scans the block maxima and the winning
+  block with uncached loads.
+
+**The co-design question.** The logits are born in lm_head's epilogue, in the
+unit's local memory, one word of D values per strip. An index-carrying max there
+reduces the row before it reaches DDR. The host then needs only a few hundred
+bytes, and the REDUCE ARGMAX of D1 finds its use.
+
+## 2. What the pieces do today
+
+- **lm_head.** It is one dispatch, e.g. Qwen3's
+  `matvec_like_9496x16x2048_i8xi8xi32`:
+  - the int8 GEMV over the packed table, 9496 strips of 16 columns;
+  - then a `linalg.generic` epilogue that computes
+    `f32 = sitofp(acc) · col_scale · (x_scale · c)`;
+  - then a store of `tensor<9496x16xf32>`.
+  - On the board it takes 2.67M cycles (26.7 ms, 16% of the 1.7B step): it streams
+    297 MiB of weights.
+- **Generic reductions** (`SahlLowerGeneric.cpp`). A reduction `linalg.generic`
+  lowers to one VE command with `REDUCE` set, one result word per row
+  (`rowlen`). Only single-result fp32 sums and maxima are taken. A second result
+  fails with "multi-result reduction", and a compare and select combiner fails
+  with "reduction combiner".
+- **REDUCE ARGMAX** (`sa_vefp` `ARGMAX = 1`, CAPS bit 31; `llm/sa_funcsim.py`
+  `RED_ARGMAX`).
+  - It is the MAX reduction carrying a 20-bit element number, `(g mod ROWLEN)·D + l`.
+  - The row's output word has the maximum in lane 0, the same bits as MAX. Lanes
+    1.. hold the number of the first occurrence.
+  - The order is numpy's argmax: a NaN is above every number, and ties (±0, two
+    NaNs) go to the lower number.
+  - One command takes several rows. A row is at most 2^16 groups, and in practice
+    it is bounded by the local memory holding it.
+- **The engine.** `sa_llm_eval_ex(..., want_logits, ...)` always transfers
+  output 0 (the logits) with `iree_hal_device_transfer_d2h` into `e->scratch`.
+  `sa-llm-run`, llama.cpp and vLLM pick the token from that.
+
+## 3. Design
+
+### 3.1 The module's interface: block maxima next to the logits
+
+The decode functions (`main`, `decodeS`, the slot variants) gain a **second
+output**: for each block of B logits, the maximum and the index of its first
+occurrence within the block:
+
+```
+logits : f32[V]                  (unchanged, output 0)
+bmax   : f32[NB], bidx : i32[NB]  (NB = ceil(V / B); the last block padded with -inf)
+```
+
+- **The host's combine.** The host takes the first block holding the largest
+  maximum, with numpy's order, then `token = b·B + bidx[b]`. This equals
+  `argmax(logits)`: blocks are in order and each block's index is its first
+  occurrence. It reads NB · 8 bytes: 9.5 KB at B = 128 for Qwen3, 2.4 KB at
+  B = 512.
+- **Why both outputs.**
+  - The logits stay. So sampling, logprobs and teacher forcing keep working, and a
+    greedy caller simply does not read them. The module is still one function, and
+    the ABI only grows.
+  - Storing the row costs the device a ST of 593 KiB at the ports' rate: about
+    0.3 ms against the host's 4.2 ms. A later variant can drop it (§3.5).
+- **Why blocks rather than one index.**
+  - The vocabulary does not fit one row: Qwen3's 593 KiB is more than the ACC.
+  - lm_head's epilogue already runs in chunks.
+  - Per-block results need no combine across chunks on the device, and no
+    dynamic gather of the winner's index.
+  - The host's or the core's combine over NB pairs costs microseconds.
+- **B.** A multiple of D that divides the epilogue's chunk, chosen by the export
+  per model. Qwen3's vocabulary has only 2^7 as its power of two, so blocks cannot
+  all be full. The last block is padded with -inf, masked by REDUCE's VALID
+  field: Granite's 49155 is not even a multiple of 16.
+
+### 3.2 The export
+
+`hf_generic.py` adds the two outputs to the decode functions behind a flag
+(`--argmax-blocks B`; `SA_ARGMAX=1` in `compile_sa.sh` / `test_hf_generic.py`):
+
+```python
+pad = (-V) % B
+x = torch.nn.functional.pad(logits, (0, pad), value=-inf).view(-1, B)
+bmax, bidx = x.max(dim=-1)                 # torch.max: the first occurrence
+return logits, bmax, bidx.to(torch.int32)
+```
+
+- **Where.** The prefill functions do not get it: their last logits come from
+  `prefill`, and the engine's first token is picked there. This is one read-back
+  per prompt.
+- **Which overlays.** The flag is off by default until the engine uses the output.
+  An overlay without ARGMAX (v3.1's) keeps the current module.
+
+### 3.3 The compiler
+
+**C1: a two-result argmax reduction.**
+- The pattern: `linalg.generic` with a `linalg.index` of the reduced dimension and
+  results `(f32, i32)`. The body is the compare and select that
+  torch-mlir emits for `aten.max.dim`, or the `arith.maximumf` plus select form.
+- The lowering: one VE command with `REDUCE = 3`, `ROWLEN = B / D` and VALID for
+  the last block. Its row words then go through two copies: lane 0 into `bmax`,
+  lane 1 into `bidx`.
+- The copies are a VE copy with a lane stride, or the store of a `[NB, 2]` view.
+  This is to be settled against the store paths in `SahlToSahw.cpp`.
+- **The target attribute.** `argmax` (`--iree-sa-argmax`, default off). When it is
+  set, the executable's descriptor header requires CAPS bit 31, the loader checks
+  it (`CAPS_CHECKED`), and the manifest records it. Without it, the pattern is not
+  taken. Compile fails rather than placing the dispatch on the host.
+- **Bit-exactness.**
+  - The functional simulator already implements REDUCE 3 with numpy's argmax.
+  - torch's `max(dim)` picks the first occurrence.
+  - A NaN logit is where the two may differ. torch-mlir's body can keep the old
+    index while `maximumf` takes the NaN, and the hardware points at the NaN. The
+    lit test pins the body, and the doc records the case.
+
+**C2: fused into lm_head.**
+- **Whether IREE fuses it.** Dispatch formation may already put the block
+  reduction in lm_head's dispatch: it is a consumer of the epilogue's elementwise
+  result, over the same `[NB·B/D, D]` rows. If it does not, a region former in the
+  style of `FormFfnRegions.cpp` puts them together. The design does not depend on
+  which.
+- **Inside the dispatch.** The epilogue's f32 words of a chunk are in local memory
+  before their ST. So the REDUCE reads them there: rows of B/D groups, NB_chunk
+  result words. There is no second pass over DDR. The chunk size must be a
+  multiple of B: the tiler (`SahlTile.cpp`) gets that constraint when the
+  dispatch has the reduction.
+- **The cost.** One VE pass over the row, about 9.5k group cycles at Qwen3's
+  9496 strips (0.1 ms at 100 MHz), partly hidden behind the weight stream.
+
+**C1 alone** gives a separate dispatch that reads the row back from DDR: 593 KiB of
+LD, an estimated 0.4–0.5 ms. It is the first stage because it is testable on its own
+(§4). C2 is the target.
+
+### 3.4 The runtime and the frameworks
+
+- **The engine.**
+  - `sa_llm_eval_ex` gets a variant for the token only, `sa_llm_eval_greedy`, which
+    returns the token.
+  - When the module's decode function has the block outputs, the variant
+    transfers outputs 1 and 2 only, then does the combine of §3.1. The logits are
+    not read.
+  - The public `sa_llm_eval` is unchanged.
+- **`sa-llm-run`** uses the variant in its greedy loop when `--logits_out` is not
+  given. `board_llm.py` still gets its bit-exactness check: the token streams
+  must equal the reference's, and the logits go to `--logits_out` as today.
+- **Remote protocol.** An EVAL flag asks for the token instead of the row, with a
+  version bump and a fallback as in protocol 2. The server sends 4 bytes instead
+  of 593 KiB.
+- **llama.cpp.** Its sampler chain is configurable. When the chain is greedy
+  only, with no logprobs, no grammar and no logit bias, the patch asks for the
+  token and returns a one-hot logits row. Otherwise it reads the logits as
+  today. To be decided with the patch's structure (§7 of
+  `integrations/llama_vllm_framework_integration.en.md`).
+- **vLLM.** `temperature == 0`, no logprobs, no structured output: the same
+  token-only path in the model runner.
+
+### 3.5 Later
+
+- **Plan B.** The core's loop takes the module's block outputs instead of the
+  `sa_argmax` module's list. It scans NB pairs (about 1.2k uncached loads at
+  B = 128 for Qwen3) instead of V / 128 maxima plus 128 logits.
+- **A token-only decode function** without the logits' ST: about 0.3 ms less on
+  the device. It would be a second export and doubles lm_head's executables.
+- **Top-k sampling on the device.** Block maxima are the first step of a Top-k:
+  the k best blocks contain the k best logits. It is a separate design.
+
+## 4. Stages
+
+| Stage | Work | Check |
+|---|---|---|
+| A0 | the measurement of §1 | done 2027-01-03 (`132c786`) |
+| A1 | export: `--argmax-blocks B`, the two outputs on the decode functions | the torch reference: combine equals `argmax(logits)` on the test prompts, and on rows with ties and padded blocks |
+| A2 | compiler C1: the two-result argmax reduction, target attribute `argmax`, CAPS bit 31 in the header and the loader | lit; golden unchanged with the flag off; `dispatch_check.py` on the new dispatch against the simulator; a module with the flag on the sim, logits byte-equal with the flag off |
+| A3 | compiler C2: the reduction in lm_head's dispatch (fusion or a region former), the chunk constraint | lit; `dispatch_check.py`; device cycles of lm_head with and without it (sim trace, then the board) |
+| A4 | engine `sa_llm_eval_greedy`, `sa-llm-run`'s greedy loop | E tests on the sim; board: tokens equal to the logits path for the six bundles of §1, the step time with the read-back gone |
+| A5 | remote protocol flag, llama.cpp greedy path, vLLM greedy path | R / L / V tests on the board |
+| A6 | plan B on the block outputs | `board_rvsched.py` |
+
+**The expected gain**, from §1, with the device adding about 0.1 ms:
+- Gemma 44.7 → 37.4 ms per step (1.19×);
+- Qwen3-0.6B 84.7 → 80.6 (1.05×);
+- SmolLM2 29.4 → 28.2 (1.04×);
+- 1.02–1.03× for Llama, Qwen3-1.7B and Granite.
+- In serving, add the network's 593 KiB per token.
+
+## 5. Open points
+
+- **The copies.** Which copy form splits lane 0 and lane 1 of the row words into
+  `bmax` and `bidx` with the current store paths (§3.3).
+- **Dispatch formation.** Whether IREE forms lm_head and the block reduction into
+  one dispatch (decides A3's work).
+- **The index type.** The hardware number is a 20-bit integer in a 32-bit lane.
+  `bidx` is `i32`, so the lane's bits are stored as they are, and the export
+  casts torch's `int64` indices.

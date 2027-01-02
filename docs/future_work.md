@@ -620,6 +620,9 @@ multi-row GEMV). W4A8 is not planned.
      - fold a running argmax into lm_head's epilogue, which also saves lm_head's ST
        of the row.
    - **The gain** is largest for Gemma (up to 1.18×); 1.02–1.05× elsewhere.
+   - Design: [`device_argmax_design.md`](device_argmax_design.md) (block maxima and
+     their indices as a second output of the decode functions, reduced in lm_head's
+     epilogue; stages A1–A6).
 6. ~~**MoE prefill (M6)**~~: **done 2027-01-02** (G0–G5 of
    [`moe_prefill_design.md`](moe_prefill_design.md)): Granite's 24-layer prefill on the
    board, bit-exact, 26.1 tok/s, the time to first token 1.62× faster than decoding the
