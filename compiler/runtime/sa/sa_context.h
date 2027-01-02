@@ -146,6 +146,12 @@ iree_allocator_t sa_context_data_allocator(sa_context_t* context);
 // Physical address of |ptr| inside the device-visible window.
 iree_status_t sa_context_phys(sa_context_t* context, const void* ptr, uint32_t* out_phys);
 
+// OK when the core's own loads and stores can reach [ptr, ptr + length): the
+// device window below 2 GB (the core's map, 0x8000_0000 and up are its
+// registers and local memory). SA_CORE_LIMIT=<address> lowers the limit (a test
+// of the check: the bindings above it count as out of reach).
+iree_status_t sa_context_core_reachable(sa_context_t* context, const void* ptr, uint64_t length);
+
 // The allocation trace (SA_ALLOC_TRACE=<file>; docs/ddr_addressing_d0.md):
 // one line per arena allocation and free, file read into device memory, and
 // (export, binding, allocation) use. Off unless the variable is set.

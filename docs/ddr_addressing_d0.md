@@ -1,8 +1,9 @@
 # High DDR addressing: stage D0
 
 Status (2027-01-02): D0-B done on the sim (§2–§4). It gives a Go: no parameter
-splitting is needed. The address audit is in §5. D0-A (a second u-dma-buf pool in
-the high DDR) changes the board's device tree and needs a reboot; it has not started.
+splitting is needed. The address audit is in §5. D0-C done (§6). D0-A (a second
+u-dma-buf pool in the high DDR) changes the board's device tree and needs a reboot;
+it has not started.
 
 This file records the measurements behind stage D0 of the high DDR plan.
 The plan itself (v1.2, 2026-12-30) is not in the repository. In short:
@@ -200,15 +201,70 @@ embedding). The sizes follow from Qwen3-0.6B's trace with the 1.7B shapes:
   second list and the placement rule of §4. The IREE side can stay as it is: its
   allocations already arrive one per parameter.
 
-## 6. Next
+## 6. D0-C: the bindings the core accesses
+
+The compiler now records, per export, the bindings that its RISC-V code loads or
+stores from the core itself. The loader checks them before it calls the code.
+
+**The mask.** `coreAccessMask` (`SahwToRiscv.cpp`) computes a bit per binding:
+- the raw Top-k's buffers, from `sa.moe.addresses`: the decode Top-k, and the
+  prefill router with its grouping table;
+- for every other export, the binding each `sahw.ldparam` reads. The base operand of
+  a `sahw.ldparam` is defined only by a `sahw.base` op, which names the binding. An
+  LDPARAM without a base counts as all the bindings.
+
+**The file format.** `SATarget` writes the mask into word 28 of the export's
+extension. It was 0 before, so older files read as "not known" and get no check.
+`sadesc.py` reads it as `core_mask`.
+
+**The check.** `sa_loader.c` runs it when the export's RISC-V code is called: an
+`rv_only` export, or plan A with `SA_RV`. Each binding in the mask has to lie inside
+the window and below the core's limit, `0x8000_0000`; otherwise the run stops
+before the call with `FAILED_PRECONDITION`. The error names the export and the
+binding. The check uses `sa_context_core_reachable`, which takes the binding's
+length.
+
+**The test hook.** `SA_CORE_LIMIT=<address>` lowers the limit. It stands in for a
+high pool until there is one.
+
+The descriptor path's LDPARAM goes through `sa_cmdfetch` on m0, not through the
+core, so its bindings are not checked: a descriptor list reaches wherever the DMA
+reaches. In the golden corpus:
+
+| Exports | Count |
+|---|---:|
+| mask 0 | 1021 |
+| mask `0b1` (the position binding) | 4304 |
+| other non-zero masks | 364 |
+| Top-k (all `0b111`) | 9 |
+
+The recorded corpus changed in 4677 files, and only in the new word. Every other
+byte is equal (the check compared each file with its copy from before the change).
+
+**Verification**
+
+| Check | Result |
+|---|---|
+| lit | 45 / 45 |
+| golden | re-recorded; byte-equal outside the mask word |
+| The 2-layer Granite (MR = 2), recompiled (`build/moe/granite/l2_d0c`), `test_moe_sim.py` with the 32-token prompt | A (decode), B (prefill) and C (plan A) byte-equal with the same bundle from the compiler before the change; B = A, C = A |
+| The same with `SA_CORE_LIMIT=0x10001000` (4 KiB above the sim window's base) | refused before the first call, rv_only and plan A alike. For example: `sa: [0x19975ac0, +13312) is out of the core's reach ...; binding 0 of 'main$async_dispatch_22_topk_1x32xf32', which its RISC-V code accesses from the core` |
+
+The test reported FAIL on the host model's correlation (below 0.99 with this
+prompt). That check is report-only for Granite (`--host-reported`,
+`moe_native_lowering_design.md` §24), and the device logits are byte-equal with the
+earlier build's.
+
+**The runtime's own buffers.** The rvsched tables, the RISC-V code and scratch, and
+the lists carry the `ctl:*` owner tag (§1). The two-pool arena keeps them in the low
+pool, so they need no check of their own.
+
+## 7. Next
 
 - D0-A on the board:
   - save the device tree, the boot arguments and the rollback path;
   - add a reusable reserved-memory pool in the high DDR, with a second u-dma-buf node;
   - measure 256 → 512 MiB and check MemAvailable.
   - This changes the boot configuration and needs the user's approval and a reboot.
-- D0-C: the compiler lists, per export, the bindings its RISC-V code loads directly
-  (LDPARAM / `ldword` in `SahwToRiscv.cpp`, the rv_only exports). The loader
-  rejects such a binding outside the low pool.
 - A board run of the same traces (`SA_ALLOC_TRACE` with the aarch64 `sa-llm-run`)
   once the board is reachable. It should match §2.

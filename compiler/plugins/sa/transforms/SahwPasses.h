@@ -86,6 +86,11 @@ LogicalResult serializeTemplate(sahw::TemplateOp t, SerializedExport &out);
 // words after row 0's).
 LogicalResult emitRiscvLL(sahw::TemplateOp t, const SerializedExport &se, int64_t d, std::string &ll);
 std::string riscvSymbol(StringRef exportName);
+// The bindings the export's RISC-V code reads or writes from the core itself
+// (not through the DMA), one bit each (docs/ddr_addressing_d0.md, D0-C): the
+// raw Top-k's buffers, and the bindings plan A's LDPARAMs read (all of them for
+// an LDPARAM without a base). The core reaches only the low DDR.
+uint32_t coreAccessMask(sahw::TemplateOp t);
 // S4: the exports of one executable compiled in-process to rv32imc code, one
 // position-independent blob per export (no relocations, no data); an error when
 // iree-compile lacks LLVM's RISCV target (SA_HAVE_RISCV).

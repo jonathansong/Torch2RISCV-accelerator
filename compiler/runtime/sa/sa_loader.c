@@ -44,9 +44,10 @@ static_assert(sizeof(sa_file_export_t) == 32, "sa-desc export entry");
 // version 3, per export (compiler/runtime/tools/sadesc.py): the prefix
 // (descriptors, its RET included; 0: none), the bindings it reads, the
 // bindings written / read, the head (descriptors, RET included; 0: none),
-// flags (bit 0: touches SPAD_B), the register the prefix was generated for
+// flags (bit 0: touches SPAD_B), the register the prefix was generated for,
+// the bindings its RISC-V code accesses from the core (0 in older files: not known)
 typedef struct sa_file_ext_t {
-  uint32_t prefix_count, prefix_reads, writes, reads, head_count, flags, prefix_reg, reserved;
+  uint32_t prefix_count, prefix_reads, writes, reads, head_count, flags, prefix_reg, core_mask;
 } sa_file_ext_t;
 static_assert(sizeof(sa_file_ext_t) == 32, "sa-desc export extension");
 
@@ -73,6 +74,7 @@ typedef struct sa_export_t {
   uint32_t prefix_reg;
   bool spad_b;
   bool rv_only;             // the descriptor body is a RET; require this export's embedded code
+  uint32_t core_mask;       // the bindings its RISC-V code accesses from the core (D0-C)
   uint32_t descriptor_count;
   uint32_t est_cycles;
   uint32_t setup_count;     // 0: the default setup
@@ -277,6 +279,13 @@ iree_status_t sa_executable_append(iree_hal_executable_t* executable, uint32_t o
     uint32_t phys[16];
     for (uint32_t i = 0; i < binding_count && i < 16; ++i) {
       IREE_RETURN_IF_ERROR(sa_context_phys(e->context, binding_ptrs[i], &phys[i]));
+      // the core's own loads and stores reach the low DDR only (docs/ddr_addressing_d0.md)
+      if ((x->core_mask >> i) & 1) {
+        IREE_RETURN_IF_ERROR(
+            sa_context_core_reachable(e->context, binding_ptrs[i], binding_lengths ? binding_lengths[i] : 0),
+            "binding %u of '%.*s', which its RISC-V code accesses from the core", i, (int)x->name.size,
+            x->name.data);
+      }
     }
     return sa_rv_call(e->context, x->name, xm->rv_symbol, xm->rv_phys, binding_count, phys, constant_count,
                       constants);
@@ -489,6 +498,7 @@ static iree_status_t sa_executable_create(sa_context_t* context, iree_const_byte
     e->exports[i].prefix_reg = ext.prefix_reg;
     e->exports[i].spad_b = (ext.flags & 1) != 0;
     e->exports[i].rv_only = (ext.flags & 2) != 0;
+    e->exports[i].core_mask = ext.core_mask & 0xFFFFu;
     e->exports[i].descriptor_count = x.descriptor_count;
     e->exports[i].est_cycles = x.est_cycles;
     e->attrs[i].binding_count = (uint8_t)x.binding_count;

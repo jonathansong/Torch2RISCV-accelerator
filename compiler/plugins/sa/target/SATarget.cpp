@@ -247,6 +247,7 @@ public:
       uint32_t bindings, constants, cycles;
       std::vector<sa::SetupEntry> setup;
       uint32_t prefix, prefixReads, writes, reads, head, flags, prefixReg;
+      uint32_t coreMask;   // the bindings its RISC-V code accesses from the core (D0-C)
     };
     SmallVector<std::pair<uint64_t, Export>> exports;
     auto innerModule = variantOp.getInnerModule();
@@ -274,7 +275,8 @@ public:
       }
       exports.push_back({ordinal, {exportOp.getSymName().str(), se.templ, uint32_t(layout.getBindings().size()),
                                    uint32_t(layout.getConstants()), se.cycles, se.setup, se.prefix, se.prefixReads,
-                                   se.writes, se.reads, se.head, se.flags, se.prefixReg}});
+                                   se.writes, se.reads, se.head, se.flags, se.prefixReg,
+                                   sa::coreAccessMask(it->second)}});
     }
     llvm::sort(exports, [](auto &a, auto &b) { return a.first < b.first; });
 
@@ -347,7 +349,8 @@ public:
         u32(setups, uint32_t(st.mul));
         u32(setups, uint32_t(st.add));
       }
-      for (uint32_t v : {e.prefix, e.prefixReads, e.writes, e.reads, e.head, e.flags, e.prefixReg, 0u}) u32(ext, v);
+      for (uint32_t v : {e.prefix, e.prefixReads, e.writes, e.reads, e.head, e.flags, e.prefixReg, e.coreMask})
+        u32(ext, v);
       tpos += e.templ.size();
       spos += e.name.size();
     }

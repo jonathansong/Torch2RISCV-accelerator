@@ -450,6 +450,28 @@ struct RvEmitter {
 
 }  // namespace
 
+uint32_t coreAccessMask(sahw::TemplateOp t) {
+  const int64_t n = t.getBindings();
+  const uint32_t all = n >= 16 ? 0xFFFFu : (1u << n) - 1;
+  uint32_t mask = 0;
+  if (t->hasAttr("sa.moe.raw_topk")) {
+    // buildRawTopk's buffers: [binding, constant, mul, shift, add, offset] each
+    auto addresses = t->getAttrOfType<DenseI64ArrayAttr>("sa.moe.addresses");
+    if (!addresses) return all;
+    auto f = addresses.asArrayRef();
+    for (size_t i = 0; i + 6 <= f.size(); i += 6) {
+      if (f[i] >= 0 && f[i] < n) mask |= 1u << f[i];
+      else if (f[i] != -1) return all;
+    }
+    return mask;
+  }
+  t.walk([&](sahw::LdParamOp o) {
+    auto base = o.getBase() ? o.getBase().getDefiningOp<sahw::BaseOp>() : sahw::BaseOp();
+    mask |= base && base.getBinding() >= 0 && base.getBinding() < n ? 1u << base.getBinding() : all;
+  });
+  return mask;
+}
+
 std::string riscvSymbol(StringRef exportName) {
   std::string s;
   for (char c : exportName) s.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '_');

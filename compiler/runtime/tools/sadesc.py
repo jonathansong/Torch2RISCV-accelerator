@@ -37,7 +37,9 @@ File layout (little-endian):
     8 bindings written (mask, ST)   12 bindings read (mask, LD / LDPARAM, the prefix included)
     16 head descriptors (the body's leading loads and a RET; 0: none)
     20 flags (bit 0: touches SPAD_B; bit 1: requires its embedded RISC-V code)
-    24 the prefix's register   28 0
+    24 the prefix's register
+    28 bindings its RISC-V code accesses from the core itself (mask; 0 in files before 2027-01:
+       not known), which the core's loads can reach only in the low DDR (docs/ddr_addressing_d0.md)
   value = ((constant * mul) >> log2(div)) + add, and for BASE + the binding's
   physical address. The default setup (no table) is BASE i = binding i,
   PARAM j = push constant j. With a table, dynamic binding offsets (IREE
@@ -169,18 +171,18 @@ def read(data):
 
 
 def read_ext(data):
-    """bytes -> [dict(prefix, prefix_reads, writes, reads, head, spad_b, prefix_reg, rv_only)]
+    """bytes -> [dict(prefix, prefix_reads, writes, reads, head, spad_b, prefix_reg, rv_only, core_mask)]
     per export (version 3; before: none, every binding read and written)."""
     f = HDR.unpack_from(data, 0)
     n = f[4]
     if f[1] < 3:
         return [dict(prefix=0, prefix_reads=0, writes=0xFFFF, reads=0xFFFF, head=0, spad_b=True, prefix_reg=0,
-                     rv_only=False)] * n
+                     rv_only=False, core_mask=0)] * n
     out = []
     for i in range(n):
-        p, pr, w, r, h, fl, reg, _ = EXT.unpack_from(data, f[10] + EXT.size * i)
+        p, pr, w, r, h, fl, reg, core = EXT.unpack_from(data, f[10] + EXT.size * i)
         out.append(dict(prefix=p, prefix_reads=pr, writes=w, reads=r, head=h, spad_b=bool(fl & 1), prefix_reg=reg,
-                        rv_only=bool(fl & 2)))
+                        rv_only=bool(fl & 2), core_mask=core))
     return out
 
 

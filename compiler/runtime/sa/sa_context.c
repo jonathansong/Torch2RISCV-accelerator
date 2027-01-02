@@ -224,6 +224,26 @@ iree_status_t sa_context_phys(sa_context_t* c, const void* ptr, uint32_t* out_ph
   return iree_ok_status();
 }
 
+iree_status_t sa_context_core_reachable(sa_context_t* c, const void* ptr, uint64_t length) {
+  static uint64_t limit = 0;
+  if (!limit) {
+    const char* s = getenv("SA_CORE_LIMIT");
+    limit = s && *s ? strtoull(s, NULL, 0) : 0x80000000ull;
+    if (!limit || limit > 0x80000000ull) limit = 0x80000000ull;
+  }
+  uint32_t phys;
+  IREE_RETURN_IF_ERROR(sa_context_phys(c, ptr, &phys));
+  const uint8_t* p = (const uint8_t*)ptr;
+  sa_transport_t* t = c->transport;
+  if (length > (uint64_t)(t->mem + t->mem_size - p) || (uint64_t)phys + length > limit) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "sa: [%#x, +%llu) is out of the core's reach (below %#llx): the core's loads and "
+                            "stores cannot reach the high DDR; such a buffer has to be in the low pool",
+                            phys, (unsigned long long)length, (unsigned long long)limit);
+  }
+  return iree_ok_status();
+}
+
 // ---------------------------------------------------------------- context
 static sa_context_t* sa_global_context = NULL;
 
